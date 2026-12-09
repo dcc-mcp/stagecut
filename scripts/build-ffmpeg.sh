@@ -92,13 +92,16 @@ tar -xzf "$WORK/opus.tar.gz" -C "$WORK/opus-src" --strip-components=1
   make -j"$JOBS"
   make install
 )
+if [ -f "$PREFIX/lib/libopus.lib" ] && [ ! -f "$PREFIX/lib/libopus.a" ]; then
+  cp "$PREFIX/lib/libopus.lib" "$PREFIX/lib/libopus.a"
+fi
 
 # 2. Build libvpx (BSD-3-Clause)
 rm -rf "$WORK/libvpx-src" && mkdir -p "$WORK/libvpx-src"
 tar -xzf "$WORK/libvpx.tar.gz" -C "$WORK/libvpx-src" --strip-components=1
 (
   cd "$WORK/libvpx-src"
-  ./configure --prefix="$PREFIX" --disable-examples --disable-tools --disable-docs --disable-unit-tests --enable-pic --disable-vp9-highbitdepth --enable-static --disable-shared "${LIBVPX_EXTRA_FLAGS[@]}"
+  ./configure --prefix="$PREFIX" --disable-examples --disable-tools --disable-docs --disable-unit-tests --enable-pic --disable-vp9-highbitdepth --enable-static --disable-shared ${LIBVPX_EXTRA_FLAGS[@]+"${LIBVPX_EXTRA_FLAGS[@]}"}
   make -j"$JOBS"
   make install
 )
@@ -138,7 +141,10 @@ tar -xzf "$WORK/ffmpeg.tar.gz" -C "$WORK/ffmpeg-src" --strip-components=1
     --enable-libopus \
     --disable-libx264 \
     --disable-libx265 \
-    "${EXTRA_FFMPEG_FLAGS[@]}"
+    ${EXTRA_FFMPEG_FLAGS[@]+"${EXTRA_FFMPEG_FLAGS[@]}"} || {
+      tail -n 60 ffbuild/config.log || true
+      exit 1
+    }
   make -j"$JOBS"
   make install
 )
