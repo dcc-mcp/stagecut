@@ -15,6 +15,14 @@ use crate::screenplay::Rect;
 static DEJAVU_BYTES: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
 static FONT: OnceLock<Font> = OnceLock::new();
 
+pub fn set_presentation_font(path: &std::path::Path) -> Result<()> {
+    let bytes = std::fs::read(path)?;
+    let font = Font::from_bytes(bytes, FontSettings::default())
+        .map_err(|reason| anyhow::anyhow!("Read presentation font: {reason}"))?;
+    FONT.set(font)
+        .map_err(|_| anyhow::anyhow!("Presentation font was already initialized"))
+}
+
 pub fn embedded_font() -> &'static Font {
     FONT.get_or_init(|| {
         Font::from_bytes(DEJAVU_BYTES, FontSettings::default())

@@ -11,9 +11,7 @@ use stagecut::ffmpeg_ffi::Ffmpeg;
 use stagecut::media::{inspect_video, render_screenplay, render_single_frame};
 use stagecut::model::CompiledStory;
 use stagecut::motion::sample_motion_curve;
-use stagecut::record::{
-    run_record, run_screenshot, CursorMode, RecordRequest, ScreenshotRequest,
-};
+use stagecut::record::{run_record, run_screenshot, CursorMode, RecordRequest, ScreenshotRequest};
 use stagecut::screenplay::{load_screenplay, screenplay_schema};
 
 const VERSION_STRING: &str = env!("CARGO_PKG_VERSION");
@@ -28,6 +26,10 @@ struct Cli {
     /// Emit compact machine-readable results and errors
     #[arg(long, global = true)]
     json: bool,
+
+    /// Presentation font for captions and key badges (TTF, OTF or TTC)
+    #[arg(long, global = true)]
+    font: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -44,12 +46,16 @@ enum Command {
     #[command(group(
         ArgGroup::new("source")
             .required(true)
-            .args(["list", "screen", "window"])
+            .args(["list", "list_microphones", "screen", "window"])
     ))]
     Record {
         /// List capturable sources without prompting for permission
         #[arg(long)]
         list: bool,
+
+        /// List Windows microphone names without opening a capture stream
+        #[arg(long)]
+        list_microphones: bool,
 
         /// Request macOS Screen Recording permission when listing
         #[arg(long)]
@@ -66,6 +72,14 @@ enum Command {
         /// Include system audio in the WebM recording on macOS
         #[arg(long)]
         system_audio: bool,
+
+        /// Record the default Windows microphone, or select one with --microphone=NAME
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "", value_name = "NAME")]
+        microphone: Option<String>,
+
+        /// Record clicks and editing shortcuts in the foreground target window
+        #[arg(long, requires = "window")]
+        input_events: bool,
 
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
@@ -188,6 +202,9 @@ fn load_and_compile(screenplay_path: &PathBuf) -> Result<CompiledStory> {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if let Some(path) = &cli.font {
+        stagecut::compositor::set_presentation_font(path)?;
+    }
     let compact = cli.json;
     match cli.command {
         Command::Schema => {
@@ -208,10 +225,13 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Record {
             list,
+            list_microphones,
             request_permission,
             screen,
             window,
             system_audio,
+            microphone,
+            input_events,
             output,
             fps,
             duration_ms,
@@ -219,10 +239,13 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let req = RecordRequest {
                 list,
+                list_microphones,
                 request_permission,
                 screen,
                 window,
                 system_audio,
+                microphone,
+                input_events,
                 output,
                 fps,
                 duration_ms,
