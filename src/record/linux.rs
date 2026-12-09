@@ -64,15 +64,19 @@ pub fn list_sources() -> Result<Listing> {
         .and_then(|c| c.reply().ok())
         .map(|r| r.atom);
 
-    if let Ok(tree) = conn.query_tree(root).and_then(|c| c.reply()) {
+    if let Some(tree) = conn.query_tree(root).ok().and_then(|c| c.reply().ok()) {
         for win in tree.children {
-            let Ok(attrs) = conn.get_window_attributes(win).and_then(|c| c.reply()) else {
+            let Some(attrs) = conn
+                .get_window_attributes(win)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            else {
                 continue;
             };
             if attrs.map_state != MapState::VIEWABLE {
                 continue;
             }
-            let Ok(geom) = conn.get_geometry(win).and_then(|c| c.reply()) else {
+            let Some(geom) = conn.get_geometry(win).ok().and_then(|c| c.reply().ok()) else {
                 continue;
             };
             if geom.width == 0 || geom.height == 0 {
@@ -115,9 +119,10 @@ fn read_window_title(
     utf8_string: Option<u32>,
 ) -> Option<String> {
     if let (Some(prop), Some(ty)) = (net_wm_name, utf8_string) {
-        if let Ok(reply) = conn
+        if let Some(reply) = conn
             .get_property(false, win, prop, ty, 0, 1024)
-            .and_then(|c| c.reply().map_err(Into::into))
+            .ok()
+            .and_then(|c| c.reply().ok())
         {
             let s = String::from_utf8_lossy(&reply.value).trim().to_string();
             if !s.is_empty() {

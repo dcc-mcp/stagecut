@@ -98,7 +98,7 @@ rm -rf "$WORK/libvpx-src" && mkdir -p "$WORK/libvpx-src"
 tar -xzf "$WORK/libvpx.tar.gz" -C "$WORK/libvpx-src" --strip-components=1
 (
   cd "$WORK/libvpx-src"
-  ./configure --prefix="$PREFIX" --disable-examples --disable-tools --disable-docs --disable-unit-tests --enable-pic --enable-vp9-highbitdepth=no --enable-static --disable-shared "${LIBVPX_EXTRA_FLAGS[@]}"
+  ./configure --prefix="$PREFIX" --disable-examples --disable-tools --disable-docs --disable-unit-tests --enable-pic --disable-vp9-highbitdepth --enable-static --disable-shared "${LIBVPX_EXTRA_FLAGS[@]}"
   make -j"$JOBS"
   make install
 )

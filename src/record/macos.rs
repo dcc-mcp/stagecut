@@ -9,6 +9,7 @@ use image::RgbaImage;
 
 use super::{CursorMode, Listing, PlatformCaptureSession, Source};
 
+#[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;

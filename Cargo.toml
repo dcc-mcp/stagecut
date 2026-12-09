@@ -5,7 +5,6 @@ edition = "2021"
 description = "Declarative JSON screenplay demo video renderer, screenshot annotator, and screen capture CLI for PR demos and DCC showcases"
 license = "Apache-2.0"
 repository = "https://github.com/dcc-mcp/stagecut"
-homepage = "https://github.com/dcc-mcp/stagecut"
 readme = "README.md"
 keywords = ["demo", "video", "screenplay", "vp9", "dcc-mcp"]
 categories = ["command-line-utilities", "multimedia::video"]
