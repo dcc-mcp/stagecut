@@ -1,0 +1,319 @@
+use std::f32::consts::TAU;
+use std::fs;
+use std::path::Path;
+
+use image::{Rgba, RgbaImage};
+use stagecut::annotation::annotate_screenshot;
+use stagecut::capture::encode_capture;
+use stagecut::ffmpeg_ffi::Ffmpeg;
+use stagecut::media::{
+    inspect_video, render_screenplay, render_single_frame, EncodeProfile, WebmEncoder,
+};
+use stagecut::model::{format_shortcut, CompiledStory};
+use stagecut::motion::{cubic_bezier_ease_out, sample_motion_curve, CursorTrack};
+use stagecut::record::system_audio::{AudioChunk, SystemAudioQueue};
+use stagecut::scaling::{catmull_rom, resample_bicubic, Crop, View};
+use stagecut::screenplay::{
+    checked_example_screenplay, parse_hex_color, proportional_even_height, screenplay_schema,
+    Platform, Screenplay,
+};
+use tempfile::TempDir;
+
+fn ffmpeg_available() -> bool {
+    Ffmpeg::get().is_ok()
+}
+
+fn make_gradient_frame(w: u32, h: u32, shift: u32) -> RgbaImage {
+    let mut img = RgbaImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let r = ((x + shift) % 256) as u8;
+            let g = ((y * 2 + shift) % 256) as u8;
+            let b = (((x ^ y) + shift) % 256) as u8;
+            img.put_pixel(x, y, Rgba([r, g, b, 255]));
+        }
+    }
+    img
+}
+
+fn create_synthetic_webm(path: &Path, w: u32, h: u32, fps: u32, frames: usize, with_audio: bool) {
+    let mut enc = WebmEncoder::create(
+        path,
+        w,
+        h,
+        fps,
+        EncodeProfile::Offline,
+        if with_audio { Some(2) } else { None },
+    )
+    .expect("create WebmEncoder");
+
+    for i in 0..frames {
+        let img = make_gradient_frame(w, h, (i as u32) * 5);
+        enc.encode_rgba(&img, i as i64).expect("encode frame");
+    }
+
+    if with_audio {
+        let total_samples = ((frames as f64) * 48_000.0 / (fps as f64)).round() as usize;
+        let mut stereo = Vec::with_capacity(total_samples * 2);
+        for s in 0..total_samples {
+            let t = s as f32 / 48_000.0;
+            let v = (TAU * 440.0 * t).sin() * 0.25;
+            stereo.push(v);
+            stereo.push(v);
+        }
+        enc.push_audio_samples(&stereo).expect("push audio");
+    }
+
+    enc.finish().expect("finish webm");
+}
+
+#[test]
+fn schema_has_expected_defs_and_valid_example() {
+    let schema = screenplay_schema();
+    assert_eq!(schema["title"], "Screenplay");
+    let defs = schema["$defs"].as_object().expect("$defs object");
+    for key in [
+        "Recording",
+        "Edit",
+        "Render",
+        "Clip",
+        "Cover",
+        "Audio",
+        "Camera",
+        "Caption",
+        "Overlay",
+        "Event",
+        "Style",
+        "Crop",
+        "Rect",
+        "Point",
+        "Dimensions",
+        "Platform",
+        "Button",
+        "TypingDisplay",
+    ] {
+        assert!(defs.contains_key(key), "missing $defs.{key}");
+    }
+
+    let example_val = checked_example_screenplay();
+    let sp: Screenplay = serde_json::from_value(example_val).expect("example parses");
+    assert_eq!(sp.version, 1);
+    assert_eq!(sp.edit.clips.len(), 3);
+}
+
+#[test]
+fn shortcut_formatting_matches_all_platforms() {
+    assert_eq!(
+        format_shortcut(Platform::Macos, &["CMD".into(), "SHIFT".into()], "K"),
+        "⌘ ⇧ K"
+    );
+    assert_eq!(
+        format_shortcut(Platform::Macos, &["CTRL".into(), "OPTION".into()], "Enter"),
+        "⌃ ⌥ ↵"
+    );
+    assert_eq!(
+        format_shortcut(Platform::Windows, &["CMD".into(), "CTRL".into()], "Escape"),
+        "Super + Ctrl + Esc"
+    );
+    assert_eq!(
+        format_shortcut(Platform::Linux, &["ALT".into(), "SHIFT".into()], "ArrowLeft"),
+        "Alt + Shift + ←"
+    );
+}
+
+#[test]
+fn color_and_dimension_helpers() {
+    assert_eq!(parse_hex_color("#4a8fff").unwrap(), [0x4a, 0x8f, 0xff]);
+    assert!(parse_hex_color("4a8fff").is_err());
+    assert!(parse_hex_color("#12345").is_err());
+    assert_eq!(proportional_even_height(960, 1920, 1080), 540);
+    assert_eq!(proportional_even_height(640, 640, 360), 360);
+}
+
+#[test]
+fn cubic_bezier_and_catmull_rom_properties() {
+    assert_eq!(cubic_bezier_ease_out(0.0), 0.0);
+    assert_eq!(cubic_bezier_ease_out(1.0), 1.0);
+    let mid = cubic_bezier_ease_out(0.5);
+    assert!(mid > 0.8 && mid < 0.99, "ease-out midpoint was {mid}");
+
+    assert!((catmull_rom(0.0) - 1.0).abs() < 1e-12);
+    assert!(catmull_rom(1.0).abs() < 1e-12);
+    assert!(catmull_rom(2.0).abs() < 1e-12);
+
+    let src = make_gradient_frame(64, 36, 0);
+    let crop = Crop {
+        x: 0,
+        y: 0,
+        width: 64,
+        height: 36,
+    };
+    let view = View::from_camera(
+        crop,
+        stagecut::motion::CameraState {
+            center_norm: [0.5, 0.5],
+            zoom: 1.0,
+        },
+        64,
+        36,
+    );
+    let same = resample_bicubic(&src, view, 64, 36);
+    assert_eq!(same.as_raw(), src.as_raw());
+
+    let zoomed_view = View::from_camera(
+        crop,
+        stagecut::motion::CameraState {
+            center_norm: [0.5, 0.5],
+            zoom: 2.0,
+        },
+        64,
+        36,
+    );
+    let zoomed = resample_bicubic(&src, zoomed_view, 64, 36);
+    assert_eq!(zoomed.dimensions(), (64, 36));
+}
+
+#[test]
+fn system_audio_queue_handles_gaps_and_overlaps() {
+    let mut q = SystemAudioQueue::new(2);
+    q.push(AudioChunk {
+        pts_samples: 1000,
+        samples: vec![0.5; 200],
+    });
+    assert_eq!(q.written_samples(), 100);
+
+    q.push(AudioChunk {
+        pts_samples: 2100,
+        samples: vec![0.25; 200],
+    });
+    assert_eq!(q.written_samples(), 1200);
+    let all = q.drain_all();
+    assert_eq!(all.len(), 2400);
+    assert_eq!(all[0], 0.5);
+    assert_eq!(all[400], 0.0);
+    assert_eq!(*all.last().unwrap(), 0.25);
+}
+
+#[test]
+fn annotate_screenshot_works_without_ffmpeg() {
+    let dir = TempDir::new().expect("tempdir");
+    let raw_png = dir.path().join("raw.png");
+    make_gradient_frame(320, 180, 12).save(&raw_png).unwrap();
+
+    let ann_json = dir.path().join("ann.json");
+    fs::write(
+        &ann_json,
+        r#"{"caption":"Standalone screenshot annotation","highlights":[{"x":40,"y":30,"width":120,"height":80}],"redactions":[{"x":5,"y":5,"width":30,"height":15}]}"#,
+    )
+    .unwrap();
+    let ann_png = dir.path().join("annotated.png");
+    let ann_rep = annotate_screenshot(&raw_png, &ann_json, &ann_png).expect("annotate");
+    assert_eq!(ann_rep.dimensions[0], 320);
+    assert!(ann_rep.dimensions[1] > 180);
+    assert_eq!(ann_rep.mime_type, "image/png");
+    // Non-overwriting check
+    assert!(annotate_screenshot(&raw_png, &ann_json, &ann_png).is_err());
+}
+
+#[test]
+fn e2e_render_with_audio_frame_and_encode_capture() {
+    if !ffmpeg_available() {
+        eprintln!("Skipping FFmpeg E2E test: set STAGECUT_FFMPEG_DIR to FFmpeg 8.1 shared libraries to enable");
+        return;
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+
+    let src_audio_webm = dir.path().join("source_audio.webm");
+    create_synthetic_webm(&src_audio_webm, 320, 180, 24, 72, true);
+    let info = inspect_video(&src_audio_webm).expect("inspect source_audio.webm");
+    assert_eq!(info.width, 320);
+    assert_eq!(info.height, 180);
+    assert_eq!(info.codec, "vp9");
+    assert_eq!(info.pixel_format, "yuv420p");
+    assert_eq!(info.audio_streams, 1);
+
+    let sp_audio_path = dir.path().join("sp_audio.json");
+    let sp_audio_json = serde_json::json!({
+        "version": 1,
+        "recording": {
+            "path": "source_audio.webm",
+            "platform": "windows",
+            "events": [
+                { "type": "move", "source_ms": 0, "position": { "x": 40, "y": 40 } },
+                { "type": "shortcut", "source_ms": 500, "key": "S", "modifiers": ["CTRL"] },
+                { "type": "click", "source_ms": 1000, "position": { "x": 260, "y": 120 } },
+                { "type": "typing", "source_ms": 1500, "display": { "mode": "count", "characters": 6 } }
+            ]
+        },
+        "edit": {
+            "clips": [{ "start_ms": 500, "end_ms": 2500, "speed": 1.0 }],
+            "cover": { "at_ms": 800 },
+            "audio": { "source_track": 0 },
+            "camera": [
+                { "at_ms": 0, "center": { "x": 160, "y": 90 }, "zoom": 1.0 },
+                { "at_ms": 600, "center": { "x": 220, "y": 110 }, "zoom": 1.4 }
+            ],
+            "captions": [{ "start_ms": 0, "end_ms": 1800, "text": "Audio preserved at 1x" }],
+            "highlights": [{ "start_ms": 400, "end_ms": 1400, "rect": { "x": 180, "y": 70, "width": 100, "height": 80 } }],
+            "redactions": [{ "start_ms": 0, "end_ms": 2000, "rect": { "x": 10, "y": 10, "width": 50, "height": 20 } }],
+            "style": { "accent": "#4a8fff" }
+        },
+        "render": { "width": 320, "height": 180, "fps": 24 }
+    });
+    fs::write(&sp_audio_path, serde_json::to_string_pretty(&sp_audio_json).unwrap()).unwrap();
+
+    let sp: Screenplay = serde_json::from_value(sp_audio_json).unwrap();
+    let story = CompiledStory::compile(&sp, &sp_audio_path, &info).expect("compile audio story");
+    assert_eq!(story.audio_source_track, Some(0));
+    assert_eq!(story.story_frames, 48);
+
+    let track = CursorTrack::build(&story);
+    assert!(track.sample_at(500.0).is_some());
+    assert!(!sample_motion_curve(&story, 100).is_empty());
+
+    let out_audio_webm = dir.path().join("demo_audio.webm");
+    let report = render_screenplay(&story, &out_audio_webm).expect("render with audio");
+    assert_eq!(report.frames, 49);
+    assert_eq!(report.story_frames, 48);
+    assert_eq!(report.audio_streams, 1);
+    assert_eq!(report.source_audio_track, Some(0));
+    assert_eq!(report.codec, "vp9");
+    assert_eq!(report.pixel_format, "yuv420p");
+
+    assert!(render_screenplay(&story, &out_audio_webm).is_err());
+
+    let frame_png = dir.path().join("frame800.png");
+    render_single_frame(&story, 800, &frame_png).expect("render single frame");
+    assert!(frame_png.is_file());
+
+    let cap_dir = dir.path().join("cap");
+    fs::create_dir_all(&cap_dir).unwrap();
+    make_gradient_frame(320, 180, 0).save(cap_dir.join("f0.png")).unwrap();
+    make_gradient_frame(320, 180, 50).save(cap_dir.join("f1.png")).unwrap();
+    let manifest_path = cap_dir.join("manifest.json");
+    fs::write(
+        &manifest_path,
+        serde_json::json!({
+            "viewport": { "width": 320, "height": 180, "dpr": 1 },
+            "source": "unit-test",
+            "stopEpochSeconds": 1002.0,
+            "events": [
+                { "type": "pointermove", "epochSeconds": 1000.0, "x": 10, "y": 20, "button": 0 },
+                { "type": "click", "epochSeconds": 1001.0, "x": 160, "y": 90, "button": 0 }
+            ],
+            "frames": [
+                { "file": "f0.png", "epochSeconds": 1000.0, "metadata": { "offsetTop": 0, "pageScaleFactor": 1 } },
+                { "file": "f1.png", "epochSeconds": 1001.0, "metadata": { "offsetTop": 0, "pageScaleFactor": 1 } }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let encoded_cap = dir.path().join("captured.webm");
+    let cap_res = encode_capture(&manifest_path, &encoded_cap, 24).expect("encode-capture");
+    assert_eq!(cap_res.capture.frames, 48);
+    assert_eq!(cap_res.recording.events.len(), 2);
+    assert!(encoded_cap.with_extension("json").is_file());
+}

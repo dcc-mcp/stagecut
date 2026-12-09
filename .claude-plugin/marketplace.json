@@ -1,0 +1,19 @@
+{
+  "name": "stagecut",
+  "owner": {
+    "name": "DCC-MCP",
+    "url": "https://github.com/dcc-mcp"
+  },
+  "description": "Record desktop, browser, and DCC-MCP workflows and render declarative JSON screenplays into verified VP9 WebM demo videos and annotated PR screenshots.",
+  "plugins": [
+    {
+      "name": "stagecut",
+      "source": "./plugins/stagecut",
+      "description": "Record desktop, browser, and DCC-MCP workflows and render declarative JSON screenplays into verified VP9 WebM demo videos and annotated PR screenshots.",
+      "version": "0.4.0",
+      "author": {
+        "name": "DCC-MCP"
+      }
+    }
+  ]
+}

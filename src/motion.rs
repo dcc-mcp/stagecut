@@ -1,0 +1,708 @@
+use serde::Serialize;
+
+use crate::model::{CompiledCameraKeyframe, CompiledStory, MappedPointerEvent};
+
+const REST_ANGLE_DEG: f64 = 134.0;
+const REST_DIR: [f64; 2] = [-0.694_658_370_458_997_3, 0.719_339_800_338_651_2];
+const SHORT_MOVE_THRESHOLD_PX: f64 = 320.0;
+const SHORT_RESPONSE_S: f64 = 0.19;
+const SIM_HZ: f64 = 60.0;
+const MAX_SIM_STEPS: usize = 300;
+const MARGIN_PX: f64 = 20.0;
+
+#[derive(Debug, Clone, Copy)]
+pub struct CameraState {
+    pub center_norm: [f64; 2],
+    pub zoom: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CursorSample {
+    pub position: [f64; 2],
+    pub rotation: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MotionPoint {
+    pub at_ms: i64,
+    pub position: [f64; 2],
+    pub rotation: f64,
+}
+
+#[derive(Debug, Clone)]
+struct Waypoint {
+    at_ms: f64,
+    pos: [f64; 2],
+    is_click: bool,
+    is_double_click: bool,
+    is_drag: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CubicSeg {
+    p1: [f64; 2],
+    p2: [f64; 2],
+    p3: [f64; 2],
+}
+
+#[derive(Debug, Clone)]
+struct BezierPath {
+    start: [f64; 2],
+    end: [f64; 2],
+    segments: Vec<CubicSeg>,
+    #[allow(dead_code)]
+    curved: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CursorTrack {
+    waypoints: Vec<Waypoint>,
+    segments: Vec<Vec<CursorSample>>,
+    reduced_motion: bool,
+}
+
+impl CursorTrack {
+    pub fn build(story: &CompiledStory) -> Self {
+        let mut waypoints = Vec::new();
+        for ev in &story.pointer_events {
+            match ev {
+                MappedPointerEvent::Move {
+                    at_ms, position, ..
+                }
+                | MappedPointerEvent::Scroll {
+                    at_ms, position, ..
+                } => {
+                    waypoints.push(Waypoint {
+                        at_ms: *at_ms,
+                        pos: [position.x, position.y],
+                        is_click: false,
+                        is_double_click: false,
+                        is_drag: false,
+                    });
+                }
+                MappedPointerEvent::Click {
+                    at_ms, position, ..
+                } => {
+                    // Add an approach dwell waypoint before clicks if there is a preceding pause.
+                    insert_approach_waypoint(&mut waypoints, *at_ms, [position.x, position.y]);
+                    waypoints.push(Waypoint {
+                        at_ms: *at_ms,
+                        pos: [position.x, position.y],
+                        is_click: true,
+                        is_double_click: false,
+                        is_drag: false,
+                    });
+                }
+                MappedPointerEvent::DoubleClick {
+                    at_ms, position, ..
+                } => {
+                    insert_approach_waypoint(&mut waypoints, *at_ms, [position.x, position.y]);
+                    waypoints.push(Waypoint {
+                        at_ms: *at_ms,
+                        pos: [position.x, position.y],
+                        is_click: true,
+                        is_double_click: true,
+                        is_drag: false,
+                    });
+                }
+                MappedPointerEvent::Drag {
+                    at_ms, from, to, ..
+                } => {
+                    insert_approach_waypoint(&mut waypoints, *at_ms, [from.x, from.y]);
+                    // If cursor isn't already at `from`, arrive at `from` slightly before drag.
+                    if let Some(last) = waypoints.last() {
+                        let d = hypot(from.x - last.pos[0], from.y - last.pos[1]);
+                        if d >= 0.5 && *at_ms > last.at_ms {
+                            let mid_t = (last.at_ms + (*at_ms - last.at_ms) * 0.5).min(*at_ms);
+                            waypoints.push(Waypoint {
+                                at_ms: mid_t,
+                                pos: [from.x, from.y],
+                                is_click: false,
+                                is_double_click: false,
+                                is_drag: true,
+                            });
+                        } else {
+                            waypoints.last_mut().unwrap().is_drag = true;
+                        }
+                    } else {
+                        waypoints.push(Waypoint {
+                            at_ms: (*at_ms - 200.0).max(0.0),
+                            pos: [from.x, from.y],
+                            is_click: false,
+                            is_double_click: false,
+                            is_drag: true,
+                        });
+                    }
+                    waypoints.push(Waypoint {
+                        at_ms: *at_ms,
+                        pos: [to.x, to.y],
+                        is_click: false,
+                        is_double_click: false,
+                        is_drag: false,
+                    });
+                }
+            }
+        }
+
+        let mut segments = Vec::new();
+        if !story.reduced_motion && waypoints.len() >= 2 {
+            let w = story.source_width as f64;
+            let h = story.source_height as f64;
+            for pair in waypoints.windows(2) {
+                let start = pair[0].pos;
+                let end = pair[1].pos;
+                let samples = build_segment_samples(start, end, w, h);
+                segments.push(samples);
+            }
+        }
+
+        Self {
+            waypoints,
+            segments,
+            reduced_motion: story.reduced_motion,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.waypoints.is_empty()
+    }
+
+    pub fn sample_at(&self, at_ms: f64) -> Option<CursorSample> {
+        if self.waypoints.is_empty() {
+            return None;
+        }
+        if self.reduced_motion || self.waypoints.len() == 1 {
+            let mut chosen = &self.waypoints[0];
+            for wp in &self.waypoints {
+                if at_ms >= wp.at_ms {
+                    chosen = wp;
+                } else {
+                    break;
+                }
+            }
+            return Some(CursorSample {
+                position: chosen.pos,
+                rotation: 0.0,
+            });
+        }
+
+        if at_ms <= self.waypoints[0].at_ms {
+            return Some(CursorSample {
+                position: self.waypoints[0].pos,
+                rotation: 0.0,
+            });
+        }
+
+        for i in 0..self.segments.len() {
+            let w0 = &self.waypoints[i];
+            let w1 = &self.waypoints[i + 1];
+            if at_ms <= w1.at_ms {
+                let samples = &self.segments[i];
+                if samples.len() <= 1 {
+                    return Some(samples[0]);
+                }
+                let seg_dur_s = ((w1.at_ms - w0.at_ms) / 1000.0).max(0.001);
+                let last_idx = (samples.len() - 1) as f64;
+                let anim_dur_s = (last_idx / SIM_HZ).min(seg_dur_s);
+                let elapsed_s = ((at_ms - w0.at_ms) / 1000.0).max(0.0);
+                let fidx = ((elapsed_s / anim_dur_s) * last_idx).min(last_idx);
+                let i0 = (fidx.floor() as usize).min(samples.len() - 1);
+                let i1 = (i0 + 1).min(samples.len() - 1);
+                let frac = fidx - i0 as f64;
+                let a = samples[i0];
+                let b = samples[i1];
+                return Some(CursorSample {
+                    position: [
+                        a.position[0] + (b.position[0] - a.position[0]) * frac,
+                        a.position[1] + (b.position[1] - a.position[1]) * frac,
+                    ],
+                    rotation: a.rotation + (b.rotation - a.rotation) * frac,
+                });
+            }
+        }
+
+        let last = self.waypoints.last().unwrap();
+        Some(CursorSample {
+            position: last.pos,
+            rotation: 0.0,
+        })
+    }
+
+    /// Compute click bounce / drag press scale multiplier at `at_ms`.
+    pub fn click_scale_at(&self, at_ms: f64) -> f64 {
+        if self.reduced_motion {
+            return 1.0;
+        }
+        // Check active drag interval -> holds at 0.86
+        for pair in self.waypoints.windows(2) {
+            if pair[0].is_drag && at_ms >= pair[0].at_ms && at_ms < pair[1].at_ms {
+                return 0.86;
+            }
+        }
+        // Check click / double_click bounce (260ms window)
+        for wp in &self.waypoints {
+            if !wp.is_click {
+                continue;
+            }
+            let dt = at_ms - wp.at_ms;
+            if !(0.0..=260.0).contains(&dt) {
+                continue;
+            }
+            if wp.is_double_click {
+                let phase = (dt % 130.0) / 65.0;
+                let u = if phase <= 1.0 { phase } else { 2.0 - phase };
+                return 1.0 - 0.22 * smootherstep(u.clamp(0.0, 1.0));
+            }
+            if dt <= 91.0 {
+                let s = smootherstep((dt / 91.0).clamp(0.0, 1.0));
+                return 1.0 - 0.22 * s;
+            } else if dt <= 182.0 {
+                let s = smootherstep(((dt - 91.0) / 91.0).clamp(0.0, 1.0));
+                return 0.78 + 0.30 * s;
+            } else {
+                let s = smootherstep(((dt - 182.0) / 78.0).clamp(0.0, 1.0));
+                return 1.08 - 0.08 * s;
+            }
+        }
+        1.0
+    }
+}
+
+fn insert_approach_waypoint(waypoints: &mut Vec<Waypoint>, target_ms: f64, target_pos: [f64; 2]) {
+    let Some(prev) = waypoints.last().cloned() else {
+        return;
+    };
+    let dist = hypot(target_pos[0] - prev.pos[0], target_pos[1] - prev.pos[1]);
+    let gap = target_ms - prev.at_ms;
+    if dist < 0.5 || gap <= 0.0 {
+        return;
+    }
+    // Estimated travel duration based on distance (~380ms for short moves, up to 540ms for long moves)
+    let travel_ms = (120.0 + dist * 1.15).clamp(120.0, 540.0);
+    let depart_ms = target_ms - travel_ms;
+    if depart_ms > prev.at_ms + 70.0 {
+        waypoints.push(Waypoint {
+            at_ms: depart_ms,
+            pos: prev.pos,
+            is_click: false,
+            is_double_click: false,
+            is_drag: false,
+        });
+    }
+}
+
+fn build_segment_samples(
+    start: [f64; 2],
+    end: [f64; 2],
+    width: f64,
+    height: f64,
+) -> Vec<CursorSample> {
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    let dist = hypot(dx, dy);
+    if dist < 0.5 {
+        return vec![CursorSample {
+            position: end,
+            rotation: 0.0,
+        }];
+    }
+
+    if dist <= SHORT_MOVE_THRESHOLD_PX {
+        let p1 = [start[0] + dx / 3.0, start[1] + dy / 3.0];
+        let p2 = [start[0] + 2.0 * dx / 3.0, start[1] + 2.0 * dy / 3.0];
+        let path = BezierPath {
+            start,
+            end,
+            segments: vec![CubicSeg { p1, p2, p3: end }],
+            curved: false,
+        };
+        let mut samples = simulate_spring_along_path(&path, SHORT_RESPONSE_S, false);
+        for s in &mut samples {
+            s.rotation = 0.0;
+        }
+        return samples;
+    }
+
+    // Long movement (> 320 px): generate candidate curved Bezier paths and pick the smoothest in-bounds path.
+    let ux = if dist > 0.001 { dx / dist } else { 1.0 };
+    let uy = if dist > 0.001 { dy / dist } else { 0.0 };
+    let handle_start = (dist * 0.45).clamp(48.0, 640.0).min(dist * 0.9);
+    let handle_end = (dist * 0.45).clamp(48.0, 640.0).min(dist * 0.9);
+
+    let c1_base = [
+        start[0] + REST_DIR[0] * handle_start,
+        start[1] + REST_DIR[1] * handle_start,
+    ];
+    let c2_base = [
+        end[0] - REST_DIR[0] * handle_end,
+        end[1] - REST_DIR[1] * handle_end,
+    ];
+
+    let mut candidates = Vec::new();
+    // Direct 1-segment curves using resting pointer tangent
+    candidates.push(BezierPath {
+        start,
+        end,
+        segments: vec![CubicSeg {
+            p1: c1_base,
+            p2: c2_base,
+            p3: end,
+        }],
+        curved: true,
+    });
+    candidates.push(BezierPath {
+        start,
+        end,
+        segments: vec![CubicSeg {
+            p1: [
+                start[0] + REST_DIR[0] * handle_start * 0.65,
+                start[1] + REST_DIR[1] * handle_start * 0.65,
+            ],
+            p2: [
+                end[0] - REST_DIR[0] * handle_end * 0.65,
+                end[1] - REST_DIR[1] * handle_end * 0.65,
+            ],
+            p3: end,
+        }],
+        curved: true,
+    });
+
+    // Two-segment swoop arcs (left and right normals) at several bow amplitudes
+    let mid = [(start[0] + end[0]) * 0.5, (start[1] + end[1]) * 0.5];
+    let perp = [-uy, ux];
+    let bow_amp = (dist * 0.28).clamp(50.0, 520.0);
+    let tangent_len = (dist * 0.25).clamp(38.0, 440.0);
+
+    for &scale in &[0.35_f64, 0.65, 1.0] {
+        for &sign in &[1.0_f64, -1.0] {
+            let apex = [
+                mid[0] + perp[0] * bow_amp * scale * sign,
+                mid[1] + perp[1] * bow_amp * scale * sign,
+            ];
+            let m_in = [
+                apex[0] - ux * tangent_len * 0.65,
+                apex[1] - uy * tangent_len * 0.65,
+            ];
+            let m_out = [
+                apex[0] + ux * tangent_len * 0.65,
+                apex[1] + uy * tangent_len * 0.65,
+            ];
+            candidates.push(BezierPath {
+                start,
+                end,
+                segments: vec![
+                    CubicSeg {
+                        p1: c1_base,
+                        p2: m_in,
+                        p3: apex,
+                    },
+                    CubicSeg {
+                        p1: m_out,
+                        p2: c2_base,
+                        p3: end,
+                    },
+                ],
+                curved: true,
+            });
+        }
+    }
+
+    let best = candidates
+        .into_iter()
+        .min_by(|a, b| {
+            let sa = score_path(a, width, height);
+            let sb = score_path(b, width, height);
+            sa.total_cmp(&sb)
+        })
+        .unwrap();
+
+    let response_s = SHORT_RESPONSE_S + 0.22 * ((dist - 180.0) / 760.0).clamp(0.0, 1.0);
+    simulate_spring_along_path(&best, response_s, true)
+}
+
+fn score_path(path: &BezierPath, width: f64, height: f64) -> f64 {
+    let mut in_bounds = path.start[0] >= MARGIN_PX
+        && path.start[0] <= width - MARGIN_PX
+        && path.start[1] >= MARGIN_PX
+        && path.start[1] <= height - MARGIN_PX;
+    let mut prev_pt = path.start;
+    let mut prev_angle: Option<f64> = None;
+    let mut energy = 0.0_f64;
+    let mut max_turn = 0.0_f64;
+    let mut total_turn = 0.0_f64;
+    let mut length = 0.0_f64;
+
+    let mut seg_start = path.start;
+    for seg in &path.segments {
+        for step in 1..=24 {
+            let t = step as f64 / 24.0;
+            let pt = eval_cubic(seg_start, seg.p1, seg.p2, seg.p3, t);
+            if pt[0] < MARGIN_PX
+                || pt[0] > width - MARGIN_PX
+                || pt[1] < MARGIN_PX
+                || pt[1] > height - MARGIN_PX
+            {
+                in_bounds = false;
+            }
+            let d = hypot(pt[0] - prev_pt[0], pt[1] - prev_pt[1]);
+            length += d;
+            if d > 0.01 {
+                let ang = (pt[1] - prev_pt[1]).atan2(pt[0] - prev_pt[0]);
+                if let Some(pa) = prev_angle {
+                    let mut delta = (pa - ang + std::f64::consts::PI)
+                        .rem_euclid(std::f64::consts::TAU)
+                        - std::f64::consts::PI;
+                    if delta < -std::f64::consts::PI {
+                        delta += std::f64::consts::TAU;
+                    }
+                    energy += delta * delta;
+                    let ad = delta.abs();
+                    max_turn = max_turn.max(ad);
+                    total_turn += ad;
+                }
+                prev_angle = Some(ang);
+            }
+            prev_pt = pt;
+        }
+        seg_start = seg.p3;
+    }
+
+    let direct = hypot(path.end[0] - path.start[0], path.end[1] - path.start[1]).max(1.0);
+    let detour = (length / direct - 1.0).max(0.0);
+    let oob_penalty = if in_bounds { 0.0 } else { 100.0 };
+    oob_penalty + energy * 2.2 + max_turn * 0.7 + total_turn * 0.12 + detour * 0.42
+}
+
+fn simulate_spring_along_path(
+    path: &BezierPath,
+    response_s: f64,
+    #[allow(dead_code)]
+    curved: bool,
+) -> Vec<CursorSample> {
+    let omega = std::f64::consts::TAU / response_s.max(0.01);
+    let stiffness = omega * omega;
+    let damping = 1.8 * omega;
+    let settle_vel = if curved { 12.0 } else { 0.01 };
+
+    let mut samples = Vec::with_capacity(64);
+    samples.push(CursorSample {
+        position: path.start,
+        rotation: 0.0,
+    });
+
+    let mut pos = 0.0_f64;
+    let mut vel = 0.0_f64;
+
+    for step in 0..MAX_SIM_STEPS {
+        let acc = (1.0 - pos) * stiffness - vel * damping;
+        vel += acc / SIM_HZ;
+        pos += vel / SIM_HZ;
+
+        let settled = pos >= 0.999 && vel.abs() <= settle_vel;
+        if settled {
+            pos = 1.0;
+            vel = 0.0;
+        }
+
+        let u = pos.clamp(0.0, 1.0);
+        let (pt, tangent) = eval_path_with_tangent(path, u);
+        let rot = if !curved || settled {
+            0.0
+        } else {
+            compute_heading_rotation(tangent, u)
+        };
+        samples.push(CursorSample {
+            position: pt,
+            rotation: rot,
+        });
+
+        if settled || step + 1 >= MAX_SIM_STEPS {
+            break;
+        }
+    }
+
+    if let Some(last) = samples.last_mut() {
+        last.position = path.end;
+        last.rotation = 0.0;
+    }
+    samples
+}
+
+fn eval_path_with_tangent(path: &BezierPath, u: f64) -> ([f64; 2], [f64; 2]) {
+    let n = path.segments.len();
+    let scaled = u * n as f64;
+    let idx = (scaled.floor() as usize).min(n - 1);
+    let local_t = (scaled - idx as f64).clamp(0.0, 1.0);
+    let p0 = if idx == 0 {
+        path.start
+    } else {
+        path.segments[idx - 1].p3
+    };
+    let seg = path.segments[idx];
+    let pt = eval_cubic(p0, seg.p1, seg.p2, seg.p3, local_t);
+    let tan = eval_cubic_deriv(p0, seg.p1, seg.p2, seg.p3, local_t);
+    (pt, tan)
+}
+
+fn compute_heading_rotation(tangent: [f64; 2], u: f64) -> f64 {
+    let len = hypot(tangent[0], tangent[1]);
+    let (tx, ty) = if len > 0.001 {
+        (tangent[0] / len, tangent[1] / len)
+    } else {
+        (REST_DIR[0], REST_DIR[1])
+    };
+    // Smoothly blend heading back to resting orientation near arrival (u -> 1.0)
+    let blend = if u > 0.99 {
+        ((u - 0.99) / 0.01).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let bx = tx * (1.0 - blend) + REST_DIR[0] * blend;
+    let by = ty * (1.0 - blend) + REST_DIR[1] * blend;
+    let blen = hypot(bx, by);
+    if blen <= 0.001 {
+        return 0.0;
+    }
+    let deg = by.atan2(bx) * (180.0 / std::f64::consts::PI) + REST_ANGLE_DEG;
+    let mut wrapped = (deg + 180.0).rem_euclid(360.0) - 180.0;
+    if wrapped <= -180.0 {
+        wrapped += 360.0;
+    }
+    wrapped
+}
+
+fn eval_cubic(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], p3: [f64; 2], t: f64) -> [f64; 2] {
+    let mt = 1.0 - t;
+    let mt2 = mt * mt;
+    let t2 = t * t;
+    let a = mt2 * mt;
+    let b = 3.0 * mt2 * t;
+    let c = 3.0 * mt * t2;
+    let d = t2 * t;
+    [
+        a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0],
+        a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1],
+    ]
+}
+
+fn eval_cubic_deriv(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], p3: [f64; 2], t: f64) -> [f64; 2] {
+    let mt = 1.0 - t;
+    let a = 3.0 * mt * mt;
+    let b = 6.0 * mt * t;
+    let c = 3.0 * t * t;
+    [
+        a * (p1[0] - p0[0]) + b * (p2[0] - p1[0]) + c * (p3[0] - p2[0]),
+        a * (p1[1] - p0[1]) + b * (p2[1] - p1[1]) + c * (p3[1] - p2[1]),
+    ]
+}
+
+pub fn smootherstep(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * t * (t * (6.0 * t - 15.0) + 10.0)
+}
+
+/// Evaluate camera `(center_norm, zoom)` at `at_ms` using CSS `cubic-bezier(0.16, 1.0, 0.30, 1.0)`.
+pub fn evaluate_camera(
+    keyframes: &[CompiledCameraKeyframe],
+    at_ms: f64,
+    reduced_motion: bool,
+) -> CameraState {
+    if reduced_motion || keyframes.is_empty() {
+        return CameraState {
+            center_norm: [0.5, 0.5],
+            zoom: 1.0,
+        };
+    }
+
+    let mut prev = &keyframes[0];
+    let mut next = keyframes.last().unwrap();
+    for kf in keyframes {
+        let kt = kf.at_ms as f64;
+        if at_ms >= kt {
+            prev = kf;
+        }
+        if kt >= at_ms {
+            next = kf;
+            break;
+        }
+    }
+
+    let dt = next.at_ms - prev.at_ms;
+    let eased = if dt == 0 {
+        0.0
+    } else {
+        let u = ((at_ms - prev.at_ms as f64) / dt as f64).clamp(0.0, 1.0);
+        cubic_bezier_ease_out(u)
+    };
+
+    let zoom = prev.zoom + (next.zoom - prev.zoom) * eased;
+    let min_c = 0.5 / zoom;
+    let max_c = 1.0 - min_c;
+    let cx = (prev.center_norm[0] + (next.center_norm[0] - prev.center_norm[0]) * eased)
+        .clamp(min_c, max_c);
+    let cy = (prev.center_norm[1] + (next.center_norm[1] - prev.center_norm[1]) * eased)
+        .clamp(min_c, max_c);
+
+    CameraState {
+        center_norm: [cx, cy],
+        zoom,
+    }
+}
+
+/// Solve `cubic-bezier(0.16, 1.0, 0.30, 1.0)` via 18-iteration binary search,
+/// matching `motion.rs` exactly (`y(s) = 1 - (1 - s)^3`).
+pub fn cubic_bezier_ease_out(u: f64) -> f64 {
+    if u <= 0.0 {
+        return 0.0;
+    }
+    if u >= 1.0 {
+        return 1.0;
+    }
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    for _ in 0..18 {
+        let mid = 0.5 * (lo + hi);
+        let mt = 1.0 - mid;
+        let x = 3.0 * mt * mt * mid * 0.16 + 3.0 * mt * mid * mid * 0.30 + mid * mid * mid;
+        if x < u {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let s = 0.5 * (lo + hi);
+    let mt = 1.0 - s;
+    1.0 - mt * mt * mt
+}
+
+pub fn sample_motion_curve(story: &CompiledStory, step_ms: i64) -> Vec<MotionPoint> {
+    let track = CursorTrack::build(story);
+    let mut out = Vec::new();
+    let total = story.story_duration_ms.round() as i64;
+    let mut t = 0_i64;
+    while t <= total {
+        let s = track.sample_at(t as f64).unwrap_or(CursorSample {
+            position: [0.0, 0.0],
+            rotation: 0.0,
+        });
+        let cam = evaluate_camera(&story.camera, t as f64, story.reduced_motion);
+        let view = crate::scaling::View::from_camera(
+            story.crop,
+            cam,
+            story.output_width,
+            story.output_height,
+        );
+        let pos = view.map_point(s.position[0], s.position[1]);
+        out.push(MotionPoint {
+            at_ms: t,
+            position: pos,
+            rotation: s.rotation,
+        });
+        t += step_ms;
+    }
+    out
+}
+
+fn hypot(x: f64, y: f64) -> f64 {
+    (x * x + y * y).sqrt()
+}

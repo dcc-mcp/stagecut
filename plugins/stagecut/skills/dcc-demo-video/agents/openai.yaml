@@ -1,0 +1,4 @@
+interface:
+  display_name: "DCC Demo Video"
+  short_description: "Record and polish DCC-MCP showcase videos and viewport comparisons"
+  default_prompt: "Use $dcc-demo-video to record a live DCC-MCP workflow in the active DCC window with StageCut, compose a clean screenplay with zooms and captions, verify keyframes, and export a VP9 WebM showcase."

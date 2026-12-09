@@ -1,0 +1,20 @@
+{
+  "namespace": "loonghao",
+  "skills": [
+    {
+      "slug": "stagecut",
+      "path": "plugins/stagecut/skills/stagecut",
+      "git_url": "https://github.com/dcc-mcp/stagecut/tree/main/plugins/stagecut/skills/stagecut"
+    },
+    {
+      "slug": "pr-demo-video",
+      "path": "plugins/stagecut/skills/pr-demo-video",
+      "git_url": "https://github.com/dcc-mcp/stagecut/tree/main/plugins/stagecut/skills/pr-demo-video"
+    },
+    {
+      "slug": "dcc-demo-video",
+      "path": "plugins/stagecut/skills/dcc-demo-video",
+      "git_url": "https://github.com/dcc-mcp/stagecut/tree/main/plugins/stagecut/skills/dcc-demo-video"
+    }
+  ]
+}

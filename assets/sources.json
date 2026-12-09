@@ -1,0 +1,12 @@
+{
+  "fonts": [
+    {
+      "name": "DejaVu Sans",
+      "file": "assets/DejaVuSans.ttf",
+      "license": "Bitstream Vera / Arev / Public Domain",
+      "source": "https://dejavu-fonts.github.io/",
+      "sha256": "3fdf69cabf06049ea70a00b5919340e2ce1e6d02b0cc3c4b44fb6801bd1e0d22",
+      "bytes": 756072
+    }
+  ]
+}

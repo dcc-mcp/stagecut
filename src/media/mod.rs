@@ -1,0 +1,1269 @@
+//! Video inspection, sequential RGBA decoding, VP9+Opus WebM encoding,
+//! screenplay rendering, single-frame extraction, and post-render verification.
+
+pub mod audio;
+
+use std::fs;
+use std::os::raw::{c_int, c_void};
+use std::path::Path;
+
+use anyhow::{anyhow, bail, Context, Result};
+use image::RgbaImage;
+use serde::Serialize;
+use tempfile::Builder;
+
+use crate::annotation::{save_png_no_overwrite, validate_png_output_path};
+use crate::compositor::Compositor;
+use crate::ffmpeg_ffi::{
+    codec_ctx_codec_id, codec_ctx_flags, codec_ctx_height, codec_ctx_pix_fmt,
+    codec_ctx_set_bit_rate, codec_ctx_set_codec_type, codec_ctx_set_dimensions,
+    codec_ctx_set_flags, codec_ctx_set_framerate, codec_ctx_set_pix_fmt, codec_ctx_set_time_base,
+    codec_ctx_time_base, codec_ctx_width, codecpar_codec_id, codecpar_codec_type, fmt_duration,
+    fmt_nb_streams, fmt_oformat, fmt_pb_ptr, fmt_stream, frame_best_effort_timestamp, frame_data,
+    frame_height, frame_linesize, frame_pts, frame_set_dimensions, frame_set_format, frame_set_pts,
+    frame_width, oformat_flags, stream_avg_frame_rate, stream_codecpar, stream_duration,
+    stream_set_time_base, stream_time_base, AVPacketBuf, AVRational, Ffmpeg, AVERROR_EAGAIN,
+    AVERROR_EOF, AVFMT_GLOBALHEADER, AVIO_FLAG_WRITE, AVMEDIA_TYPE_AUDIO, AVMEDIA_TYPE_VIDEO,
+    AV_CODEC_FLAG_GLOBAL_HEADER, AV_NOPTS_VALUE, AV_PIX_FMT_RGBA, AV_PIX_FMT_YUV420P, SWS_BICUBIC,
+    SWS_BILINEAR,
+};
+use crate::media::audio::{
+    extract_filtered_audio_f32, verify_rendered_audio, OpusStreamEncoder, OPUS_SAMPLE_RATE,
+};
+use crate::model::CompiledStory;
+use crate::screenplay::Cover;
+
+pub const MAX_RENDER_BYTES: u64 = 100 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VideoInfo {
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: f64,
+    pub codec: String,
+    pub pixel_format: String,
+    pub fps: f64,
+    pub audio_streams: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RenderReport {
+    pub audio_streams: usize,
+    pub bytes: u64,
+    pub codec: String,
+    pub cover: Cover,
+    pub dimensions: [u32; 2],
+    pub duration_ms: f64,
+    pub fps: u32,
+    pub frames: usize,
+    pub output: String,
+    pub pixel_format: String,
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_audio_track: Option<usize>,
+    pub story_duration_ms: f64,
+    pub story_frames: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedWebm {
+    pub bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub frames: usize,
+    pub duration_ms: f64,
+    pub codec: String,
+    pub pixel_format: String,
+    pub audio_streams: usize,
+}
+
+/// Inspect a video file and return its stream metadata (`stagecut inspect`).
+pub fn inspect_video(path: &Path) -> Result<VideoInfo> {
+    let ff = Ffmpeg::get()?;
+    let cpath = Ffmpeg::path_to_cstring(path)?;
+    let mut fmt_ctx: *mut c_void = std::ptr::null_mut();
+
+    unsafe {
+        let r = (ff.avformat_open_input)(
+            &mut fmt_ctx,
+            cpath.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        );
+        ff.check(r, "Open video")?;
+        let _fmt_guard = InputFormatGuard(&mut fmt_ctx);
+
+        let r = (ff.avformat_find_stream_info)(fmt_ctx, std::ptr::null_mut());
+        ff.check(r, "Inspect video streams")?;
+
+        let nb_streams = fmt_nb_streams(fmt_ctx) as usize;
+        let mut audio_streams = 0usize;
+        for i in 0..nb_streams {
+            let st = fmt_stream(fmt_ctx, i);
+            let par = stream_codecpar(st);
+            if codecpar_codec_type(par) == AVMEDIA_TYPE_AUDIO {
+                audio_streams += 1;
+            }
+        }
+
+        let v_idx = (ff.av_find_best_stream)(
+            fmt_ctx,
+            AVMEDIA_TYPE_VIDEO,
+            -1,
+            -1,
+            std::ptr::null_mut(),
+            0,
+        );
+        if v_idx < 0 {
+            bail!("Source has no video stream");
+        }
+
+        let st = fmt_stream(fmt_ctx, v_idx as usize);
+        let par = stream_codecpar(st);
+        let codec_id = codecpar_codec_id(par);
+        let decoder = (ff.avcodec_find_decoder)(codec_id);
+        if decoder.is_null() {
+            bail!("Unsupported video codec: {}", ff.codec_name(codec_id));
+        }
+
+        let mut codec_ctx = (ff.avcodec_alloc_context3)(decoder);
+        if codec_ctx.is_null() {
+            bail!("Allocate video decoder context");
+        }
+        let _codec_guard = CodecContextGuard(&mut codec_ctx);
+
+        let r = (ff.avcodec_parameters_to_context)(codec_ctx, par);
+        ff.check(r, "Copy video decoder parameters")?;
+
+        let r = (ff.avcodec_open2)(codec_ctx, decoder, std::ptr::null_mut());
+        ff.check(r, "Open video decoder")?;
+
+        let width = codec_ctx_width(codec_ctx);
+        let height = codec_ctx_height(codec_ctx);
+        if width <= 0 || height <= 0 {
+            bail!("Source video has invalid dimensions");
+        }
+        let pix_fmt = codec_ctx_pix_fmt(codec_ctx);
+        let codec = ff.codec_name(codec_ctx_codec_id(codec_ctx));
+        let pixel_format = ff.pix_fmt_name(pix_fmt);
+
+        let avg_fr = stream_avg_frame_rate(st);
+        let fps = if avg_fr.num > 0 && avg_fr.den > 0 {
+            avg_fr.to_f64()
+        } else {
+            0.0
+        };
+
+        let st_tb = stream_time_base(st);
+        let st_dur = stream_duration(st);
+        let container_dur = fmt_duration(fmt_ctx);
+
+        let mut duration_ms = if st_dur > 0 && st_dur != AV_NOPTS_VALUE && st_tb.den > 0 {
+            (st_dur as f64) * st_tb.to_f64() * 1000.0
+        } else if container_dur > 0 && container_dur != AV_NOPTS_VALUE {
+            (container_dur as f64) / 1000.0
+        } else {
+            0.0
+        };
+
+        // WebM files occasionally omit stream/container duration headers; fall back to
+        // scanning packet timestamps so `inspect` and `validate` always succeed.
+        if duration_ms <= 0.0 || !duration_ms.is_finite() {
+            let mut pkt = AVPacketBuf::new_zeroed();
+            (ff.av_init_packet)(pkt.as_mut_ptr());
+            let mut frame_count = 0usize;
+            let mut max_pts_ms = 0.0f64;
+            let mut prev_pts_ms: Option<f64> = None;
+            let mut last_step_ms = if fps > 0.0 { 1000.0 / fps } else { 0.0 };
+
+            while (ff.av_read_frame)(fmt_ctx, pkt.as_mut_ptr()) >= 0 {
+                if pkt.stream_index() == v_idx {
+                    frame_count += 1;
+                    let pts = pkt.pts();
+                    if pts != AV_NOPTS_VALUE && st_tb.den > 0 {
+                        let ms = (pts as f64) * st_tb.to_f64() * 1000.0;
+                        if let Some(prev) = prev_pts_ms {
+                            if ms > prev {
+                                last_step_ms = ms - prev;
+                            }
+                        }
+                        prev_pts_ms = Some(ms);
+                        if ms > max_pts_ms {
+                            max_pts_ms = ms;
+                        }
+                    }
+                }
+                (ff.av_packet_unref)(pkt.as_mut_ptr());
+            }
+            if frame_count > 0 {
+                duration_ms = if last_step_ms > 0.0 {
+                    max_pts_ms + last_step_ms
+                } else if fps > 0.0 {
+                    (frame_count as f64) * 1000.0 / fps
+                } else {
+                    max_pts_ms
+                };
+            }
+        }
+
+        if duration_ms <= 0.0 || !duration_ms.is_finite() {
+            bail!("Source recording duration unavailable");
+        }
+
+        Ok(VideoInfo {
+            width: width as u32,
+            height: height as u32,
+            duration_ms,
+            codec,
+            pixel_format,
+            fps,
+            audio_streams,
+        })
+    }
+}
+
+/// Sequential RGBA frame decoder with timestamp tracking.
+pub struct VideoReader {
+    fmt_ctx: *mut c_void,
+    codec_ctx: *mut c_void,
+    sws_ctx: *mut c_void,
+    dec_frame: *mut c_void,
+    stream_index: c_int,
+    stream_time_base: AVRational,
+    width: u32,
+    height: u32,
+    fps_fallback: f64,
+    frame_index: usize,
+    flushed: bool,
+    eof: bool,
+    current: Option<(f64, RgbaImage)>,
+    next: Option<(f64, RgbaImage)>,
+}
+
+impl Drop for VideoReader {
+    fn drop(&mut self) {
+        if let Ok(ff) = Ffmpeg::get() {
+            unsafe {
+                if !self.sws_ctx.is_null() {
+                    (ff.sws_freeContext)(self.sws_ctx);
+                }
+                if !self.dec_frame.is_null() {
+                    (ff.av_frame_free)(&mut self.dec_frame);
+                }
+                if !self.codec_ctx.is_null() {
+                    (ff.avcodec_free_context)(&mut self.codec_ctx);
+                }
+                if !self.fmt_ctx.is_null() {
+                    (ff.avformat_close_input)(&mut self.fmt_ctx);
+                }
+            }
+        }
+    }
+}
+
+impl VideoReader {
+    pub fn open(path: &Path) -> Result<Self> {
+        let ff = Ffmpeg::get()?;
+        let cpath = Ffmpeg::path_to_cstring(path)?;
+        let mut fmt_ctx: *mut c_void = std::ptr::null_mut();
+
+        unsafe {
+            let r = (ff.avformat_open_input)(
+                &mut fmt_ctx,
+                cpath.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            );
+            ff.check(r, "Open source video")?;
+
+            let r = (ff.avformat_find_stream_info)(fmt_ctx, std::ptr::null_mut());
+            if r < 0 {
+                (ff.avformat_close_input)(&mut fmt_ctx);
+                ff.check(r, "Inspect source video")?;
+            }
+
+            let v_idx = (ff.av_find_best_stream)(
+                fmt_ctx,
+                AVMEDIA_TYPE_VIDEO,
+                -1,
+                -1,
+                std::ptr::null_mut(),
+                0,
+            );
+            if v_idx < 0 {
+                (ff.avformat_close_input)(&mut fmt_ctx);
+                bail!("Source has no video stream");
+            }
+
+            let st = fmt_stream(fmt_ctx, v_idx as usize);
+            let par = stream_codecpar(st);
+            let codec_id = codecpar_codec_id(par);
+            let decoder = (ff.avcodec_find_decoder)(codec_id);
+            if decoder.is_null() {
+                (ff.avformat_close_input)(&mut fmt_ctx);
+                bail!("Unsupported video codec: {}", ff.codec_name(codec_id));
+            }
+
+            let mut codec_ctx = (ff.avcodec_alloc_context3)(decoder);
+            if codec_ctx.is_null() {
+                (ff.avformat_close_input)(&mut fmt_ctx);
+                bail!("Allocate video decoder context");
+            }
+
+            let r = (ff.avcodec_parameters_to_context)(codec_ctx, par);
+            if r < 0 {
+                (ff.avcodec_free_context)(&mut codec_ctx);
+                (ff.avformat_close_input)(&mut fmt_ctx);
+                ff.check(r, "Copy video decoder parameters")?;
+            }
+
+            let r = (ff.avcodec_open2)(codec_ctx, decoder, std::ptr::null_mut());
+            if r < 0 {
+                (ff.avcodec_free_context)(&mut codec_ctx);
+                (ff.avformat_close_input)(&mut fmt_ctx);
+                ff.check(r, "Open video decoder")?;
+            }
+
+            let width = codec_ctx_width(codec_ctx);
+            let height = codec_ctx_height(codec_ctx);
+            if width <= 0 || height <= 0 {
+                (ff.avcodec_free_context)(&mut codec_ctx);
+                (ff.avformat_close_input)(&mut fmt_ctx);
+                bail!("Invalid source video dimensions");
+            }
+
+            let dec_frame = (ff.av_frame_alloc)();
+            if dec_frame.is_null() {
+                (ff.avcodec_free_context)(&mut codec_ctx);
+                (ff.avformat_close_input)(&mut fmt_ctx);
+                bail!("Allocate decode frame");
+            }
+
+            let avg_fr = stream_avg_frame_rate(st);
+            let fps_fallback = if avg_fr.num > 0 && avg_fr.den > 0 {
+                avg_fr.to_f64()
+            } else {
+                30.0
+            };
+
+            let mut reader = Self {
+                fmt_ctx,
+                codec_ctx,
+                sws_ctx: std::ptr::null_mut(),
+                dec_frame,
+                stream_index: v_idx,
+                stream_time_base: stream_time_base(st),
+                width: width as u32,
+                height: height as u32,
+                fps_fallback,
+                frame_index: 0,
+                flushed: false,
+                eof: false,
+                current: None,
+                next: None,
+            };
+
+            // Prime the first frame immediately.
+            reader.current = reader.decode_next()?;
+            if reader.current.is_none() {
+                bail!("Video is empty");
+            }
+            reader.next = reader.decode_next()?;
+
+            Ok(reader)
+        }
+    }
+
+    /// Return the frame active at `target_ms` (holds the last decoded frame whose
+    /// timestamp is `<= target_ms`, advancing monotonically).
+    pub fn frame_at(&mut self, target_ms: f64) -> Result<&RgbaImage> {
+        while let Some((next_ms, _)) = self.next {
+            if next_ms <= target_ms + 1e-3 {
+                self.current = self.next.take();
+                self.next = self.decode_next()?;
+            } else {
+                break;
+            }
+        }
+        self.current
+            .as_ref()
+            .map(|(_, img)| img)
+            .ok_or_else(|| anyhow!("Reader primed its first frame"))
+    }
+
+    fn decode_next(&mut self) -> Result<Option<(f64, RgbaImage)>> {
+        if self.eof {
+            return Ok(None);
+        }
+        let ff = Ffmpeg::get()?;
+        let mut pkt = AVPacketBuf::new_zeroed();
+        unsafe {
+            (ff.av_init_packet)(pkt.as_mut_ptr());
+
+            loop {
+                let r = (ff.avcodec_receive_frame)(self.codec_ctx, self.dec_frame);
+                if r >= 0 {
+                    let img = self.convert_current_frame(ff)?;
+                    let ts = frame_best_effort_timestamp(self.dec_frame);
+                    let pts = if ts != AV_NOPTS_VALUE {
+                        ts
+                    } else {
+                        frame_pts(self.dec_frame)
+                    };
+                    let ms = if pts != AV_NOPTS_VALUE && self.stream_time_base.den > 0 {
+                        (pts as f64) * self.stream_time_base.to_f64() * 1000.0
+                    } else {
+                        (self.frame_index as f64) * 1000.0 / self.fps_fallback
+                    };
+                    self.frame_index += 1;
+                    return Ok(Some((ms, img)));
+                }
+                if r == AVERROR_EOF {
+                    self.eof = true;
+                    return Ok(None);
+                }
+                if r != AVERROR_EAGAIN {
+                    ff.check(r, "Decode source video frame")?;
+                }
+
+                if self.flushed {
+                    self.eof = true;
+                    return Ok(None);
+                }
+
+                loop {
+                    let rr = (ff.av_read_frame)(self.fmt_ctx, pkt.as_mut_ptr());
+                    if rr == AVERROR_EOF {
+                        self.flushed = true;
+                        let sr = (ff.avcodec_send_packet)(self.codec_ctx, std::ptr::null());
+                        if sr < 0 && sr != AVERROR_EOF {
+                            ff.check(sr, "Flush source video decoder")?;
+                        }
+                        break;
+                    }
+                    ff.check(rr, "Read source video packet")?;
+                    if pkt.stream_index() == self.stream_index {
+                        let sr = (ff.avcodec_send_packet)(self.codec_ctx, pkt.as_mut_ptr());
+                        (ff.av_packet_unref)(pkt.as_mut_ptr());
+                        ff.check(sr, "Send source video packet")?;
+                        break;
+                    }
+                    (ff.av_packet_unref)(pkt.as_mut_ptr());
+                }
+            }
+        }
+    }
+
+    unsafe fn convert_current_frame(&mut self, ff: &Ffmpeg) -> Result<RgbaImage> {
+        let fw = frame_width(self.dec_frame) as u32;
+        let fh = frame_height(self.dec_frame) as u32;
+        if fw != self.width || fh != self.height {
+            bail!("Frame dimensions differ");
+        }
+        let src_fmt = crate::ffmpeg_ffi::frame_format(self.dec_frame);
+
+        if self.sws_ctx.is_null() {
+            self.sws_ctx = (ff.sws_getContext)(
+                self.width as c_int,
+                self.height as c_int,
+                src_fmt,
+                self.width as c_int,
+                self.height as c_int,
+                AV_PIX_FMT_RGBA,
+                SWS_BILINEAR,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            if self.sws_ctx.is_null() {
+                bail!("Allocate frame scaler");
+            }
+        }
+
+        let mut rgba = vec![0u8; (self.width as usize) * (self.height as usize) * 4];
+        let src_ptrs: [*const u8; 4] = [
+            frame_data(self.dec_frame, 0),
+            frame_data(self.dec_frame, 1),
+            frame_data(self.dec_frame, 2),
+            frame_data(self.dec_frame, 3),
+        ];
+        let src_strides: [c_int; 4] = [
+            frame_linesize(self.dec_frame, 0),
+            frame_linesize(self.dec_frame, 1),
+            frame_linesize(self.dec_frame, 2),
+            frame_linesize(self.dec_frame, 3),
+        ];
+        let dst_ptrs: [*mut u8; 4] = [
+            rgba.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ];
+        let dst_strides: [c_int; 4] = [(self.width * 4) as c_int, 0, 0, 0];
+
+        let r = (ff.sws_scale)(
+            self.sws_ctx,
+            src_ptrs.as_ptr(),
+            src_strides.as_ptr(),
+            0,
+            self.height as c_int,
+            dst_ptrs.as_ptr(),
+            dst_strides.as_ptr(),
+        );
+        if r <= 0 {
+            bail!("Convert decoded frame to RGBA");
+        }
+
+        RgbaImage::from_raw(self.width, self.height, rgba)
+            .ok_or_else(|| anyhow!("Construct RGBA image buffer"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncodeProfile {
+    Offline,
+    Realtime,
+}
+
+/// WebM (VP9 `yuv420p` + optional Opus 48 kHz) encoder.
+pub struct WebmEncoder {
+    fmt_ctx: *mut c_void,
+    video_ctx: *mut c_void,
+    video_stream: *mut c_void,
+    video_stream_index: c_int,
+    sws_ctx: *mut c_void,
+    audio: Option<OpusStreamEncoder>,
+    width: u32,
+    height: u32,
+    fps: u32,
+    finished: bool,
+}
+
+impl Drop for WebmEncoder {
+    fn drop(&mut self) {
+        if let Ok(ff) = Ffmpeg::get() {
+            unsafe {
+                self.audio.take();
+                if !self.sws_ctx.is_null() {
+                    (ff.sws_freeContext)(self.sws_ctx);
+                }
+                if !self.video_ctx.is_null() {
+                    (ff.avcodec_free_context)(&mut self.video_ctx);
+                }
+                if !self.fmt_ctx.is_null() {
+                    let pb = *fmt_pb_ptr(self.fmt_ctx);
+                    if !pb.is_null() {
+                        (ff.avio_close)(pb);
+                        *fmt_pb_ptr(self.fmt_ctx) = std::ptr::null_mut();
+                    }
+                    (ff.avformat_free_context)(self.fmt_ctx);
+                }
+            }
+        }
+    }
+}
+
+impl WebmEncoder {
+    pub fn create(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        profile: EncodeProfile,
+        audio_channels: Option<i32>,
+    ) -> Result<Self> {
+        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+            bail!("Encoded video dimensions must be positive and even");
+        }
+        let ff = Ffmpeg::get()?;
+        let cpath = Ffmpeg::path_to_cstring(path)?;
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 8))
+            .unwrap_or(4);
+
+        unsafe {
+            let mut fmt_ctx: *mut c_void = std::ptr::null_mut();
+            let r = (ff.avformat_alloc_output_context2)(
+                &mut fmt_ctx,
+                std::ptr::null(),
+                c"webm".as_ptr(),
+                cpath.as_ptr(),
+            );
+            ff.check(r, "Allocate WebM muxer")?;
+
+            let codec = (ff.avcodec_find_encoder_by_name)(c"libvpx-vp9".as_ptr());
+            if codec.is_null() {
+                (ff.avformat_free_context)(fmt_ctx);
+                bail!("Packaged FFmpeg lacks libvpx-vp9");
+            }
+
+            let mut video_ctx = (ff.avcodec_alloc_context3)(codec);
+            if video_ctx.is_null() {
+                (ff.avformat_free_context)(fmt_ctx);
+                bail!("Allocate VP9 encoder context");
+            }
+
+            codec_ctx_set_codec_type(video_ctx, AVMEDIA_TYPE_VIDEO);
+            codec_ctx_set_dimensions(video_ctx, width as c_int, height as c_int);
+            codec_ctx_set_pix_fmt(video_ctx, AV_PIX_FMT_YUV420P);
+            codec_ctx_set_bit_rate(video_ctx, 0);
+            codec_ctx_set_time_base(video_ctx, AVRational::new(1, fps as c_int));
+            codec_ctx_set_framerate(video_ctx, AVRational::new(fps as c_int, 1));
+
+            let ofmt = fmt_oformat(fmt_ctx);
+            if (oformat_flags(ofmt) & AVFMT_GLOBALHEADER) != 0 {
+                let flags = codec_ctx_flags(video_ctx);
+                codec_ctx_set_flags(video_ctx, flags | AV_CODEC_FLAG_GLOBAL_HEADER);
+            }
+
+            let mut opts: *mut c_void = std::ptr::null_mut();
+            let threads_str = threads.to_string();
+            let opt_res = (|| -> Result<()> {
+                ff.dict_set(&mut opts, "crf", "24")?;
+                ff.dict_set(&mut opts, "b", "0")?;
+                match profile {
+                    EncodeProfile::Offline => {
+                        ff.dict_set(&mut opts, "deadline", "good")?;
+                        ff.dict_set(&mut opts, "cpu-used", "4")?;
+                    }
+                    EncodeProfile::Realtime => {
+                        ff.dict_set(&mut opts, "deadline", "realtime")?;
+                        ff.dict_set(&mut opts, "cpu-used", "8")?;
+                        ff.dict_set(&mut opts, "lag-in-frames", "0")?;
+                    }
+                }
+                ff.dict_set(&mut opts, "threads", &threads_str)?;
+                ff.dict_set(&mut opts, "row-mt", "1")?;
+                Ok(())
+            })();
+            if let Err(e) = opt_res {
+                (ff.av_dict_free)(&mut opts);
+                (ff.avcodec_free_context)(&mut video_ctx);
+                (ff.avformat_free_context)(fmt_ctx);
+                return Err(e);
+            }
+
+            let r = (ff.avcodec_open2)(video_ctx, codec, &mut opts);
+            (ff.av_dict_free)(&mut opts);
+            if r < 0 {
+                (ff.avcodec_free_context)(&mut video_ctx);
+                (ff.avformat_free_context)(fmt_ctx);
+                ff.check(r, "Open VP9 encoder")?;
+            }
+
+            let video_stream = (ff.avformat_new_stream)(fmt_ctx, std::ptr::null());
+            if video_stream.is_null() {
+                (ff.avcodec_free_context)(&mut video_ctx);
+                (ff.avformat_free_context)(fmt_ctx);
+                bail!("Create WebM video stream");
+            }
+            stream_set_time_base(video_stream, AVRational::new(1, fps as c_int));
+
+            let r = (ff.avcodec_parameters_from_context)(stream_codecpar(video_stream), video_ctx);
+            if r < 0 {
+                (ff.avcodec_free_context)(&mut video_ctx);
+                (ff.avformat_free_context)(fmt_ctx);
+                ff.check(r, "Copy VP9 encoder parameters")?;
+            }
+
+            let mut audio = if let Some(ch) = audio_channels {
+                match OpusStreamEncoder::new(ff, fmt_ctx, 1, ch) {
+                    Ok(enc) => Some(enc),
+                    Err(e) => {
+                        (ff.avcodec_free_context)(&mut video_ctx);
+                        (ff.avformat_free_context)(fmt_ctx);
+                        return Err(e);
+                    }
+                }
+            } else {
+                None
+            };
+
+            let r = (ff.avio_open)(fmt_pb_ptr(fmt_ctx), cpath.as_ptr(), AVIO_FLAG_WRITE);
+            if r < 0 {
+                audio.take();
+                (ff.avcodec_free_context)(&mut video_ctx);
+                (ff.avformat_free_context)(fmt_ctx);
+                ff.check(r, "Open WebM output file")?;
+            }
+
+            let mut mux_opts: *mut c_void = std::ptr::null_mut();
+            let _ = ff.dict_set(&mut mux_opts, "avoid_negative_ts", "disabled");
+            let r = (ff.avformat_write_header)(fmt_ctx, &mut mux_opts);
+            (ff.av_dict_free)(&mut mux_opts);
+            if r < 0 {
+                let pb = *fmt_pb_ptr(fmt_ctx);
+                if !pb.is_null() {
+                    (ff.avio_close)(pb);
+                    *fmt_pb_ptr(fmt_ctx) = std::ptr::null_mut();
+                }
+                audio.take();
+                (ff.avcodec_free_context)(&mut video_ctx);
+                (ff.avformat_free_context)(fmt_ctx);
+                ff.check(r, "Write WebM header")?;
+            }
+
+            let sws_ctx = create_rgba_to_yuv420p_scaler(ff, width, height, threads as i64)?;
+
+            Ok(Self {
+                fmt_ctx,
+                video_ctx,
+                video_stream,
+                video_stream_index: 0,
+                sws_ctx,
+                audio,
+                width,
+                height,
+                fps,
+                finished: false,
+            })
+        }
+    }
+
+    pub fn encode_rgba(&mut self, img: &RgbaImage, pts: i64) -> Result<()> {
+        if img.width() != self.width || img.height() != self.height {
+            bail!("Frame dimensions differ");
+        }
+        let ff = Ffmpeg::get()?;
+        unsafe {
+            // Allocate a fresh AVFrame per submission so VP9's lookahead queue
+            // never aliases mutable pixel memory.
+            let mut yuv = (ff.av_frame_alloc)();
+            if yuv.is_null() {
+                bail!("Allocate YUV420P encode frame");
+            }
+            let _guard = FrameGuard(&mut yuv);
+
+            frame_set_dimensions(yuv, self.width as c_int, self.height as c_int);
+            frame_set_format(yuv, AV_PIX_FMT_YUV420P);
+            let r = (ff.av_frame_get_buffer)(yuv, 0);
+            ff.check(r, "Allocate YUV420P frame buffer")?;
+
+            let src_ptrs: [*const u8; 4] = [
+                img.as_raw().as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+            ];
+            let src_strides: [c_int; 4] = [(self.width * 4) as c_int, 0, 0, 0];
+            let dst_ptrs: [*mut u8; 4] = [
+                frame_data(yuv, 0),
+                frame_data(yuv, 1),
+                frame_data(yuv, 2),
+                frame_data(yuv, 3),
+            ];
+            let dst_strides: [c_int; 4] = [
+                frame_linesize(yuv, 0),
+                frame_linesize(yuv, 1),
+                frame_linesize(yuv, 2),
+                frame_linesize(yuv, 3),
+            ];
+
+            let h = (ff.sws_scale)(
+                self.sws_ctx,
+                src_ptrs.as_ptr(),
+                src_strides.as_ptr(),
+                0,
+                self.height as c_int,
+                dst_ptrs.as_ptr(),
+                dst_strides.as_ptr(),
+            );
+            if h <= 0 {
+                bail!("Convert RGBA frame to YUV420P");
+            }
+
+            frame_set_pts(yuv, pts);
+            let r = (ff.avcodec_send_frame)(self.video_ctx, yuv);
+            ff.check(r, "Send frame to VP9 encoder")?;
+
+            self.drain_video_packets(ff)
+        }
+    }
+
+    pub fn push_audio_samples(&mut self, interleaved_f32: &[f32]) -> Result<()> {
+        let ff = Ffmpeg::get()?;
+        let audio = self
+            .audio
+            .as_mut()
+            .ok_or_else(|| anyhow!("No live audio track"))?;
+        unsafe { audio.push_samples(ff, self.fmt_ctx, interleaved_f32) }
+    }
+
+    pub fn push_audio_silence(&mut self, num_samples: usize) -> Result<()> {
+        let ff = Ffmpeg::get()?;
+        let audio = self
+            .audio
+            .as_mut()
+            .ok_or_else(|| anyhow!("No live audio track"))?;
+        unsafe { audio.push_silence(ff, self.fmt_ctx, num_samples) }
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        let ff = Ffmpeg::get()?;
+        unsafe {
+            let r = (ff.avcodec_send_frame)(self.video_ctx, std::ptr::null());
+            if r < 0 && r != AVERROR_EOF {
+                ff.check(r, "Flush VP9 encoder")?;
+            }
+            self.drain_video_packets(ff)?;
+
+            if let Some(ref mut audio) = self.audio {
+                audio.finish(ff, self.fmt_ctx)?;
+            }
+
+            let r = (ff.av_write_trailer)(self.fmt_ctx);
+            ff.check(r, "Write WebM trailer")?;
+
+            let pb = *fmt_pb_ptr(self.fmt_ctx);
+            if !pb.is_null() {
+                (ff.avio_close)(pb);
+                *fmt_pb_ptr(self.fmt_ctx) = std::ptr::null_mut();
+            }
+            self.finished = true;
+            Ok(())
+        }
+    }
+
+    unsafe fn drain_video_packets(&mut self, ff: &Ffmpeg) -> Result<()> {
+        let mut pkt = AVPacketBuf::new_zeroed();
+        (ff.av_init_packet)(pkt.as_mut_ptr());
+        let enc_tb = codec_ctx_time_base(self.video_ctx);
+        let st_tb = stream_time_base(self.video_stream);
+
+        loop {
+            let r = (ff.avcodec_receive_packet)(self.video_ctx, pkt.as_mut_ptr());
+            if r == AVERROR_EAGAIN || r == AVERROR_EOF {
+                break;
+            }
+            ff.check(r, "Receive encoded VP9 packet")?;
+
+            pkt.set_stream_index(self.video_stream_index);
+            pkt.set_duration(1);
+            (ff.av_packet_rescale_ts)(pkt.as_mut_ptr(), enc_tb, st_tb);
+            let wr = (ff.av_interleaved_write_frame)(self.fmt_ctx, pkt.as_mut_ptr());
+            (ff.av_packet_unref)(pkt.as_mut_ptr());
+            ff.check(wr, "Write encoded VP9 packet")?;
+        }
+        Ok(())
+    }
+
+    pub fn fps(&self) -> u32 {
+        self.fps
+    }
+}
+
+unsafe fn create_rgba_to_yuv420p_scaler(
+    ff: &Ffmpeg,
+    width: u32,
+    height: u32,
+    threads: i64,
+) -> Result<*mut c_void> {
+    let ctx = (ff.sws_alloc_context)();
+    if ctx.is_null() {
+        bail!("Allocate frame scaler");
+    }
+    let set = |name: &std::ffi::CStr, val: i64| -> Result<()> {
+        let r = (ff.av_opt_set_int)(ctx, name.as_ptr(), val, 0);
+        ff.check(r, name.to_str().unwrap_or("sws opt"))
+    };
+    let res = (|| {
+        set(c"srcw", i64::from(width))?;
+        set(c"srch", i64::from(height))?;
+        set(c"dstw", i64::from(width))?;
+        set(c"dsth", i64::from(height))?;
+        set(c"src_format", i64::from(AV_PIX_FMT_RGBA))?;
+        set(c"dst_format", i64::from(AV_PIX_FMT_YUV420P))?;
+        set(c"sws_flags", i64::from(SWS_BICUBIC))?;
+        set(c"threads", threads)?;
+        let r = (ff.sws_init_context)(ctx, std::ptr::null_mut(), std::ptr::null_mut());
+        ff.check(r, "Initialize frame scaler")
+    })();
+    if let Err(e) = res {
+        (ff.sws_freeContext)(ctx);
+        return Err(e);
+    }
+    Ok(ctx)
+}
+
+/// Verify an encoded WebM file by reading back its headers and decoding every
+/// video frame (and Opus audio if present).
+pub fn verify_rendered_webm(
+    path: &Path,
+    expected_width: u32,
+    expected_height: u32,
+    expected_fps: u32,
+    expected_frames: usize,
+    expected_audio_channels: Option<i32>,
+) -> Result<VerifiedWebm> {
+    let meta = fs::metadata(path).context("Stat rendered video")?;
+    let bytes = meta.len();
+    if bytes == 0 || bytes > MAX_RENDER_BYTES {
+        bail!("Rendered video must be between zero and 100 MiB");
+    }
+
+    let info = inspect_video(path)?;
+    if info.codec != "vp9" {
+        bail!(
+            "Rendered media does not match screenplay: expected vp9 codec, got {}",
+            info.codec
+        );
+    }
+    if info.pixel_format != "yuv420p" {
+        bail!(
+            "Rendered media does not match screenplay: expected yuv420p pixel format, got {}",
+            info.pixel_format
+        );
+    }
+    if info.width != expected_width || info.height != expected_height {
+        bail!(
+            "Rendered media does not match screenplay: expected {}x{}, got {}x{}",
+            expected_width,
+            expected_height,
+            info.width,
+            info.height
+        );
+    }
+
+    let expected_audio_streams = if expected_audio_channels.is_some() { 1 } else { 0 };
+    if info.audio_streams != expected_audio_streams {
+        bail!(
+            "Rendered media does not match screenplay: expected {} audio stream(s), got {}",
+            expected_audio_streams,
+            info.audio_streams
+        );
+    }
+
+    // Decode all video frames and verify exact frame count and monotonic timestamps.
+    let ff = Ffmpeg::get()?;
+    let cpath = Ffmpeg::path_to_cstring(path)?;
+    let mut fmt_ctx: *mut c_void = std::ptr::null_mut();
+
+    let (decoded_frames, last_pts_ms) = unsafe {
+        let r = (ff.avformat_open_input)(
+            &mut fmt_ctx,
+            cpath.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        );
+        ff.check(r, "Open rendered video for verification")?;
+        let _fmt_guard = InputFormatGuard(&mut fmt_ctx);
+
+        let r = (ff.avformat_find_stream_info)(fmt_ctx, std::ptr::null_mut());
+        ff.check(r, "Inspect rendered video for verification")?;
+
+        let v_idx = (ff.av_find_best_stream)(
+            fmt_ctx,
+            AVMEDIA_TYPE_VIDEO,
+            -1,
+            -1,
+            std::ptr::null_mut(),
+            0,
+        );
+        if v_idx < 0 {
+            bail!("Source has no video stream");
+        }
+        let st = fmt_stream(fmt_ctx, v_idx as usize);
+        let st_tb = stream_time_base(st);
+        let par = stream_codecpar(st);
+        let decoder = (ff.avcodec_find_decoder)(codecpar_codec_id(par));
+        if decoder.is_null() {
+            bail!("No VP9 decoder available");
+        }
+
+        let mut codec_ctx = (ff.avcodec_alloc_context3)(decoder);
+        let _codec_guard = CodecContextGuard(&mut codec_ctx);
+        ff.check(
+            (ff.avcodec_parameters_to_context)(codec_ctx, par),
+            "Copy verify decoder params",
+        )?;
+        ff.check(
+            (ff.avcodec_open2)(codec_ctx, decoder, std::ptr::null_mut()),
+            "Open verify decoder",
+        )?;
+
+        let mut frame = (ff.av_frame_alloc)();
+        let _frame_guard = FrameGuard(&mut frame);
+        let mut pkt = AVPacketBuf::new_zeroed();
+        (ff.av_init_packet)(pkt.as_mut_ptr());
+
+        let mut count = 0usize;
+        let mut last_ms = 0.0f64;
+        let frame_step_ms = 1000.0 / expected_fps as f64;
+
+        let mut drain = |ctx: *mut c_void| -> Result<()> {
+            loop {
+                let rr = (ff.avcodec_receive_frame)(ctx, frame);
+                if rr == AVERROR_EAGAIN || rr == AVERROR_EOF {
+                    break;
+                }
+                ff.check(rr, "Verify decode frame")?;
+                let raw_ts = frame_best_effort_timestamp(frame);
+                let pts = if raw_ts != AV_NOPTS_VALUE {
+                    raw_ts
+                } else {
+                    frame_pts(frame)
+                };
+                if pts != AV_NOPTS_VALUE && st_tb.den > 0 {
+                    let ms = (pts as f64) * st_tb.to_f64() * 1000.0;
+                    let expected_ms = (count as f64) * frame_step_ms;
+                    if (ms - expected_ms).abs() > frame_step_ms * 1.01 + 1.0 {
+                        bail!("Rendered frame timestamp mismatch");
+                    }
+                    last_ms = ms;
+                }
+                count += 1;
+            }
+            Ok(())
+        };
+
+        loop {
+            let rr = (ff.av_read_frame)(fmt_ctx, pkt.as_mut_ptr());
+            if rr == AVERROR_EOF {
+                break;
+            }
+            ff.check(rr, "Verify read packet")?;
+            if pkt.stream_index() == v_idx {
+                let sr = (ff.avcodec_send_packet)(codec_ctx, pkt.as_mut_ptr());
+                (ff.av_packet_unref)(pkt.as_mut_ptr());
+                ff.check(sr, "Verify send packet")?;
+                drain(codec_ctx)?;
+            } else {
+                (ff.av_packet_unref)(pkt.as_mut_ptr());
+            }
+        }
+        let _ = (ff.avcodec_send_packet)(codec_ctx, std::ptr::null());
+        drain(codec_ctx)?;
+
+        (count, last_ms)
+    };
+
+    if decoded_frames != expected_frames {
+        bail!(
+            "Rendered media does not match screenplay: expected {expected_frames} frames, decoded {decoded_frames}"
+        );
+    }
+
+    let expected_duration_ms = (expected_frames as f64) * 1000.0 / expected_fps as f64;
+    let frame_ms = 1000.0 / expected_fps as f64;
+    let actual_duration_ms = if info.duration_ms > 0.0 {
+        info.duration_ms
+    } else {
+        last_pts_ms + frame_ms
+    };
+    if (actual_duration_ms - expected_duration_ms).abs() > frame_ms * 1.01 + 2.0 {
+        bail!(
+            "Rendered media does not match screenplay: expected duration ~{expected_duration_ms:.1}ms, got {actual_duration_ms:.1}ms"
+        );
+    }
+
+    if let Some(ch) = expected_audio_channels {
+        let expected_audio_samples = unsafe {
+            (ff.av_rescale_q)(
+                expected_frames as i64,
+                AVRational::new(1, expected_fps as c_int),
+                AVRational::new(1, OPUS_SAMPLE_RATE),
+            )
+        };
+        verify_rendered_audio(path, Some(ch), Some(expected_audio_samples))?;
+    }
+
+    Ok(VerifiedWebm {
+        bytes,
+        width: info.width,
+        height: info.height,
+        frames: decoded_frames,
+        duration_ms: actual_duration_ms,
+        codec: info.codec,
+        pixel_format: info.pixel_format,
+        audio_streams: info.audio_streams,
+    })
+}
+
+pub fn validate_webm_output_path(output: &Path) -> Result<()> {
+    let ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if ext.as_deref() != Some("webm") {
+        bail!("Output path must end in .webm.");
+    }
+    Ok(())
+}
+
+/// Render a compiled screenplay to a verified WebM file without overwriting an
+/// existing output file.
+pub fn render_screenplay(story: &CompiledStory, output_path: &Path) -> Result<RenderReport> {
+    validate_webm_output_path(output_path)?;
+    if output_path.exists() {
+        bail!("Output file already exists: {}", output_path.display());
+    }
+
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).context("Create output directory")?;
+
+    let tmp = Builder::new()
+        .prefix(".stagecut-")
+        .suffix(".webm")
+        .tempfile_in(parent)
+        .context("Create temporary render file")?;
+    let tmp_path = tmp.path().to_path_buf();
+
+    let total_frames = story.story_frames + 1;
+    let ff = Ffmpeg::get()?;
+
+    // Prepare optional audio (single speed-1x clip) upfront so errors fail fast.
+    let prepared_audio: Option<(Vec<f32>, i32, usize)> = if let (Some(track), Some((s0, s1))) =
+        (story.audio_source_track, story.audio_source_range_ms)
+    {
+        let total_audio_samples = unsafe {
+            (ff.av_rescale_q)(
+                total_frames as i64,
+                AVRational::new(1, story.fps as c_int),
+                AVRational::new(1, OPUS_SAMPLE_RATE),
+            )
+        };
+        let cover_silence_samples = unsafe {
+            (ff.av_rescale_q)(
+                1,
+                AVRational::new(1, story.fps as c_int),
+                AVRational::new(1, OPUS_SAMPLE_RATE),
+            )
+        } as usize;
+        let story_audio_samples = (total_audio_samples - cover_silence_samples as i64).max(1);
+        let (pcm, ch) =
+            extract_filtered_audio_f32(&story.source_path, track, s0, s1, story_audio_samples)?;
+        Some((pcm, ch, cover_silence_samples))
+    } else {
+        None
+    };
+
+    let audio_channels = prepared_audio.as_ref().map(|(_, ch, _)| *ch);
+    let compositor = Compositor::new(story);
+
+    // 1. Compose cover frame (encoded as frame 0 at PTS 0).
+    let cover_story_ms = story.cover.at_ms as f64;
+    let cover_source_ms = story.story_to_source_ms(cover_story_ms);
+    let cover_img = {
+        let mut cover_reader = VideoReader::open(&story.source_path)?;
+        let src_frame = cover_reader.frame_at(cover_source_ms)?;
+        compositor.compose_frame(story, src_frame, cover_story_ms)
+    };
+
+    // 2. Encode cover frame + all story frames sequentially.
+    let mut encoder = WebmEncoder::create(
+        &tmp_path,
+        story.output_width,
+        story.output_height,
+        story.fps,
+        EncodeProfile::Offline,
+        audio_channels,
+    )?;
+
+    encoder.encode_rgba(&cover_img, 0)?;
+
+    let mut reader = VideoReader::open(&story.source_path)?;
+    for idx in 0..story.story_frames {
+        let story_ms = (idx as f64) * 1000.0 / story.fps as f64;
+        let source_ms = story.story_to_source_ms(story_ms);
+        let src_frame = reader.frame_at(source_ms)?;
+        let composed = compositor.compose_frame(story, src_frame, story_ms);
+        encoder.encode_rgba(&composed, (idx + 1) as i64)?;
+    }
+
+    if let Some((pcm, _ch, cover_silence_samples)) = prepared_audio {
+        encoder.push_audio_silence(cover_silence_samples)?;
+        encoder.push_audio_samples(&pcm)?;
+    }
+
+    encoder.finish()?;
+
+    // 3. Verify the rendered WebM before publishing to the final output path.
+    let verified = verify_rendered_webm(
+        &tmp_path,
+        story.output_width,
+        story.output_height,
+        story.fps,
+        total_frames,
+        audio_channels,
+    )?;
+
+    tmp.persist_noclobber(output_path)
+        .map_err(|e| anyhow!("Publish verified output: {}", e.error))?;
+
+    Ok(RenderReport {
+        audio_streams: verified.audio_streams,
+        bytes: verified.bytes,
+        codec: verified.codec,
+        cover: story.cover,
+        dimensions: [verified.width, verified.height],
+        duration_ms: verified.duration_ms,
+        fps: story.fps,
+        frames: verified.frames,
+        output: output_path.to_string_lossy().into_owned(),
+        pixel_format: verified.pixel_format,
+        source: story.source_path.to_string_lossy().into_owned(),
+        source_audio_track: story.audio_source_track,
+        story_duration_ms: story.story_duration_ms,
+        story_frames: story.story_frames,
+    })
+}
+
+/// Render a single composed PNG frame at `at_ms` (`stagecut frame`).
+pub fn render_single_frame(story: &CompiledStory, at_ms: i64, output_path: &Path) -> Result<()> {
+    validate_png_output_path(output_path)?;
+    if at_ms < 0 || (at_ms as f64) > story.story_duration_ms {
+        bail!("Frame timestamp is outside story");
+    }
+
+    let compositor = Compositor::new(story);
+    let source_ms = story.story_to_source_ms(at_ms as f64);
+    let mut reader = VideoReader::open(&story.source_path)?;
+    let src_frame = reader.frame_at(source_ms)?;
+    let composed = compositor.compose_frame(story, src_frame, at_ms as f64);
+    save_png_no_overwrite(&composed, output_path)
+}
+
+struct InputFormatGuard(*mut *mut c_void);
+impl Drop for InputFormatGuard {
+    fn drop(&mut self) {
+        if let Ok(ff) = Ffmpeg::get() {
+            unsafe {
+                if !(*self.0).is_null() {
+                    (ff.avformat_close_input)(self.0);
+                }
+            }
+        }
+    }
+}
+
+struct CodecContextGuard(*mut *mut c_void);
+impl Drop for CodecContextGuard {
+    fn drop(&mut self) {
+        if let Ok(ff) = Ffmpeg::get() {
+            unsafe {
+                if !(*self.0).is_null() {
+                    (ff.avcodec_free_context)(self.0);
+                }
+            }
+        }
+    }
+}
+
+struct FrameGuard(*mut *mut c_void);
+impl Drop for FrameGuard {
+    fn drop(&mut self) {
+        if let Ok(ff) = Ffmpeg::get() {
+            unsafe {
+                if !(*self.0).is_null() {
+                    (ff.av_frame_free)(self.0);
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,32 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "stagecut",
+  "displayName": "StageCut",
+  "version": "0.4.0",
+  "description": "Record desktop, browser, and DCC-MCP workflows and render declarative JSON screenplays into verified VP9 WebM demo videos and annotated PR screenshots.",
+  "logo": "assets/icon.svg",
+  "author": {
+    "name": "DCC-MCP",
+    "url": "https://github.com/dcc-mcp"
+  },
+  "homepage": "https://github.com/dcc-mcp/stagecut",
+  "repository": "https://github.com/dcc-mcp/stagecut",
+  "license": "Apache-2.0",
+  "keywords": [
+    "stagecut",
+    "demo-video",
+    "pr-demo",
+    "screenplay",
+    "dcc-mcp",
+    "dcc-showcase",
+    "screen-recording",
+    "screenshot-annotation",
+    "vp9",
+    "webm"
+  ],
+  "suggestedPrompts": [
+    "Record a PR demo video for the UI or DCC changes in this branch",
+    "Render a DCC-MCP showcase demo video with captions, zoom, and shortcut badges",
+    "Capture and annotate before/after screenshots for this pull request"
+  ]
+}

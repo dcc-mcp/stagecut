@@ -1,0 +1,63 @@
+---
+name: dcc-demo-video
+description: >-
+  Produce polished DCC-MCP showcase demo videos and annotated before/after viewport captures
+  for Maya, Blender, Houdini, 3ds Max, Unreal Engine, Photoshop, Godot, and Nuke by combining
+  dccmcp typed tools, optional dcc-buddy overlays, and StageCut screenplay rendering.
+license: MIT-0
+allowed-tools: Bash Read Write Edit
+metadata:
+  dcc-mcp:
+    dcc: python
+    layer: infrastructure
+    compatibility: Cross-platform Windows/macOS/Linux. Pairs the independently installed dccmcp CLI and StageCut CLI (stagecut).
+    version: "0.4.0"
+    search-hint: "DCC demo video DCC-MCP showcase Maya Blender Houdini 3ds Max Unreal Photoshop viewport recording dcc-buddy stagecut 演示视频 录制"
+    tags: "dcc-mcp, dcc-showcase, demo-video, maya, blender, houdini, 3dsmax, unreal, photoshop, stagecut, dcc-buddy"
+  openclaw:
+    emoji: "🎥"
+    homepage: https://github.com/dcc-mcp/stagecut/blob/main/plugins/stagecut/skills/dcc-demo-video/SKILL.md
+---
+
+# DCC Demo Video — Showcase Production for DCC-MCP
+
+Turn live DCC-MCP operations into clean, high-contrast VP9 WebM showcase reels and
+annotated before/after viewport comparisons.
+
+## 1. Preflight DCC-MCP and StageCut
+
+```bash
+dccmcp list
+stagecut doctor --json
+stagecut record --list --json
+```
+
+- Reuse the existing authorized DCC instance and scene — never launch a duplicate host.
+- On interactive desktops where visual agent companionship adds clarity, optionally run `dcc-buddy ensure --capture-visible --json`. Skip `dcc-buddy` in headless CI.
+- Sanitize the DCC viewport: hide personal shelves, internal studio paths, and private bookmarks.
+
+## 2. Capture the exact DCC window
+
+1. Match the target DCC window from `stagecut record --list --json` (exact `HWND` / X11 window ID / macOS window ID).
+2. Capture a clean starting screenshot if producing a Before / After pair:
+
+   ```bash
+   stagecut screenshot --window <WINDOW_ID> -o /abs/path/before.png --json
+   ```
+
+3. Start a bounded recording while driving the scene through consolidated typed `dccmcp call` batches:
+
+   ```bash
+   stagecut record --window <WINDOW_ID> --duration-ms 20000 -o /abs/path/dcc-raw.webm --json
+   ```
+
+4. Log the `source_ms` timestamps of each major pipeline stage (modeling, rigging, lookdev, lighting, render preview).
+
+## 3. Compose a declarative StageCut screenplay
+
+1. Trim setup delays and accelerate slow cooks (`speed: 2.5`–`4.0`) while preserving hero viewport updates at `1.0`.
+2. Add `camera` zooms (`1.3`–`1.8`) on node graphs, shader parameters, or modifier stacks, then return to `1.0` for the final viewport framing.
+3. Add concise `captions`, `highlights`, and `shortcuts` pills, plus `privacy` masks over any local file paths in window title bars.
+4. Render and inspect 3–4 review frames (`stagecut frame screenplay.json --at-ms <ms> -o review.png`) with `read_file` before running `stagecut render`.
+
+See [DCC capture recipes](references/dcc-capture-recipes.md) for host-specific framing and before/after tips.

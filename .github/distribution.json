@@ -1,0 +1,60 @@
+{
+  "repository": "https://github.com/dcc-mcp/stagecut",
+  "publisher": {
+    "name": "DCC-MCP",
+    "url": "https://github.com/dcc-mcp"
+  },
+  "npm": {
+    "package": "@dcc-mcp/stagecut-skills",
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
+  "skills_cli": {
+    "package": "skills@1.5.22",
+    "repository": "dcc-mcp/stagecut"
+  },
+  "agent_installers": [
+    {
+      "id": "skills-cli",
+      "name": "Universal Agent Skills (skills.sh)",
+      "kind": "skills-cli",
+      "target": "Cursor, Windsurf, Gemini CLI, GitHub Copilot, OpenCode, Cline, Roo Code, Kiro, Amp",
+      "command": "npx --yes skills@1.5.22 add dcc-mcp/stagecut --skill stagecut pr-demo-video dcc-demo-video --copy --yes"
+    },
+    {
+      "id": "codex",
+      "name": "Codex",
+      "kind": "native",
+      "target": "Codex plugin marketplace",
+      "command": "codex plugin marketplace add dcc-mcp/stagecut\ncodex plugin add stagecut@stagecut"
+    },
+    {
+      "id": "claude-code",
+      "name": "Claude Code",
+      "kind": "native",
+      "target": "Claude Code plugin marketplace",
+      "command": "/plugin marketplace add dcc-mcp/stagecut\n/plugin install stagecut@stagecut"
+    },
+    {
+      "id": "codebuddy",
+      "name": "CodeBuddy",
+      "kind": "native",
+      "target": "CodeBuddy plugin marketplace",
+      "command": "codebuddy plugin marketplace add dcc-mcp/stagecut\ncodebuddy plugin install stagecut@stagecut"
+    },
+    {
+      "id": "openclaw",
+      "name": "OpenClaw / ClawHub",
+      "kind": "registry",
+      "target": "ClawHub registry",
+      "command": "npx --yes clawhub@0.24.1 install @loonghao/stagecut"
+    },
+    {
+      "id": "dcc-mcp-agent-plugins",
+      "name": "DCC-MCP Agent Plugins",
+      "kind": "bundle",
+      "target": "Unified DCC-MCP plugin suite",
+      "command": "npx --yes skills@1.5.22 add dcc-mcp/dcc-mcp-agent-plugins --skill stagecut --copy --yes"
+    }
+  ]
+}

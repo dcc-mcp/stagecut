@@ -1,0 +1,810 @@
+use std::sync::OnceLock;
+
+use anyhow::{bail, Result};
+use fontdue::{Font, FontSettings};
+use image::{Rgba, RgbaImage};
+use tiny_skia::{
+    Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
+};
+
+use crate::model::{CompiledStory, FastForwardInterval};
+use crate::motion::{evaluate_camera, smootherstep, CursorTrack};
+use crate::scaling::{resample_bicubic, View};
+use crate::screenplay::Rect;
+
+static DEJAVU_BYTES: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
+static FONT: OnceLock<Font> = OnceLock::new();
+
+pub fn embedded_font() -> &'static Font {
+    FONT.get_or_init(|| {
+        Font::from_bytes(DEJAVU_BYTES, FontSettings::default())
+            .expect("embedded DejaVuSans.ttf must parse cleanly")
+    })
+}
+
+const INPUT_BADGE_DURATION_MS: f64 = 1100.0;
+const FADE_MS: f64 = 140.0;
+
+// Original 256x256 geometric dart cursor contour anchored near tip (32, 28).
+const CURSOR_DART: &[(f32, f32)] = &[
+    (32.0, 28.0),
+    (78.0, 174.0),
+    (104.0, 114.0),
+    (170.0, 92.0),
+];
+
+pub struct Compositor {
+    cursor_sprite: RgbaImage,
+    cursor_track: CursorTrack,
+}
+
+impl Compositor {
+    pub fn new(story: &CompiledStory) -> Self {
+        let cursor_sprite = build_cursor_sprite();
+        let cursor_track = CursorTrack::build(story);
+        Self {
+            cursor_sprite,
+            cursor_track,
+        }
+    }
+
+    pub fn compose_frame(
+        &self,
+        story: &CompiledStory,
+        source_frame: &RgbaImage,
+        story_ms: f64,
+    ) -> RgbaImage {
+        // 1. Apply source-space opaque redactions before resampling so redacted pixels
+        //    never bleed through bicubic filter taps.
+        let mut src_work = source_frame.clone();
+        for red in &story.redactions {
+            if is_interval_active(story_ms, red.start_ms, red.end_ms) {
+                fill_opaque_rect(&mut src_work, red.rect);
+            }
+        }
+
+        // 2. Evaluate camera & resample to output dimensions.
+        let camera = evaluate_camera(&story.camera, story_ms, story.reduced_motion);
+        let view = View::from_camera(story.crop, camera, story.output_width, story.output_height);
+        let mut out = resample_bicubic(&src_work, view, story.output_width, story.output_height);
+
+        // 3. Draw highlights (mapped through camera view).
+        for hl in &story.highlights {
+            if is_interval_active(story_ms, hl.start_ms, hl.end_ms) {
+                let opacity = interval_fade(story_ms, hl.start_ms as f64, hl.end_ms as f64);
+                let [rx, ry, rw, rh] =
+                    view.map_rect(hl.rect.x, hl.rect.y, hl.rect.width, hl.rect.height);
+                draw_highlight(&mut out, rx, ry, rw, rh, story.accent_rgb, opacity);
+            }
+        }
+
+        // 4. Draw animated cursor (if pointer events exist).
+        if let Some(sample) = self.cursor_track.sample_at(story_ms) {
+            let [cx, cy] = view.map_point(sample.position[0], sample.position[1]);
+            let bounce = self.cursor_track.click_scale_at(story_ms);
+            let scale = (story.cursor_size * bounce * (story.output_width as f64 / 960.0).clamp(0.65, 2.0))
+                .clamp(0.25, 8.0);
+            draw_cursor(
+                &mut out,
+                &self.cursor_sprite,
+                cx,
+                cy,
+                sample.rotation,
+                scale,
+                story.accent_rgb,
+                !story.reduced_motion,
+            );
+        }
+
+        // 5. Draw active caption pill (bottom centered) and input badge (stacked above caption).
+        let active_caption = story
+            .captions
+            .iter()
+            .rev()
+            .find(|c| is_interval_active(story_ms, c.start_ms, c.end_ms));
+
+        let scale_ui = (story.output_height as f32 / 540.0).clamp(0.6, 2.0);
+        let mut caption_active = false;
+        if let Some(cap) = active_caption {
+            caption_active = true;
+            let opacity = interval_fade(story_ms, cap.start_ms as f64, cap.end_ms as f64);
+            let pill_h = 62.0 * scale_ui;
+            let font_sz = 29.0 * scale_ui;
+            let h_pad = 64.0 * scale_ui;
+            let bottom_offset = 94.0 * scale_ui;
+            let y = (out.height() as f32 - bottom_offset).max(8.0);
+            draw_pill(
+                &mut out,
+                &cap.text,
+                y,
+                pill_h,
+                font_sz,
+                h_pad,
+                true,
+                opacity,
+            );
+        }
+
+        let active_input = story.input_events.iter().rev().find(|ev| {
+            let start = ev.at_ms as f64;
+            story_ms >= start && story_ms < start + INPUT_BADGE_DURATION_MS
+        });
+        if let Some(ev) = active_input {
+            let start = ev.at_ms as f64;
+            let opacity = interval_fade(story_ms, start, start + INPUT_BADGE_DURATION_MS);
+            let pill_h = 48.0 * scale_ui;
+            let font_sz = 23.0 * scale_ui;
+            let h_pad = 46.0 * scale_ui;
+            let bottom_offset = if caption_active {
+                154.0 * scale_ui
+            } else {
+                94.0 * scale_ui
+            };
+            let y = (out.height() as f32 - bottom_offset).max(8.0);
+            draw_pill(
+                &mut out,
+                &ev.label,
+                y,
+                pill_h,
+                font_sz,
+                h_pad,
+                false,
+                opacity,
+            );
+        }
+
+        // 6. Re-apply redactions after annotations so highlights/glows never leak private pixels.
+        for red in &story.redactions {
+            if is_interval_active(story_ms, red.start_ms, red.end_ms) {
+                let [rx, ry, rw, rh] =
+                    view.map_rect(red.rect.x, red.rect.y, red.rect.width, red.rect.height);
+                fill_opaque_rect(
+                    &mut out,
+                    Rect {
+                        x: rx,
+                        y: ry,
+                        width: rw,
+                        height: rh,
+                    },
+                );
+            }
+        }
+
+        // 7. Draw top-right fast-forward indicator pill if active.
+        if let Some(ff) = story.active_fast_forward(story_ms) {
+            draw_fast_forward_pill(&mut out, story, ff, story_ms);
+        }
+
+        out
+    }
+}
+
+fn is_interval_active(now_ms: f64, start_ms: i64, end_ms: i64) -> bool {
+    now_ms >= start_ms as f64 && now_ms < end_ms as f64
+}
+
+fn interval_fade(now_ms: f64, start_ms: f64, end_ms: f64) -> f64 {
+    let dur = (end_ms - start_ms).max(1.0);
+    let fade = FADE_MS.min(dur * 0.35);
+    if fade <= 0.0 {
+        return 1.0;
+    }
+    let fin = ((now_ms - start_ms) / fade).clamp(0.0, 1.0);
+    let fout = ((end_ms - now_ms) / fade).clamp(0.0, 1.0);
+    smootherstep(fin.min(fout))
+}
+
+pub fn fill_opaque_rect(img: &mut RgbaImage, rect: Rect) {
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    let x0 = (rect.x.floor() as i32).clamp(0, w);
+    let y0 = (rect.y.floor() as i32).clamp(0, h);
+    let x1 = ((rect.x + rect.width).ceil() as i32).clamp(0, w);
+    let y1 = ((rect.y + rect.height).ceil() as i32).clamp(0, h);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            img.put_pixel(x as u32, y as u32, Rgba([0, 0, 0, 255]));
+        }
+    }
+}
+
+pub fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+    let mut pb = PathBuilder::new();
+    let k = 0.552_284_8_f32 * r;
+    let x0 = x;
+    let y0 = y;
+    let x1 = x + w;
+    let y1 = y + h;
+
+    pb.move_to(x0 + r, y0);
+    pb.line_to(x1 - r, y0);
+    if r > 0.0 {
+        pb.cubic_to(x1 - r + k, y0, x1, y0 + r - k, x1, y0 + r);
+    }
+    pb.line_to(x1, y1 - r);
+    if r > 0.0 {
+        pb.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1);
+    }
+    pb.line_to(x0 + r, y1);
+    if r > 0.0 {
+        pb.cubic_to(x0 + r - k, y1, x0, y1 - r + k, x0, y1 - r);
+    }
+    pb.line_to(x0, y0 + r);
+    if r > 0.0 {
+        pb.cubic_to(x0, y0 + r - k, x0 + r - k, y0, x0 + r, y0);
+    }
+    pb.close();
+    pb.finish()
+}
+
+fn polygon_path(points: &[(f32, f32)]) -> Option<Path> {
+    let mut pb = PathBuilder::new();
+    let first = *points.first()?;
+    pb.move_to(first.0, first.1);
+    for &(x, y) in &points[1..] {
+        pb.line_to(x, y);
+    }
+    pb.close();
+    pb.finish()
+}
+
+fn draw_highlight(
+    img: &mut RgbaImage,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    accent: [u8; 3],
+    opacity: f64,
+) {
+    let Some(path) = rounded_rect_path(x as f32, y as f32, w as f32, h as f32, 12.0) else {
+        return;
+    };
+    let fill_alpha = (15.0 * opacity).round().clamp(0.0, 255.0) as u8;
+    let stroke_alpha = (190.0 * opacity).round().clamp(0.0, 255.0) as u8;
+
+    let mut fill_paint = Paint::default();
+    fill_paint.anti_alias = true;
+    fill_paint.set_color_rgba8(accent[0], accent[1], accent[2], fill_alpha);
+
+    let mut stroke_paint = Paint::default();
+    stroke_paint.anti_alias = true;
+    stroke_paint.set_color_rgba8(accent[0], accent[1], accent[2], stroke_alpha);
+
+    let mut stroke = Stroke::default();
+    stroke.width = 2.0;
+    stroke.line_join = LineJoin::Round;
+
+    paint_on_image(img, |pm| {
+        pm.fill_path(&path, &fill_paint, FillRule::Winding, Transform::identity(), None);
+        pm.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pill(
+    img: &mut RgbaImage,
+    text: &str,
+    y: f32,
+    height: f32,
+    font_size: f32,
+    h_pad: f32,
+    with_shadow: bool,
+    opacity: f64,
+) {
+    let text_w = measure_text_width(text, font_size);
+    let pill_w = (text_w + h_pad).min(img.width() as f32 - 16.0);
+    let x = (img.width() as f32 - pill_w) * 0.5;
+
+    if with_shadow {
+        if let Some(sp) = rounded_rect_path(x + 2.0, y + 6.0, pill_w, height, 23.0) {
+            let sa = (65.0 * opacity).round().clamp(0.0, 255.0) as u8;
+            let mut paint = Paint::default();
+            paint.anti_alias = true;
+            paint.set_color_rgba8(0, 0, 0, sa);
+            paint_on_image(img, |pm| {
+                pm.fill_path(&sp, &paint, FillRule::Winding, Transform::identity(), None);
+            });
+        }
+    }
+
+    let radius = if with_shadow { 22.0 } else { 18.0 };
+    if let Some(path) = rounded_rect_path(x, y, pill_w, height, radius) {
+        let fill_a = ((if with_shadow { 205.0 } else { 224.0 }) * opacity)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let border_a = ((if with_shadow { 38.0 } else { 55.0 }) * opacity)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+
+        let mut fill_paint = Paint::default();
+        fill_paint.anti_alias = true;
+        fill_paint.set_color_rgba8(16, 19, 24, fill_a);
+
+        let mut border_paint = Paint::default();
+        border_paint.anti_alias = true;
+        border_paint.set_color_rgba8(255, 255, 255, border_a);
+
+        let mut stroke = Stroke::default();
+        stroke.width = 1.0;
+
+        paint_on_image(img, |pm| {
+            pm.fill_path(&path, &fill_paint, FillRule::Winding, Transform::identity(), None);
+            pm.stroke_path(&path, &border_paint, &stroke, Transform::identity(), None);
+        });
+    }
+
+    let text_x = x + (pill_w - text_w) * 0.5;
+    let center_y = y + height * 0.5;
+    draw_text_centered_y(img, text, text_x, center_y, font_size, [255, 255, 255], opacity);
+}
+
+fn draw_fast_forward_pill(
+    img: &mut RgbaImage,
+    story: &CompiledStory,
+    ff: &FastForwardInterval,
+    story_ms: f64,
+) {
+    let source_span_ms = ff.source_to_ms - ff.source_from_ms;
+    let show_elapsed = source_span_ms >= 10_000;
+    let elapsed_label = if show_elapsed {
+        let src_now = story.story_to_source_ms(story_ms);
+        let elapsed_s = ((src_now - ff.source_from_ms as f64) / 1000.0).floor().max(0.0) as i64;
+        if elapsed_s >= 60 {
+            format!("{}m {}s", elapsed_s / 60, elapsed_s % 60)
+        } else {
+            format!("{elapsed_s}s")
+        }
+    } else {
+        String::new()
+    };
+
+    let font_size = 17.0_f32;
+    let pill_h = 37.0_f32;
+    let pill_w = if show_elapsed {
+        (measure_text_width(&elapsed_label, font_size) + 54.0).ceil()
+    } else {
+        48.0
+    };
+    let margin = 22.0_f32;
+    let px = (img.width() as f32 - pill_w - margin).max(4.0);
+    let py = margin;
+
+    if let Some(path) = rounded_rect_path(px, py, pill_w, pill_h, 19.0) {
+        let mut fill_paint = Paint::default();
+        fill_paint.anti_alias = true;
+        fill_paint.set_color_rgba8(17, 20, 26, 237);
+
+        let mut border_paint = Paint::default();
+        border_paint.anti_alias = true;
+        border_paint.set_color_rgba8(255, 255, 255, 48);
+
+        let mut stroke = Stroke::default();
+        stroke.width = 1.0;
+
+        paint_on_image(img, |pm| {
+            pm.fill_path(&path, &fill_paint, FillRule::Winding, Transform::identity(), None);
+            pm.stroke_path(&path, &border_paint, &stroke, Transform::identity(), None);
+        });
+    }
+
+    // Accent double-chevron triangles inside the pill
+    let [ar, ag, ab] = story.accent_rgb;
+    let mut chev_paint = Paint::default();
+    chev_paint.anti_alias = true;
+    chev_paint.set_color_rgba8(ar, ag, ab, 255);
+
+    let c1 = polygon_path(&[
+        (px + 14.0, py + 11.0),
+        (px + 14.0, py + 26.0),
+        (px + 23.0, py + 18.5),
+    ]);
+    let c2 = polygon_path(&[
+        (px + 22.0, py + 11.0),
+        (px + 22.0, py + 26.0),
+        (px + 31.0, py + 18.5),
+    ]);
+
+    paint_on_image(img, |pm| {
+        if let Some(p) = &c1 {
+            pm.fill_path(p, &chev_paint, FillRule::Winding, Transform::identity(), None);
+        }
+        if let Some(p) = &c2 {
+            pm.fill_path(p, &chev_paint, FillRule::Winding, Transform::identity(), None);
+        }
+    });
+
+    if show_elapsed {
+        let tx = px + 40.0;
+        let ty = py + pill_h * 0.5;
+        draw_text_centered_y(img, &elapsed_label, tx, ty, font_size, [255, 255, 255], 1.0);
+    }
+}
+
+fn build_cursor_sprite() -> RgbaImage {
+    let mut pm = Pixmap::new(256, 256).expect("256x256 cursor pixmap");
+
+    let mut white_paint = Paint::default();
+    white_paint.anti_alias = true;
+    white_paint.set_color(Color::WHITE);
+
+    let mut outer_stroke = Stroke::default();
+    outer_stroke.width = 24.0;
+    outer_stroke.line_join = LineJoin::Round;
+    outer_stroke.line_cap = LineCap::Round;
+
+    let mut body_paint = Paint::default();
+    body_paint.anti_alias = true;
+    body_paint.set_color_rgba8(18, 22, 28, 255);
+
+    if let Some(dart) = polygon_path(CURSOR_DART) {
+        pm.stroke_path(&dart, &white_paint, &outer_stroke, Transform::identity(), None);
+        pm.fill_path(&dart, &white_paint, FillRule::Winding, Transform::identity(), None);
+        pm.fill_path(&dart, &body_paint, FillRule::Winding, Transform::identity(), None);
+    }
+
+    // Convert premultiplied Pixmap to straight RGBA RgbaImage.
+    let mut img = RgbaImage::new(256, 256);
+    for (dst, src) in img.as_mut().chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
+        let a = src[3];
+        if a == 0 {
+            dst.copy_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            dst.copy_from_slice(src);
+        } else {
+            let af = a as f32 / 255.0;
+            dst[0] = ((src[0] as f32 / af).round().clamp(0.0, 255.0)) as u8;
+            dst[1] = ((src[1] as f32 / af).round().clamp(0.0, 255.0)) as u8;
+            dst[2] = ((src[2] as f32 / af).round().clamp(0.0, 255.0)) as u8;
+            dst[3] = a;
+        }
+    }
+    img
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_cursor(
+    img: &mut RgbaImage,
+    sprite: &RgbaImage,
+    cx: f64,
+    cy: f64,
+    rotation_deg: f64,
+    scale: f64,
+    accent: [u8; 3],
+    with_glow: bool,
+) {
+    // Cursor tip hotspot in 256x256 sprite space is at (32, 28); nominal rendered size ~48 * scale.
+    let render_size = (48.0 * scale).clamp(16.0, 256.0);
+    let s = render_size / 256.0;
+    let hotspot = [32.0 * s, 28.0 * s];
+    let rad = rotation_deg.to_radians();
+    let cos_r = rad.cos();
+    let sin_r = rad.sin();
+
+    // Soft radial accent glow behind cursor
+    if with_glow {
+        let glow_r = (render_size * 0.75).max(12.0);
+        let gcx = cx + 10.0 * scale;
+        let gcy = cy + 12.0 * scale;
+        let x0 = ((gcx - glow_r).floor() as i32).max(0);
+        let y0 = ((gcy - glow_r).floor() as i32).max(0);
+        let x1 = ((gcx + glow_r).ceil() as i32).min(img.width() as i32);
+        let y1 = ((gcy + glow_r).ceil() as i32).min(img.height() as i32);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let d = ((px as f64 - gcx).powi(2) + (py as f64 - gcy).powi(2)).sqrt();
+                if d < glow_r {
+                    let norm = d / glow_r;
+                    let a = 0.48 * (-norm * norm * 3.2).exp() * (1.0 - norm);
+                    blend_pixel(img, px as u32, py as u32, accent[0], accent[1], accent[2], a);
+                }
+            }
+        }
+    }
+
+    // Blit rotated & scaled cursor sprite (and subtle drop shadow)
+    let bound = (render_size * 1.45).ceil() as i32;
+    let x0 = ((cx as i32) - bound).max(0);
+    let y0 = ((cy as i32) - bound).max(0);
+    let x1 = ((cx as i32) + bound).min(img.width() as i32);
+    let y1 = ((cy as i32) + bound).min(img.height() as i32);
+
+    // Shadow pass
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let dx = px as f64 - (cx + 2.0 * scale);
+            let dy = py as f64 - (cy + 3.0 * scale);
+            let lx = dx * cos_r + dy * sin_r + hotspot[0];
+            let ly = -dx * sin_r + dy * cos_r + hotspot[1];
+            let u = lx / s;
+            let v = ly / s;
+            if (0.0..255.0).contains(&u) && (0.0..255.0).contains(&v) {
+                let sp = sample_bilinear(sprite, u, v);
+                if sp[3] > 0.001 {
+                    blend_pixel(img, px as u32, py as u32, 0, 0, 0, sp[3] * 0.25);
+                }
+            }
+        }
+    }
+
+    // Sprite pass
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let dx = px as f64 - cx;
+            let dy = py as f64 - cy;
+            let lx = dx * cos_r + dy * sin_r + hotspot[0];
+            let ly = -dx * sin_r + dy * cos_r + hotspot[1];
+            let u = lx / s;
+            let v = ly / s;
+            if (0.0..255.0).contains(&u) && (0.0..255.0).contains(&v) {
+                let sp = sample_bilinear(sprite, u, v);
+                if sp[3] > 0.001 {
+                    blend_pixel(
+                        img,
+                        px as u32,
+                        py as u32,
+                        sp[0].round().clamp(0.0, 255.0) as u8,
+                        sp[1].round().clamp(0.0, 255.0) as u8,
+                        sp[2].round().clamp(0.0, 255.0) as u8,
+                        sp[3],
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn sample_bilinear(img: &RgbaImage, u: f64, v: f64) -> [f64; 4] {
+    let x0 = u.floor() as u32;
+    let y0 = v.floor() as u32;
+    let x1 = (x0 + 1).min(img.width() - 1);
+    let y1 = (y0 + 1).min(img.height() - 1);
+    let fx = u - x0 as f64;
+    let fy = v - y0 as f64;
+
+    let p00 = img.get_pixel(x0, y0).0;
+    let p10 = img.get_pixel(x1, y0).0;
+    let p01 = img.get_pixel(x0, y1).0;
+    let p11 = img.get_pixel(x1, y1).0;
+
+    let mut out = [0.0; 4];
+    for c in 0..4 {
+        let top = p00[c] as f64 * (1.0 - fx) + p10[c] as f64 * fx;
+        let bot = p01[c] as f64 * (1.0 - fx) + p11[c] as f64 * fx;
+        let val = top * (1.0 - fy) + bot * fy;
+        out[c] = if c == 3 { val / 255.0 } else { val };
+    }
+    out
+}
+
+pub fn blend_pixel(img: &mut RgbaImage, x: u32, y: u32, r: u8, g: u8, b: u8, alpha: f64) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    let p = img.get_pixel_mut(x, y);
+    let inv = 1.0 - a;
+    p.0[0] = (r as f64 * a + p.0[0] as f64 * inv).round().clamp(0.0, 255.0) as u8;
+    p.0[1] = (g as f64 * a + p.0[1] as f64 * inv).round().clamp(0.0, 255.0) as u8;
+    p.0[2] = (b as f64 * a + p.0[2] as f64 * inv).round().clamp(0.0, 255.0) as u8;
+    p.0[3] = 255;
+}
+
+/// Measure horizontal advance width of `text` at `font_size` using embedded DejaVu Sans.
+pub fn measure_text_width(text: &str, font_size: f32) -> f32 {
+    let font = embedded_font();
+    let mut width = 0.0_f32;
+    let mut prev: Option<char> = None;
+    for ch in text.chars() {
+        if let Some(p) = prev {
+            if let Some(k) = font.horizontal_kern(p, ch, font_size) {
+                width += k;
+            }
+        }
+        width += font.metrics(ch, font_size).advance_width;
+        prev = Some(ch);
+    }
+    width
+}
+
+/// Draw `text` with left edge at `x` and vertical center at `center_y`.
+pub fn draw_text_centered_y(
+    img: &mut RgbaImage,
+    text: &str,
+    x: f32,
+    center_y: f32,
+    font_size: f32,
+    rgb: [u8; 3],
+    opacity: f64,
+) {
+    let font = embedded_font();
+    let line = font.horizontal_line_metrics(font_size);
+    let (ascent, descent) = match line {
+        Some(m) => (m.ascent, m.descent),
+        None => (font_size * 0.8, -font_size * 0.2),
+    };
+    let baseline = center_y + (ascent + descent) * 0.5;
+    draw_text_baseline(img, text, x, baseline, font_size, rgb, opacity);
+}
+
+pub fn draw_text_baseline(
+    img: &mut RgbaImage,
+    text: &str,
+    start_x: f32,
+    baseline_y: f32,
+    font_size: f32,
+    rgb: [u8; 3],
+    opacity: f64,
+) {
+    let font = embedded_font();
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    let mut pen_x = start_x;
+    let mut prev: Option<char> = None;
+
+    for ch in text.chars() {
+        if let Some(p) = prev {
+            if let Some(k) = font.horizontal_kern(p, ch, font_size) {
+                pen_x += k;
+            }
+        }
+        let (metrics, bitmap) = font.rasterize(ch, font_size);
+        let gx0 = (pen_x + metrics.xmin as f32).round() as i32;
+        let gy0 = (baseline_y - metrics.height as f32 - metrics.ymin as f32).round() as i32;
+
+        for row in 0..metrics.height {
+            let py = gy0 + row as i32;
+            if py < 0 || py >= h {
+                continue;
+            }
+            for col in 0..metrics.width {
+                let px = gx0 + col as i32;
+                if px < 0 || px >= w {
+                    continue;
+                }
+                let cov = bitmap[row * metrics.width + col];
+                if cov > 0 {
+                    let a = (cov as f64 / 255.0) * opacity;
+                    blend_pixel(img, px as u32, py as u32, rgb[0], rgb[1], rgb[2], a);
+                }
+            }
+        }
+        pen_x += metrics.advance_width;
+        prev = Some(ch);
+    }
+}
+
+/// Apply screenshot spotlight highlights: dim pixels outside rounded highlight rects to 0.80.
+pub fn apply_screenshot_highlights(img: &mut RgbaImage, highlights: &[Rect]) -> Result<()> {
+    if highlights.is_empty() {
+        return Ok(());
+    }
+    let w = img.width();
+    let h = img.height();
+    if w == 0 || h == 0 {
+        bail!("Invalid screenshot dimensions");
+    }
+
+    let mut mask_pm = Pixmap::new(w, h).ok_or_else(|| anyhow::anyhow!("Invalid screenshot dimensions"))?;
+    let mut white = Paint::default();
+    white.anti_alias = true;
+    white.set_color(Color::WHITE);
+
+    for r in highlights {
+        if let Some(path) = rounded_rect_path(r.x as f32, r.y as f32, r.width as f32, r.height as f32, 12.0) {
+            mask_pm.fill_path(&path, &white, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+
+    let mask = mask_pm.data();
+    let raw = img.as_mut();
+    for (px, mp) in raw.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+        let m = mp[3] as f32 / 255.0;
+        let factor = 0.8_f32 + 0.2_f32 * m;
+        px[0] = (px[0] as f32 * factor).round().clamp(0.0, 255.0) as u8;
+        px[1] = (px[1] as f32 * factor).round().clamp(0.0, 255.0) as u8;
+        px[2] = (px[2] as f32 * factor).round().clamp(0.0, 255.0) as u8;
+    }
+    Ok(())
+}
+
+/// Append a dark `#101318` bottom caption bar to a screenshot (`stagecut annotate`).
+pub fn append_screenshot_caption(img: &RgbaImage, caption: &str) -> Result<RgbaImage> {
+    let w = img.width();
+    let h = img.height();
+    if w == 0 || h == 0 {
+        bail!("Invalid screenshot dimensions");
+    }
+
+    let font_size = (w as f32 / 45.0).round().clamp(16.0, 32.0);
+    let line_height = (font_size * 1.4).ceil();
+    let pad_x = (font_size * 1.25).round();
+    let pad_y = (font_size * 1.0).round();
+    let max_text_w = (w as f32 - pad_x * 2.0).max(1.0);
+
+    // Word-wrap caption text
+    let mut lines: Vec<String> = Vec::new();
+    for para in caption.lines() {
+        let mut current = String::new();
+        for word in para.split_whitespace() {
+            if measure_text_width(word, font_size) > max_text_w {
+                bail!("Caption contains a word too wide for this screenshot");
+            }
+            if current.is_empty() {
+                current.push_str(word);
+            } else {
+                let candidate = format!("{current} {word}");
+                if measure_text_width(&candidate, font_size) <= max_text_w {
+                    current = candidate;
+                } else {
+                    lines.push(current);
+                    current = word.to_string();
+                }
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+    }
+    if lines.is_empty() {
+        return Ok(img.clone());
+    }
+
+    let bar_h = (pad_y * 2.0 + lines.len() as f32 * line_height).ceil() as u32;
+    // Reject overly tall caption bars (> 50% of screenshot height or > 16384 total).
+    if bar_h > h.max(256) || h.saturating_add(bar_h) > 16_384 {
+        bail!("Caption is too tall");
+    }
+
+    let mut out = RgbaImage::from_pixel(w, h + bar_h, Rgba([16, 19, 24, 255]));
+    // Copy original screenshot on top
+    for y in 0..h {
+        let src_row = &img.as_raw()[(y * w * 4) as usize..((y + 1) * w * 4) as usize];
+        let dst_row = &mut out.as_mut()[(y * w * 4) as usize..((y + 1) * w * 4) as usize];
+        dst_row.copy_from_slice(src_row);
+    }
+
+    for (idx, line) in lines.iter().enumerate() {
+        let lw = measure_text_width(line, font_size);
+        let lx = (w as f32 - lw) * 0.5;
+        let cy = h as f32 + pad_y + (idx as f32 + 0.5) * line_height;
+        draw_text_centered_y(&mut out, line, lx, cy, font_size, [255, 255, 255], 1.0);
+    }
+
+    Ok(out)
+}
+
+fn paint_on_image<F: FnOnce(&mut Pixmap)>(img: &mut RgbaImage, draw: F) {
+    let w = img.width();
+    let h = img.height();
+    let Some(mut pm) = Pixmap::new(w, h) else {
+        return;
+    };
+    draw(&mut pm);
+
+    // Alpha-composite premultiplied pixmap onto opaque RGBA image.
+    let dst = img.as_mut();
+    let src = pm.data();
+    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        let sa = s[3] as u32;
+        if sa == 0 {
+            continue;
+        }
+        if sa == 255 {
+            d[0] = s[0];
+            d[1] = s[1];
+            d[2] = s[2];
+            d[3] = 255;
+        } else {
+            let inv = 255 - sa;
+            d[0] = (s[0] as u32 + (d[0] as u32 * inv + 127) / 255).min(255) as u8;
+            d[1] = (s[1] as u32 + (d[1] as u32 * inv + 127) / 255).min(255) as u8;
+            d[2] = (s[2] as u32 + (d[2] as u32 * inv + 127) / 255).min(255) as u8;
+            d[3] = 255;
+        }
+    }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "stagecut",
+  "interface": {
+    "displayName": "StageCut Demo & PR Video Plugin"
+  },
+  "plugins": [
+    {
+      "name": "stagecut",
+      "source": {
+        "source": "local",
+        "path": "./plugins/stagecut"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

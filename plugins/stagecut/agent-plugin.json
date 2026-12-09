@@ -1,0 +1,46 @@
+{
+  "schema_version": "1",
+  "id": "stagecut",
+  "name": "StageCut Agent Plugin",
+  "version": "0.4.0",
+  "runtime": {
+    "kind": "stagecut-cli",
+    "minimum_cli": "0.4.0",
+    "transports": ["cli"]
+  },
+  "entrypoints": [
+    {
+      "kind": "skill",
+      "path": "skills/stagecut/SKILL.md"
+    },
+    {
+      "kind": "skill",
+      "path": "skills/pr-demo-video/SKILL.md"
+    },
+    {
+      "kind": "skill",
+      "path": "skills/dcc-demo-video/SKILL.md"
+    }
+  ],
+  "capabilities": [
+    "screen-capture",
+    "window-capture",
+    "cdp-capture-encode",
+    "screenplay-render",
+    "review-frame-render",
+    "screenshot-annotation",
+    "pr-demo-video",
+    "dcc-mcp-showcase"
+  ],
+  "commands": [
+    {
+      "name": "stagecut",
+      "compatibility_aliases": []
+    }
+  ],
+  "permissions": {
+    "network": [],
+    "filesystem": ["artifact-output", "screenplay-json", "media-inputs"],
+    "process": ["stagecut"]
+  }
+}

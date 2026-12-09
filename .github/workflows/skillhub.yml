@@ -1,0 +1,109 @@
+name: Sync SkillHub Skills
+
+on:
+  workflow_call:
+    inputs:
+      slug:
+        type: string
+        default: ""
+      publish:
+        type: boolean
+        default: false
+    secrets:
+      SKILLHUB_KEY:
+        required: false
+  pull_request:
+    branches: [main]
+    paths:
+      - "plugins/stagecut/skills/**"
+      - ".github/clawhub-skills.json"
+      - "scripts/stage_skillhub.py"
+      - "scripts/publish_skillhub.py"
+      - ".github/workflows/skillhub.yml"
+  workflow_dispatch:
+    inputs:
+      slug:
+        description: Single slug to publish (or all)
+        type: choice
+        default: all
+        options:
+          - all
+          - stagecut
+          - pr-demo-video
+          - dcc-demo-video
+      publish:
+        description: Publish instead of dry-running
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: skillhub-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SKILLHUB_SKIP_SELF_UPGRADE: "1"
+  SKILLHUB_SKIP_WORKSPACE_SKILLS: "1"
+  SKILLHUB_CALLER: none
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: python -m pip install --no-cache-dir PyYAML==6.0.3
+      - run: python scripts/validate_plugin.py
+
+      - name: Set SkillHub config path
+        run: echo "SKILLHUB_CONFIG_PATH=$RUNNER_TEMP/skillhub-config.json" >> "$GITHUB_ENV"
+
+      - name: Download verified SkillHub CLI 2026.8.5
+        run: |
+          curl --fail --silent --show-error --location \
+            https://skillhub-1388575217.cos.ap-guangzhou.myqcloud.com/install/skillhub-cli-2026.8.5.tar.gz \
+            -o "$RUNNER_TEMP/skillhub.tar.gz"
+          echo "3bbe2ba15ada2eb7a94a2b760fead83be5f4164ab28a6c8b0944dbc539f7e236  $RUNNER_TEMP/skillhub.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/skillhub.tar.gz" -C "$RUNNER_TEMP" \
+            cli/skills_store_cli.py cli/skills_upgrade.py cli/version.json cli/metadata.json
+
+      - name: Stage and dry-run SkillHub skills
+        env:
+          SELECTED_SLUG: ${{ inputs.slug == 'all' && '' || inputs.slug }}
+        run: |
+          staged=$(python scripts/stage_skillhub.py)
+          echo "SKILLHUB_STAGED=$staged" >> "$GITHUB_ENV"
+          python scripts/publish_skillhub.py \
+            --cli "$RUNNER_TEMP/cli/skills_store_cli.py" \
+            --staged "$staged" \
+            --slug "$SELECTED_SLUG" \
+            --dry-run
+
+      - name: Publish Skills to SkillHub
+        if: ${{ inputs.publish && github.event_name != 'pull_request' }}
+        env:
+          SKILLHUB_TOKEN: ${{ secrets.SKILLHUB_KEY }}
+          SELECTED_SLUG: ${{ inputs.slug == 'all' && '' || inputs.slug }}
+        run: |
+          if [ -z "${SKILLHUB_TOKEN:-}" ]; then
+            echo "::notice::SKILLHUB_KEY secret is not configured; skipped SkillHub publish."
+            exit 0
+          fi
+          python scripts/publish_skillhub.py \
+            --cli "$RUNNER_TEMP/cli/skills_store_cli.py" \
+            --staged "$SKILLHUB_STAGED" \
+            --slug "$SELECTED_SLUG" \
+            --changelog "Release ${GITHUB_REF_NAME:-main} (${GITHUB_SHA})"
+
+      - name: Cleanup credentials
+        if: always()
+        run: rm -f -- "$SKILLHUB_CONFIG_PATH"

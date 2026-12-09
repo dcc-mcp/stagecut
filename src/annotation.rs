@@ -1,0 +1,148 @@
+use std::fs;
+use std::path::Path;
+
+use anyhow::{anyhow, bail, Context, Result};
+use image::{ImageFormat, RgbaImage};
+use serde::{Deserialize, Serialize};
+use tempfile::Builder;
+
+use crate::compositor::{
+    append_screenshot_caption, apply_screenshot_highlights, fill_opaque_rect,
+};
+use crate::screenplay::{parse_hex_color, Rect};
+
+const MAX_CAPTION_CHARS: usize = 512;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Annotations {
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub highlights: Vec<Rect>,
+    #[serde(default)]
+    pub redactions: Vec<Rect>,
+    #[serde(default)]
+    pub accent: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AnnotateReport {
+    pub dimensions: [u32; 2],
+    pub mime_type: String,
+    pub output: String,
+}
+
+pub fn annotate_screenshot(
+    input_path: &Path,
+    annotations_path: &Path,
+    output_path: &Path,
+) -> Result<AnnotateReport> {
+    validate_png_output_path(output_path)?;
+
+    let raw_ann = fs::read_to_string(annotations_path).context("Read screenshot annotations")?;
+    let trimmed = raw_ann.strip_prefix('\u{feff}').unwrap_or(&raw_ann);
+    let mut de = serde_json::Deserializer::from_str(trimmed);
+    let ann: Annotations =
+        serde_path_to_error::deserialize(&mut de).context("Read screenshot annotations")?;
+
+    if let Some(ref accent) = ann.accent {
+        let _ = parse_hex_color(accent)?;
+    }
+
+    let mut img = image::open(input_path)
+        .context("Decode PNG screenshot")?
+        .to_rgba8();
+    let w = img.width();
+    let h = img.height();
+    if w == 0 || h == 0 {
+        bail!("Invalid screenshot dimensions");
+    }
+
+    for (i, r) in ann.highlights.iter().enumerate() {
+        validate_screenshot_rect("highlights", i, *r, w, h)?;
+    }
+    for (i, r) in ann.redactions.iter().enumerate() {
+        validate_screenshot_rect("redactions", i, *r, w, h)?;
+    }
+
+    apply_screenshot_highlights(&mut img, &ann.highlights)?;
+    for r in &ann.redactions {
+        fill_opaque_rect(&mut img, *r);
+    }
+
+    let final_img = if let Some(ref caption) = ann.caption {
+        let trimmed_cap = caption.trim();
+        if trimmed_cap.chars().count() > MAX_CAPTION_CHARS {
+            bail!("Caption must be at most 512 characters");
+        }
+        if !trimmed_cap.is_empty() {
+            append_screenshot_caption(&img, trimmed_cap)?
+        } else {
+            img
+        }
+    } else {
+        img
+    };
+
+    save_png_no_overwrite(&final_img, output_path)?;
+
+    Ok(AnnotateReport {
+        dimensions: [final_img.width(), final_img.height()],
+        mime_type: "image/png".to_string(),
+        output: output_path.to_string_lossy().into_owned(),
+    })
+}
+
+fn validate_screenshot_rect(field: &str, idx: usize, r: Rect, w: u32, h: u32) -> Result<()> {
+    if !r.x.is_finite()
+        || !r.y.is_finite()
+        || !r.width.is_finite()
+        || !r.height.is_finite()
+        || r.x < 0.0
+        || r.y < 0.0
+        || r.width <= 0.0
+        || r.height <= 0.0
+        || r.x + r.width > w as f64
+        || r.y + r.height > h as f64
+    {
+        bail!("{field}[{idx}] must be a pixel rectangle inside the screenshot");
+    }
+    Ok(())
+}
+
+pub fn validate_png_output_path(output: &Path) -> Result<()> {
+    let ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if ext.as_deref() != Some("png") {
+        bail!("Output path must end in .png");
+    }
+    if output.exists() {
+        bail!("Output already exists: {}", output.display());
+    }
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| anyhow!("Missing PNG output directory"))?;
+    if !parent.is_dir() {
+        bail!("Missing PNG output directory");
+    }
+    Ok(())
+}
+
+pub fn save_png_no_overwrite(img: &RgbaImage, output: &Path) -> Result<()> {
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| anyhow!("Missing PNG output directory"))?;
+    let tmp = Builder::new()
+        .prefix(".stagecut-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    img.save_with_format(tmp.path(), ImageFormat::Png)?;
+    tmp.persist_noclobber(output)
+        .map_err(|e| anyhow!("Save PNG without overwriting: {}", e.error))?;
+    Ok(())
+}

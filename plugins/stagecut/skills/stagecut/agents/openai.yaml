@@ -1,0 +1,4 @@
+interface:
+  display_name: "StageCut"
+  short_description: "Record PR demo videos, DCC-MCP showcases, and annotated screenshots"
+  default_prompt: "Use $stagecut to plan, capture, render, and visually verify a concise VP9 WebM demo video or annotated before/after screenshot for this pull request or DCC-MCP showcase."

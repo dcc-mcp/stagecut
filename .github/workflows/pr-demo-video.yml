@@ -1,0 +1,191 @@
+name: Render PR Demo Video
+
+# Reusable GitHub Actions workflow for rendering a StageCut screenplay into
+# a VP9 WebM demo video + cover PNG on Pull Requests, uploading artifacts,
+# optionally pushing commit-pinned media to a dedicated branch, and posting
+# an idempotent PR preview comment.
+#
+# Caller example:
+#   jobs:
+#     pr-demo:
+#       uses: dcc-mcp/stagecut/.github/workflows/pr-demo-video.yml@v0.4.0
+#       with:
+#         screenplay_path: demos/pr-demo/screenplay.json
+#         cover_at_ms: 2000
+#       permissions:
+#         contents: write
+#         pull-requests: write
+
+on:
+  workflow_call:
+    inputs:
+      screenplay_path:
+        description: Path to StageCut screenplay.json in the caller repository
+        required: true
+        type: string
+      stagecut_version:
+        description: StageCut release version to install (e.g. 0.4.0)
+        required: false
+        type: string
+        default: "0.4.0"
+      cover_at_ms:
+        description: Timestamp in ms for the PR cover PNG frame
+        required: false
+        type: number
+        default: 1500
+      media_branch:
+        description: Optional dedicated branch to store commit-pinned PR media (leave blank to skip push)
+        required: false
+        type: string
+        default: ""
+      post_comment:
+        description: Post or update a PR preview comment when running on pull_request
+        required: false
+        type: boolean
+        default: true
+      artifact_name:
+        description: Uploaded GitHub Actions artifact name
+        required: false
+        type: string
+        default: pr-demo-video
+
+permissions:
+  contents: read
+
+jobs:
+  render-demo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install verified StageCut Linux runtime
+        env:
+          VERSION: ${{ inputs.stagecut_version }}
+        run: |
+          set -euo pipefail
+          archive="stagecut-${VERSION}-linux-x86_64.tar.gz"
+          base="https://github.com/dcc-mcp/stagecut/releases/download/v${VERSION}"
+          mkdir -p "$RUNNER_TEMP/stagecut"
+          curl -fsSL "$base/$archive" -o "$RUNNER_TEMP/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$RUNNER_TEMP/SHA256SUMS.txt"
+          (cd "$RUNNER_TEMP" && grep "  $archive\$" SHA256SUMS.txt | sha256sum -c -)
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/stagecut" --strip-components=1
+          echo "STAGECUT_BIN=$RUNNER_TEMP/stagecut/stagecut" >> "$GITHUB_ENV"
+          echo "STAGECUT_FFMPEG_DIR=$RUNNER_TEMP/stagecut/lib" >> "$GITHUB_ENV"
+
+      - name: Render cover PNG and verified VP9 WebM demo video
+        id: render
+        env:
+          SCREENPLAY: ${{ inputs.screenplay_path }}
+          COVER_AT_MS: ${{ inputs.cover_at_ms }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/pr-demo-out"
+          mkdir -p "$out"
+          "$STAGECUT_BIN" doctor --json
+          "$STAGECUT_BIN" frame --at-ms "$COVER_AT_MS" -o "$out/cover.png" "$SCREENPLAY"
+          report="$("$STAGECUT_BIN" render -o "$out/demo.webm" "$SCREENPLAY" --json)"
+          echo "$report" | tee "$out/render-report.json"
+          echo "out_dir=$out" >> "$GITHUB_OUTPUT"
+
+      - name: Upload PR demo artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ steps.render.outputs.out_dir }}
+          if-no-files-found: error
+
+      - name: Push commit-pinned media to dedicated media branch
+        id: media
+        if: ${{ inputs.media_branch != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        env:
+          MEDIA_BRANCH: ${{ inputs.media_branch }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          OUT_DIR: ${{ steps.render.outputs.out_dir }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/media-branch"
+          git clone --depth 1 --branch "$MEDIA_BRANCH" "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" "$work" 2>/dev/null || {
+            git init "$work"
+            git -C "$work" checkout --orphan "$MEDIA_BRANCH"
+            git -C "$work" remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          }
+          dest="$work/pr-${PR_NUMBER}"
+          mkdir -p "$dest"
+          cp "$OUT_DIR/cover.png" "$OUT_DIR/demo.webm" "$dest/"
+          git -C "$work" config user.name "github-actions[bot]"
+          git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$work" add "pr-${PR_NUMBER}/cover.png" "pr-${PR_NUMBER}/demo.webm"
+          if ! git -C "$work" diff --cached --quiet; then
+            git -C "$work" commit -m "chore(demo): render PR #${PR_NUMBER} demo video"
+            git -C "$work" push origin "HEAD:${MEDIA_BRANCH}"
+          fi
+          sha="$(git -C "$work" rev-parse HEAD)"
+          echo "cover_url=https://github.com/${{ github.repository }}/blob/${sha}/pr-${PR_NUMBER}/cover.png?raw=true" >> "$GITHUB_OUTPUT"
+          echo "video_url=https://github.com/${{ github.repository }}/raw/${sha}/pr-${PR_NUMBER}/demo.webm" >> "$GITHUB_OUTPUT"
+
+      - name: Post or update PR demo preview comment
+        if: ${{ inputs.post_comment && github.event_name == 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COVER_URL: ${{ steps.media.outputs.cover_url }}
+          VIDEO_URL: ${{ steps.media.outputs.video_url }}
+          ARTIFACT_NAME: ${{ inputs.artifact_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPORT_FILE: ${{ steps.render.outputs.out_dir }}/render-report.json
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, tempfile
+
+          report = json.loads(open(os.environ["REPORT_FILE"], encoding="utf-8").read())
+          marker = "<!-- stagecut-pr-demo -->"
+          cover_url = os.environ.get("COVER_URL", "")
+          video_url = os.environ.get("VIDEO_URL", "")
+          run_url = os.environ["RUN_URL"]
+          artifact = os.environ["ARTIFACT_NAME"]
+
+          lines = [
+              marker,
+              "### StageCut PR Demo Video",
+              "",
+          ]
+          if cover_url and video_url:
+              lines.extend([
+                  f"[![PR Demo Cover]({cover_url})]({video_url})",
+                  "",
+                  f"- **Watch / download VP9 WebM**: [{video_url}]({video_url})",
+              ])
+          lines.extend([
+              f"- **Workflow artifacts (`{artifact}`)**: [Download from Actions run]({run_url})",
+              f"- **Duration / Frames**: `{report.get('story_duration_ms', '?')} ms` (`{report.get('story_frames', '?')}` frames)",
+          ])
+          body = "\n".join(lines) + "\n"
+
+          existing = subprocess.check_output(
+              ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/issues/{os.environ['PR_NUMBER']}/comments"],
+              text=True,
+          )
+          comment_id = None
+          for c in json.loads(existing):
+              if marker in (c.get("body") or ""):
+                  comment_id = c["id"]
+                  break
+
+          with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as f:
+              f.write(body)
+              body_path = f.name
+
+          if comment_id:
+              subprocess.check_call(
+                  ["gh", "api", "-X", "PATCH", f"repos/{os.environ['GITHUB_REPOSITORY']}/issues/comments/{comment_id}", "-F", f"body=@{body_path}"]
+              )
+          else:
+              subprocess.check_call(
+                  ["gh", "pr", "comment", os.environ["PR_NUMBER"], "--body-file", body_path]
+              )
+          PY

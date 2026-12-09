@@ -1,0 +1,342 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{bail, Result};
+use clap::{ArgGroup, Parser, Subcommand};
+use serde::Serialize;
+
+use stagecut::annotation::annotate_screenshot;
+use stagecut::capture::encode_capture;
+use stagecut::ffmpeg_ffi::Ffmpeg;
+use stagecut::media::{inspect_video, render_screenplay, render_single_frame};
+use stagecut::model::CompiledStory;
+use stagecut::motion::sample_motion_curve;
+use stagecut::record::{
+    run_record, run_screenshot, CursorMode, RecordRequest, ScreenshotRequest,
+};
+use stagecut::screenplay::{load_screenplay, screenplay_schema};
+
+const VERSION_STRING: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Parser)]
+#[command(
+    name = "stagecut",
+    version = VERSION_STRING,
+    about = "Render declarative JSON screenplays into demo videos and annotate screenshots"
+)]
+struct Cli {
+    /// Emit compact machine-readable results and errors
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Print the complete supported screenplay JSON Schema
+    Schema,
+
+    Doctor,
+
+    /// Record a screen or window on this host
+    #[command(group(
+        ArgGroup::new("source")
+            .required(true)
+            .args(["list", "screen", "window"])
+    ))]
+    Record {
+        /// List capturable sources without prompting for permission
+        #[arg(long)]
+        list: bool,
+
+        /// Request macOS Screen Recording permission when listing
+        #[arg(long)]
+        request_permission: bool,
+
+        /// Screen ID from --list
+        #[arg(long)]
+        screen: Option<String>,
+
+        /// Window ID from --list (valid while the window exists)
+        #[arg(long)]
+        window: Option<String>,
+
+        /// Include system audio in the WebM recording on macOS
+        #[arg(long)]
+        system_audio: bool,
+
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+
+        #[arg(long)]
+        fps: Option<u32>,
+
+        #[arg(long)]
+        duration_ms: Option<u64>,
+
+        /// Include the host cursor in the footage or hide it
+        #[arg(long, value_enum)]
+        cursor: Option<CursorMode>,
+    },
+
+    /// Capture a screen or window directly to PNG
+    #[command(group(
+        ArgGroup::new("source")
+            .required(true)
+            .args(["screen", "window"])
+    ))]
+    Screenshot {
+        /// Screen ID from `stagecut record --list`
+        #[arg(long)]
+        screen: Option<String>,
+
+        /// Window ID from `stagecut record --list`
+        #[arg(long)]
+        window: Option<String>,
+
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+
+        /// Include or hide the host cursor. Hidden by default
+        #[arg(long, value_enum, default_value_t = CursorMode::Hidden)]
+        cursor: CursorMode,
+    },
+
+    /// Apply static annotations to a PNG screenshot
+    Annotate {
+        input: PathBuf,
+        annotations: PathBuf,
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+    },
+
+    /// Encode timestamped capture frames and normalize recorded events
+    EncodeCapture {
+        manifest: PathBuf,
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+    },
+
+    Validate {
+        screenplay: PathBuf,
+    },
+
+    Render {
+        screenplay: PathBuf,
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+    },
+
+    Frame {
+        screenplay: PathBuf,
+        #[arg(long)]
+        at_ms: i64,
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+    },
+
+    Inspect {
+        video: PathBuf,
+    },
+
+    #[command(hide = true)]
+    Motion {
+        screenplay: PathBuf,
+        #[arg(long, default_value_t = 20)]
+        step_ms: i64,
+    },
+}
+
+#[derive(Serialize)]
+struct DoctorReport {
+    ffmpeg_configuration: String,
+    ffmpeg_license: String,
+    scaling_backend: &'static str,
+    self_contained: bool,
+    system_fonts_required: bool,
+    version: &'static str,
+}
+
+fn emit_json<T: Serialize>(value: &T, compact: bool) -> Result<()> {
+    let text = if compact {
+        serde_json::to_string(value)?
+    } else {
+        serde_json::to_string_pretty(value)?
+    };
+    println!("{text}");
+    Ok(())
+}
+
+fn load_and_compile(screenplay_path: &PathBuf) -> Result<CompiledStory> {
+    let sp = load_screenplay(screenplay_path)?;
+    let raw_src = std::path::Path::new(&sp.recording.path);
+    let resolved_src = if raw_src.is_absolute() {
+        raw_src.to_path_buf()
+    } else {
+        screenplay_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(raw_src)
+    };
+    let info = inspect_video(&resolved_src)?;
+    CompiledStory::compile(&sp, screenplay_path, &info)
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let compact = cli.json;
+    match cli.command {
+        Command::Schema => {
+            let schema = screenplay_schema();
+            emit_json(&schema, compact)?;
+        }
+        Command::Doctor => {
+            let ff = Ffmpeg::get()?;
+            let report = DoctorReport {
+                ffmpeg_configuration: ff.configuration(),
+                ffmpeg_license: ff.license(),
+                scaling_backend: "cpu",
+                self_contained: true,
+                system_fonts_required: false,
+                version: env!("CARGO_PKG_VERSION"),
+            };
+            emit_json(&report, compact)?;
+        }
+        Command::Record {
+            list,
+            request_permission,
+            screen,
+            window,
+            system_audio,
+            output,
+            fps,
+            duration_ms,
+            cursor,
+        } => {
+            let req = RecordRequest {
+                list,
+                request_permission,
+                screen,
+                window,
+                system_audio,
+                output,
+                fps,
+                duration_ms,
+                cursor,
+            };
+            let result = run_record(&req)?;
+            emit_json(&result, compact)?;
+        }
+        Command::Screenshot {
+            screen,
+            window,
+            output,
+            cursor,
+        } => {
+            let req = ScreenshotRequest {
+                screen,
+                window,
+                output,
+                cursor,
+            };
+            let report = run_screenshot(&req)?;
+            emit_json(&report, compact)?;
+        }
+        Command::Annotate {
+            input,
+            annotations,
+            output,
+        } => {
+            let report = annotate_screenshot(&input, &annotations, &output)?;
+            emit_json(&report, compact)?;
+        }
+        Command::EncodeCapture {
+            manifest,
+            output,
+            fps,
+        } => {
+            let report = encode_capture(&manifest, &output, fps)?;
+            emit_json(&report, compact)?;
+        }
+        Command::Validate { screenplay } => {
+            let story = load_and_compile(&screenplay)?;
+            let report = story.validate_report();
+            emit_json(&report, compact)?;
+        }
+        Command::Render { screenplay, output } => {
+            let story = load_and_compile(&screenplay)?;
+            let report = render_screenplay(&story, &output)?;
+            emit_json(&report, compact)?;
+        }
+        Command::Frame {
+            screenplay,
+            at_ms,
+            output,
+        } => {
+            let story = load_and_compile(&screenplay)?;
+            render_single_frame(&story, at_ms, &output)?;
+        }
+        Command::Inspect { video } => {
+            let info = inspect_video(&video)?;
+            emit_json(&info, compact)?;
+        }
+        Command::Motion {
+            screenplay,
+            step_ms,
+        } => {
+            if step_ms <= 0 {
+                bail!("Motion step must be positive");
+            }
+            let story = load_and_compile(&screenplay)?;
+            let points = sample_motion_curve(&story, step_ms);
+            emit_json(&points, compact)?;
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().collect();
+    let wants_json = raw_args.iter().any(|a| a == "--json");
+
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            if e.use_stderr() {
+                if wants_json {
+                    let payload = serde_json::json!({
+                        "error": { "message": e.to_string().trim() }
+                    });
+                    eprintln!("{payload}");
+                } else {
+                    eprint!("{e}");
+                }
+                return ExitCode::from(e.exit_code() as u8);
+            } else {
+                print!("{e}");
+                return ExitCode::SUCCESS;
+            }
+        }
+    };
+
+    let json_err = cli.json;
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let msg = format!("{err:#}");
+            if json_err {
+                let payload = serde_json::json!({
+                    "error": { "message": msg }
+                });
+                eprintln!("{payload}");
+            } else {
+                eprintln!("stagecut: {msg}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -1,0 +1,24 @@
+{
+  "name": "stagecut",
+  "version": "0.4.0",
+  "description": "Record desktop, browser, and DCC-MCP workflows and render declarative JSON screenplays into verified VP9 WebM demo videos and annotated PR screenshots.",
+  "author": {
+    "name": "DCC-MCP",
+    "url": "https://github.com/dcc-mcp"
+  },
+  "homepage": "https://github.com/dcc-mcp/stagecut",
+  "repository": "https://github.com/dcc-mcp/stagecut",
+  "license": "Apache-2.0",
+  "keywords": [
+    "stagecut",
+    "demo-video",
+    "pr-demo",
+    "screenplay",
+    "dcc-mcp",
+    "dcc-showcase",
+    "screen-recording",
+    "screenshot-annotation",
+    "vp9",
+    "webm"
+  ]
+}

@@ -1,0 +1,203 @@
+"""Validate StageCut plugin manifests, canonical skills, and release metadata."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PLUGIN = ROOT / "plugins" / "stagecut"
+SKILLS_ROOT = PLUGIN / "skills"
+AGENT_PLUGIN_SCHEMA = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+FORBIDDEN_BINARY_EXTS = {".exe", ".dll", ".so", ".dylib", ".node"}
+
+
+def cargo_version() -> str:
+    raw = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    in_pkg = False
+    for line in raw.splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            in_pkg = s == "[package]"
+            continue
+        if in_pkg:
+            m = re.fullmatch(r'version\s*=\s*"([^"]+)"', s)
+            if m:
+                return m.group(1)
+    raise ValueError("Missing [package] version in Cargo.toml")
+
+
+def parse_frontmatter(skill_md: Path) -> tuple[dict, str]:
+    raw = skill_md.read_text(encoding="utf-8")
+    parts = re.split(r"(?m)^---[ \t]*$", raw, maxsplit=2)
+    if len(parts) != 3 or parts[0].strip():
+        raise ValueError(f"Missing YAML frontmatter in {skill_md}")
+    fm_text = parts[1]
+    body = parts[2]
+    try:
+        import yaml  # type: ignore
+
+        meta = yaml.safe_load(fm_text)
+    except ModuleNotFoundError:
+        # Minimal fallback parser when PyYAML is unavailable
+        meta = _minimal_frontmatter(fm_text)
+    if not isinstance(meta, dict):
+        raise ValueError(f"Frontmatter must be a mapping in {skill_md}")
+    return meta, body
+
+
+def _minimal_frontmatter(fm_text: str) -> dict:
+    meta: dict = {}
+    version_match = re.search(r'(?m)^\s+version:\s*["\']?([^"\'\r\n]+)["\']?\s*$', fm_text)
+    for key in ("name", "license"):
+        m = re.search(rf'(?m)^{key}:\s*["\']?([^"\'\r\n]+)["\']?\s*$', fm_text)
+        if m:
+            meta[key] = m.group(1).strip()
+    desc_m = re.search(r"(?ms)^description:\s*(?:>-\s*\n((?:[ \t]+[^\n]+\n?)+)|([^\n]+))", fm_text)
+    if desc_m:
+        meta["description"] = " ".join((desc_m.group(1) or desc_m.group(2)).split())
+    if version_match:
+        meta["metadata"] = {"dcc-mcp": {"version": version_match.group(1).strip()}}
+    return meta
+
+
+def check_links(md_file: Path, skill_root: Path) -> None:
+    text = md_file.read_text(encoding="utf-8")
+    for target in LINK_RE.findall(text):
+        clean = target.strip().split("#", 1)[0]
+        if not clean or clean.startswith(("http://", "https://", "mailto:")):
+            continue
+        resolved = (md_file.parent / clean).resolve()
+        try:
+            resolved.relative_to(skill_root.resolve())
+        except ValueError as err:
+            raise ValueError(
+                f"Relative link {target!r} in {md_file.relative_to(ROOT)} escapes skill root {skill_root.name}"
+            ) from err
+        if not resolved.exists():
+            raise ValueError(f"Broken relative link {target!r} in {md_file.relative_to(ROOT)}")
+
+
+def main() -> int:
+    version = cargo_version()
+    if not SEMVER_RE.fullmatch(version):
+        raise ValueError(f"Cargo.toml version must be stable semver: {version}")
+
+    # 1. Verify zero stray binary artifacts in repo
+    for path in ROOT.rglob("*"):
+        if any(p in {".git", "target", "build", "dist", "runtime"} for p in path.parts):
+            continue
+        if path.is_file() and path.suffix.lower() in FORBIDDEN_BINARY_EXTS:
+            raise ValueError(f"Stray binary artifact in repository: {path.relative_to(ROOT)}")
+
+    # 2. Validate plugin manifests
+    plugin_manifests = [
+        PLUGIN / "plugin.json",
+        PLUGIN / ".claude-plugin" / "plugin.json",
+        PLUGIN / ".codebuddy-plugin" / "plugin.json",
+        PLUGIN / ".codex-plugin" / "plugin.json",
+    ]
+    root_plugin = json.loads(plugin_manifests[0].read_text(encoding="utf-8"))
+    if root_plugin.get("$schema") != AGENT_PLUGIN_SCHEMA:
+        raise ValueError(f"plugins/stagecut/plugin.json $schema must be {AGENT_PLUGIN_SCHEMA}")
+    logo_rel = root_plugin.get("logo")
+    if logo_rel and not (PLUGIN / logo_rel).is_file():
+        raise ValueError(f"Missing plugin logo: {logo_rel}")
+
+    for manifest_path in plugin_manifests:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if data.get("name") != "stagecut":
+            raise ValueError(f"Unexpected plugin name in {manifest_path.relative_to(ROOT)}")
+        if data.get("version") != version:
+            raise ValueError(
+                f"Version mismatch in {manifest_path.relative_to(ROOT)}: {data.get('version')} != {version}"
+            )
+
+    contract = json.loads((PLUGIN / "agent-plugin.json").read_text(encoding="utf-8"))
+    if contract.get("id") != "stagecut" or contract.get("version") != version:
+        raise ValueError("plugins/stagecut/agent-plugin.json id/version mismatch")
+    for entry in contract.get("entrypoints", []):
+        if not (PLUGIN / entry["path"]).is_file():
+            raise ValueError(f"Missing entrypoint in agent-plugin.json: {entry['path']}")
+
+    # 3. Validate root marketplaces
+    for mp_rel in (".claude-plugin/marketplace.json", ".codebuddy-plugin/marketplace.json"):
+        mp = json.loads((ROOT / mp_rel).read_text(encoding="utf-8"))
+        plug = mp["plugins"][0]
+        if plug["source"] != "./plugins/stagecut" or plug["version"] != version:
+            raise ValueError(f"Marketplace mismatch in {mp_rel}")
+
+    agents_mp = json.loads((ROOT / ".agents/plugins/marketplace.json").read_text(encoding="utf-8"))
+    if agents_mp["plugins"][0]["source"]["path"] != "./plugins/stagecut":
+        raise ValueError(".agents/plugins/marketplace.json source mismatch")
+
+    # 4. Validate canonical skills and 1:1 manifest coverage
+    skill_dirs = sorted(p for p in SKILLS_ROOT.iterdir() if p.is_dir() and (p / "SKILL.md").is_file())
+    canonical_paths = {p.relative_to(ROOT).as_posix() for p in skill_dirs}
+    if not canonical_paths:
+        raise ValueError("No skills found under plugins/stagecut/skills/")
+
+    clawhub_entries = json.loads((ROOT / ".github/clawhub-skills.json").read_text(encoding="utf-8"))["skills"]
+    clawhub_paths = set()
+    for entry in clawhub_entries:
+        slug = entry["slug"]
+        if not SLUG_RE.fullmatch(slug):
+            raise ValueError(f"Invalid ClawHub slug: {slug}")
+        if entry["version"] != version:
+            raise ValueError(f"ClawHub version mismatch for {slug}: {entry['version']} != {version}")
+        clawhub_paths.add(entry["path"])
+    if clawhub_paths != canonical_paths:
+        raise ValueError(f"ClawHub manifest coverage mismatch: {clawhub_paths} != {canonical_paths}")
+
+    smithery = json.loads((ROOT / ".github/smithery-skills.json").read_text(encoding="utf-8"))
+    smithery_paths = {e["path"] for e in smithery["skills"]}
+    if smithery_paths != canonical_paths:
+        raise ValueError(f"Smithery manifest coverage mismatch: {smithery_paths} != {canonical_paths}")
+
+    # Optional dcc_mcp_core validator if installed
+    try:
+        import dcc_mcp_core  # type: ignore
+    except ModuleNotFoundError:
+        dcc_mcp_core = None
+
+    for skill_dir in skill_dirs:
+        if skill_dir.is_symlink():
+            raise ValueError(f"Symlink skill directory forbidden: {skill_dir}")
+        skill_md = skill_dir / "SKILL.md"
+        meta, _ = parse_frontmatter(skill_md)
+        if meta.get("name") != skill_dir.name:
+            raise ValueError(f"SKILL.md name {meta.get('name')!r} != dir {skill_dir.name!r}")
+        if not meta.get("description") or len(str(meta["description"])) > 1024:
+            raise ValueError(f"Invalid description in {skill_md}")
+        if meta.get("license") != "MIT-0":
+            raise ValueError(f"SKILL.md license must be MIT-0 for ClawHub compatibility: {skill_md}")
+        skill_ver = ((meta.get("metadata") or {}).get("dcc-mcp") or {}).get("version")
+        if skill_ver != version:
+            raise ValueError(f"metadata.dcc-mcp.version mismatch in {skill_md}: {skill_ver} != {version}")
+        if not (skill_dir / "agents" / "openai.yaml").is_file():
+            raise ValueError(f"Missing agents/openai.yaml in {skill_dir.relative_to(ROOT)}")
+        for md in skill_dir.rglob("*.md"):
+            check_links(md, skill_dir)
+        if dcc_mcp_core is not None:
+            report = dcc_mcp_core.validate_skill(str(skill_dir))
+            if not report.is_clean:
+                raise ValueError(f"dcc_mcp_core.validate_skill failed for {skill_dir.name}: {report.issues}")
+
+    print(
+        f"Validated StageCut v{version}: {len(skill_dirs)} canonical skills, "
+        f"{len(plugin_manifests) + 4} plugin/marketplace manifests, ClawHub & Smithery manifests OK"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        print(f"validate_plugin.py: {exc}", file=sys.stderr)
+        raise SystemExit(1)

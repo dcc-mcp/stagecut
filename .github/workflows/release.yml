@@ -1,0 +1,313 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (e.g. v0.4.0)
+        required: true
+        type: string
+      publish_registries:
+        description: Also publish directly to ClawHub/SkillHub/Smithery (default false; unified stagecut skill publishes via dcc-mcp-agent-plugins)
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-runtime:
+    name: Build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            archive_ext: tar.gz
+            bin_ext: ""
+          - os: macos-14
+            platform: macos-arm64
+            archive_ext: tar.gz
+            bin_ext: ""
+          - os: windows-latest
+            platform: windows-x86_64
+            archive_ext: zip
+            bin_ext: ".exe"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Validate tag matches Cargo.toml version
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          cargo_ver="$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')"
+          test "$version" = "$cargo_ver" || {
+            echo "::error::Tag $RELEASE_TAG does not match Cargo.toml version $cargo_ver"
+            exit 1
+          }
+
+      - name: Install Linux FFmpeg build tools & Xvfb
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential nasm yasm pkg-config xvfb
+
+      - name: Install macOS FFmpeg build tools
+        if: runner.os == 'macOS'
+        run: brew install nasm pkg-config
+
+      - name: Setup MSYS2 CLANG64 for Windows LGPL FFmpeg build
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-lld
+            mingw-w64-clang-x86_64-llvm
+            mingw-w64-clang-x86_64-nasm
+            mingw-w64-clang-x86_64-pkgconf
+            make
+            diffutils
+            perl
+            tar
+            curl
+
+      - name: Build LGPL 2.1 FFmpeg 8.1.3 shared libraries (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/build-ffmpeg.sh "$PWD/build/ffmpeg-lgpl"
+
+      - name: Build LGPL 2.1 FFmpeg 8.1.3 shared DLLs (Windows CLANG64)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          bash scripts/build-ffmpeg.sh "$PWD/build/ffmpeg-lgpl"
+          if [ -f /clang64/bin/libwinpthread-1.dll ]; then
+            cp /clang64/bin/libwinpthread-1.dll "$PWD/build/ffmpeg-lgpl/bin/"
+          fi
+
+      - name: Build StageCut release binary
+        shell: bash
+        run: cargo build --release --locked
+
+      - name: Stage bundle and run full FFmpeg E2E tests
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          stage="dist/stagecut-${version}-${{ matrix.platform }}"
+          mkdir -p "$stage"
+          cp "target/release/stagecut${{ matrix.bin_ext }}" "$stage/"
+          cp LICENSE THIRD_PARTY_NOTICES.md sources.lock.json "$stage/"
+          if [ -f "build/ffmpeg-lgpl/COPYING.LGPLv2.1" ]; then
+            cp "build/ffmpeg-lgpl/COPYING.LGPLv2.1" "$stage/"
+          fi
+
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp build/ffmpeg-lgpl/bin/*.dll "$stage/"
+            win_stage="$(cygpath -w "$PWD/$stage")"
+            export STAGECUT_FFMPEG_DIR="$win_stage"
+            "$stage/stagecut.exe" doctor --json
+            cargo test -- --nocapture
+            powershell -NoProfile -Command "Compress-Archive -Path '$stage' -DestinationPath 'dist/stagecut-${version}-${{ matrix.platform }}.zip' -Force"
+          else
+            mkdir -p "$stage/lib"
+            if [ "${{ runner.os }}" = "macOS" ]; then
+              cp -a build/ffmpeg-lgpl/lib/*.dylib "$stage/lib/"
+            else
+              cp -a build/ffmpeg-lgpl/lib/*.so* "$stage/lib/"
+            fi
+            export STAGECUT_FFMPEG_DIR="$PWD/$stage/lib"
+            if [ "${{ runner.os }}" = "Linux" ]; then
+              xvfb-run -a "$stage/stagecut" doctor --json
+              xvfb-run -a cargo test -- --nocapture
+            else
+              "$stage/stagecut" doctor --json
+              cargo test -- --nocapture
+            fi
+            tar -C dist -czf "dist/stagecut-${version}-${{ matrix.platform }}.tar.gz" "stagecut-${version}-${{ matrix.platform }}"
+          fi
+
+      - name: Upload platform runtime archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-${{ matrix.platform }}
+          path: |
+            dist/stagecut-*.tar.gz
+            dist/stagecut-*.zip
+          if-no-files-found: error
+
+  github-release:
+    name: Publish GitHub Release & Checksums
+    needs: build-runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: python -m pip install --no-cache-dir PyYAML==6.0.3
+      - run: python scripts/validate_plugin.py
+      - run: python scripts/package_skills.py
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: runtime-*
+          path: dist/runtimes
+          merge-multiple: true
+
+      - name: Assemble release assets and SHA256SUMS
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          cp dist/runtimes/* dist/release/
+          cp dist/stagecut-agent-plugin-*.zip dist/release/
+          cp dist/skills/*.zip dist/release/
+          (cd dist/release && sha256sum * > SHA256SUMS.txt)
+          cat dist/release/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: dist/release/*
+
+  publish-clawhub:
+    needs: github-release
+    uses: ./.github/workflows/clawhub.yml
+    with:
+      checkout-ref: ${{ inputs.tag || github.ref }}
+      publish: ${{ inputs.publish_registries || false }}
+    secrets: inherit
+
+  publish-skillhub:
+    needs: github-release
+    uses: ./.github/workflows/skillhub.yml
+    with:
+      publish: ${{ inputs.publish_registries || false }}
+    secrets:
+      SKILLHUB_KEY: ${{ secrets.SKILLHUB_KEY }}
+
+  publish-smithery:
+    name: Sync Skills to Smithery
+    needs: github-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Dry-run or publish to Smithery
+        env:
+          SMITHERY_API_KEY: ${{ secrets.SMITHERY_API_KEY }}
+          DO_PUBLISH: ${{ inputs.publish_registries || false }}
+        run: |
+          if [ "$DO_PUBLISH" != "true" ]; then
+            python scripts/smithery_sync.py
+            exit 0
+          fi
+          if [ -z "${SMITHERY_API_KEY:-}" ]; then
+            echo "::notice::SMITHERY_API_KEY secret is not configured; skipped Smithery publish."
+            exit 0
+          fi
+          python scripts/smithery_sync.py --publish
+
+  publish-npm:
+    name: Publish @dcc-mcp/stagecut-skills to npm
+    needs: github-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: https://registry.npmjs.org
+      - run: python scripts/build_npm_package.py
+      - name: Publish npm skills package
+        working-directory: dist/npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "::notice::NPM_TOKEN secret is not configured; skipped npm publish."
+            exit 0
+          fi
+          npm publish --provenance --access public
+
+  verify-skills-sh:
+    name: Verify skills.sh install (${{ matrix.os }})
+    needs: github-release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-14, windows-latest]
+    env:
+      DISABLE_TELEMETRY: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install released Skills from public repository
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          tmp="$(mktemp -d)"
+          cd "$tmp"
+          npx --yes skills@1.5.22 add "$REPO" \
+            --skill stagecut pr-demo-video dcc-demo-video \
+            --agent claude-code codex cursor --copy --yes
+          for slug in stagecut pr-demo-video dcc-demo-video; do
+            test -f ".claude/skills/$slug/SKILL.md"
+            grep -q "\"$version\"" ".claude/skills/$slug/SKILL.md"
+          done
