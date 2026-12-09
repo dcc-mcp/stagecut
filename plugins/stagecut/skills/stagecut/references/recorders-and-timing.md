@@ -12,6 +12,8 @@
 records the default Windows input device as mono Opus. To choose an input,
 run `stagecut record --list-microphones --json` and pass `--microphone="DEVICE"`.
 Use a visible, unobstructed target for the GDI window recorder.
+The recording report counts samples supplied by the device and samples padded
+with silence in `capture.microphone`, both at the encoded 48 kHz rate.
 
 StageCut timestamps button presses and Ctrl editing shortcuts from the foreground
 target on the video clock. It includes Shift variants of A, C, F, N, O, P, S, V, X,

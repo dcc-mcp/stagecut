@@ -71,7 +71,14 @@ impl Microphone {
             .default_input_config()
             .context("Read microphone format")?;
         let format = supported.sample_format();
-        let config = supported.config();
+        let mut config = supported.config();
+        // Keep several engine periods available when a busy DCC host delays a callback.
+        let desired = config.sample_rate.0;
+        let frames = match supported.buffer_size() {
+            cpal::SupportedBufferSize::Range { min, max } => desired.clamp(*min, *max),
+            cpal::SupportedBufferSize::Unknown => desired,
+        };
+        config.buffer_size = cpal::BufferSize::Fixed(frames);
         let (send, packets) = sync_channel(256);
         let failed = Arc::new(AtomicBool::new(false));
         let stream = match format {
@@ -82,10 +89,23 @@ impl Microphone {
             other => bail!("Unsupported microphone format: {other:?}"),
         };
         stream.play().context("Start Windows microphone")?;
+        // WASAPI can take several callbacks to start delivering a remote endpoint.
+        // Establish availability before assigning the first video timestamp.
+        packets
+            .recv_timeout(Duration::from_secs(5))
+            .context("Microphone started but supplied no initial buffer within five seconds")?;
         Ok(Self {
             _stream: stream,
             timeline: AudioTimeline::new(packets, failed, config.sample_rate.0),
         })
+    }
+
+    pub fn timing(&self) -> super::MicrophoneTiming {
+        super::MicrophoneTiming {
+            sample_rate: RATE as u32,
+            device_samples: self.timeline.captured,
+            padded_samples: self.timeline.written - self.timeline.captured,
+        }
     }
 
     pub fn write_until(
@@ -118,7 +138,7 @@ impl AudioTimeline {
         limit: u64,
         final_block: bool,
     ) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_millis(250);
+        let deadline = Instant::now() + Duration::from_millis(1500);
         while self.written < limit {
             if self.failed.load(Ordering::Acquire) {
                 bail!("Microphone disconnected or its capture queue overflowed");
@@ -185,28 +205,39 @@ where
     let channels = usize::from(config.channels);
     let overflow = failed.clone();
     let error = failed.clone();
+    let mut clock_origin = None;
     Ok(device.build_input_stream(
         config,
         move |data: &[T], info: &cpal::InputCallbackInfo| {
-            let now = Instant::now();
+            // WASAPI timestamps each buffer on one hardware clock. Anchor it once:
+            // scheduling delays between callbacks must not shift contiguous samples.
             let time = info.timestamp();
-            let latency = time
-                .callback
-                .duration_since(&time.capture)
-                .unwrap_or_default();
+            let (device_origin, local_origin) = *clock_origin.get_or_insert_with(|| {
+                let now = Instant::now();
+                let latency = time
+                    .callback
+                    .duration_since(&time.capture)
+                    .unwrap_or_default();
+                (time.capture, now.checked_sub(latency).unwrap_or(now))
+            });
+            let start = if let Some(delta) = time.capture.duration_since(&device_origin) {
+                local_origin.checked_add(delta)
+            } else {
+                device_origin
+                    .duration_since(&time.capture)
+                    .and_then(|delta| local_origin.checked_sub(delta))
+            };
+            let Some(start) = start else {
+                overflow.store(true, Ordering::Release);
+                return;
+            };
             let samples = data
                 .chunks_exact(channels)
                 .map(|frame| {
                     frame.iter().map(|v| f32::from_sample(*v)).sum::<f32>() / channels as f32
                 })
                 .collect();
-            if send
-                .try_send(Packet {
-                    start: now.checked_sub(latency).unwrap_or(now),
-                    samples,
-                })
-                .is_err()
-            {
+            if send.try_send(Packet { start, samples }).is_err() {
                 overflow.store(true, Ordering::Release);
             }
         },

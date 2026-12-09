@@ -120,7 +120,16 @@ pub struct RecordRecordingMeta {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct MicrophoneTiming {
+    pub sample_rate: u32,
+    pub device_samples: u64,
+    pub padded_samples: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RecordCaptureMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub microphone: Option<MicrophoneTiming>,
     pub audio_streams: usize,
     pub backend: String,
     pub cursor: CursorMode,
@@ -418,6 +427,10 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
             true,
         )?;
     }
+    #[cfg(windows)]
+    let microphone = mic.as_ref().map(microphone::Microphone::timing);
+    #[cfg(not(windows))]
+    let microphone = None;
     drop(session);
     #[cfg(windows)]
     drop(mic);
@@ -450,6 +463,7 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
             events,
         },
         capture: RecordCaptureMeta {
+            microphone,
             backend: listing.backend,
             source,
             cursor,
