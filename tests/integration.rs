@@ -316,4 +316,116 @@ fn e2e_render_with_audio_frame_and_encode_capture() {
     assert_eq!(cap_res.capture.frames, 48);
     assert_eq!(cap_res.recording.events.len(), 2);
     assert!(encoded_cap.with_extension("json").is_file());
+
+    if stagecut::media::available_video_formats().unwrap().contains(&"mp4") {
+        let encoded = std::process::Command::new(env!("CARGO_BIN_EXE_stagecut"))
+            .arg("encode-capture")
+            .arg(&manifest_path)
+            .args(["--fps", "24", "--json"])
+            .output()
+            .unwrap();
+        assert!(encoded.status.success(), "{}", String::from_utf8_lossy(&encoded.stderr));
+        let default_mp4 = manifest_path.with_extension("capture.mp4");
+        assert_eq!(inspect_video(&default_mp4).unwrap().codec, "h264");
+        assert!(default_mp4.with_extension("json").is_file());
+    }
+}
+
+#[test]
+fn e2e_share_with_graphics_recorded_dialogue_and_subtitles() {
+    use std::process::Command;
+
+    if !ffmpeg_available() {
+        assert!(std::env::var_os("STAGECUT_REQUIRE_MP4").is_none());
+        return;
+    }
+    let formats = stagecut::media::available_video_formats().unwrap();
+    let mp4 = formats.contains(&"mp4");
+    if std::env::var_os("STAGECUT_REQUIRE_MP4").is_some() {
+        assert!(mp4, "the packaged FFmpeg runtime must encode MP4");
+    }
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    create_synthetic_webm(&root.join("source.webm"), 160, 90, 24, 36, true);
+    let sequence = root.join("sequence");
+    fs::create_dir(&sequence).unwrap();
+    RgbaImage::from_pixel(4, 4, Rgba([250, 13, 10, 255]))
+        .save(sequence.join("element-09.png")).unwrap();
+    RgbaImage::from_pixel(4, 4, Rgba([10, 20, 245, 255]))
+        .save(sequence.join("element-10.png")).unwrap();
+    let mut badge = RgbaImage::from_pixel(4, 4, Rgba([10, 235, 20, 255]));
+    badge.put_pixel(0, 0, Rgba([255, 255, 255, 0]));
+    badge.save(root.join("badge.png")).unwrap();
+
+    let screenplay = serde_json::json!({
+        "version": 1,
+        "recording": { "path": "source.webm" },
+        "edit": {
+            "clips": [{ "start_ms": 0, "end_ms": 1000 }],
+            "cover": { "at_ms": 100 },
+            "audio": { "source_track": 0 },
+            "graphics": [
+                { "start_ms": 0, "end_ms": 1000, "rect": { "x": 8, "y": 8, "width": 4, "height": 4 },
+                  "source": { "kind": "image", "path": "badge.png" } },
+                { "start_ms": 0, "end_ms": 1000, "rect": { "x": 20, "y": 8, "width": 4, "height": 4 },
+                  "source": { "kind": "sequence", "directory": "sequence", "fps": 2 } }
+            ]
+        },
+        "render": { "width": 160, "height": 90, "fps": 24 }
+    });
+    let story_file = root.join("demo.json");
+    fs::write(&story_file, screenplay.to_string()).unwrap();
+    let story = CompiledStory::compile(
+        &serde_json::from_value(screenplay).unwrap(),
+        &story_file,
+        &inspect_video(&root.join("source.webm")).unwrap(),
+    ).unwrap();
+
+    for (time, expected) in [(100, [250, 13, 10, 255]), (600, [10, 20, 245, 255])] {
+        let path = root.join(format!("frame-{time}.png"));
+        render_single_frame(&story, time, &path).unwrap();
+        let frame = image::open(path).unwrap().into_rgba8();
+        assert_eq!(frame.get_pixel(21, 9).0, expected);
+        assert_eq!(frame.get_pixel(9, 9).0, [10, 235, 20, 255]);
+        assert_ne!(frame.get_pixel(8, 8).0, [255, 255, 255, 255]);
+    }
+
+    let narration = root.join("narration.json");
+    fs::write(&narration, serde_json::json!({
+        "version": 1,
+        "source_audio_gain": 0.15,
+        "cues": [
+            { "start_ms": 100, "end_ms": 700,
+              "audio": { "kind": "recorded", "path": "source.webm", "offset_ms": 100 },
+              "subtitles": { "en": "Ready", "zh-CN": "\u{51c6}\u{5907}", "ar": "\u{062c}\u{0627}\u{0647}\u{0632}" } },
+            { "start_ms": 740, "end_ms": 995, "subtitles": { "en": "Done" } }
+        ]
+    }).to_string()).unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_stagecut"));
+    command.current_dir(root).args(["render", "demo.json", "--narration", "narration.json", "--json"]);
+    let (video, codec) = if mp4 { ("demo.mp4", "h264") } else {
+        command.args(["-o", "demo.webm"]);
+        ("demo.webm", "vp9")
+    };
+    let run = command.output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(report["codec"], codec);
+    assert_eq!(report["audio_streams"], 1);
+    assert_eq!(report["frames"], 25);
+    assert_eq!(report["subtitles"].as_array().unwrap().len(), 3);
+    assert!(root.join(video).is_file());
+    let chinese = fs::read_to_string(root.join("demo.zh-cn.srt")).unwrap();
+    assert_eq!(chinese, "1\n00:00:00,142 --> 00:00:00,742\n\u{51c6}\u{5907}\n\n");
+
+    // An existing subtitle must prevent a second render from replacing it or publishing a video.
+    let retry = root.join("retry.webm");
+    fs::write(root.join("retry.en.srt"), "keep").unwrap();
+    let result = stagecut::media::render_screenplay_with_narration(&story, &retry, Some(&narration));
+    assert!(result.is_err());
+    assert!(!retry.exists());
+    assert!(!root.join("retry.ar.srt").exists());
+    assert_eq!(fs::read_to_string(root.join("retry.en.srt")).unwrap(), "keep");
 }

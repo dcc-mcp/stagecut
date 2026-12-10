@@ -3,7 +3,7 @@ name: dcc-demo-video
 description: >-
   Produce polished DCC-MCP showcase demo videos and annotated before/after viewport captures
   for Maya, Blender, Houdini, 3ds Max, Unreal Engine, Photoshop, Godot, and Nuke by combining
-  dccmcp typed tools, optional dcc-buddy overlays, and StageCut screenplay rendering.
+  dccmcp typed tools, scoped DCC-CUA, optional dcc-buddy overlays, and StageCut screenplay rendering.
 license: MIT-0
 allowed-tools: Bash Read Write Edit
 metadata:
@@ -21,13 +21,14 @@ metadata:
 
 # DCC Demo Video — Showcase Production for DCC-MCP
 
-Turn live DCC-MCP operations into clean, high-contrast VP9 WebM showcase reels and
+Turn live DCC-MCP operations into shareable MP4 showcase reels and
 annotated before/after viewport comparisons.
 
 ## 1. Preflight DCC-MCP and StageCut
 
 ```bash
 dccmcp list
+stagecut ensure-cua --status --json
 stagecut doctor --json
 stagecut record --list --json
 ```
@@ -39,19 +40,23 @@ stagecut record --list --json
 ## 2. Capture the exact DCC window
 
 1. Match the target DCC window from `stagecut record --list --json` (exact `HWND` / X11 window ID / macOS window ID).
-2. Capture a clean starting screenshot if producing a Before / After pair:
+2. Discover the PID and native HWND through the official DCC-CUA metadata route and report
+   `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>` before the first observation or input.
+   Check the starting state with scoped `dccmcp ui-control` for the registered instance.
+3. Capture a clean starting screenshot if producing a Before / After pair:
 
    ```bash
    stagecut screenshot --window <WINDOW_ID> -o /abs/path/before.png --json
    ```
 
-3. Start a bounded recording while driving the scene through consolidated typed `dccmcp call` batches:
+4. Start a bounded recording while driving scene changes through typed `dccmcp call` batches.
+   Use the same scoped DCC-CUA window for visible interface gestures and verify the state after each action:
 
    ```bash
-   stagecut record --window <WINDOW_ID> --duration-ms 20000 -o /abs/path/dcc-raw.webm --json
+   stagecut record --window <WINDOW_ID> --duration-ms 20000 -o /abs/path/dcc-raw.mp4 --json
    ```
 
-4. Log the `source_ms` timestamps of each major pipeline stage (modeling, rigging, lookdev, lighting, render preview).
+5. Log the `source_ms` timestamps of each major pipeline stage (modeling, rigging, lookdev, lighting, render preview).
 
 ## 3. Compose a declarative StageCut screenplay
 
@@ -61,3 +66,5 @@ stagecut record --list --json
 4. Render and inspect 3–4 review frames (`stagecut frame screenplay.json --at-ms <ms> -o review.png`) with `read_file` before running `stagecut render`.
 
 See [DCC capture recipes](references/dcc-capture-recipes.md) for host-specific framing and before/after tips.
+
+Render the verified showcase as MP4 for direct sharing, or specify `-o pr-demo.webm` for a PR/MR.

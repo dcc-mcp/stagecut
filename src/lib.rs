@@ -2,6 +2,7 @@ pub mod annotation;
 pub mod capture;
 pub mod compositor;
 pub mod ffmpeg_ffi;
+mod graphics;
 pub mod media;
 pub mod model;
 pub mod motion;

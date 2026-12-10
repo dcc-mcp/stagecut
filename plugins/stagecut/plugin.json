@@ -3,7 +3,7 @@
   "name": "stagecut",
   "displayName": "StageCut",
   "version": "0.4.0",
-  "description": "Record desktop, browser, and DCC-MCP workflows and render declarative JSON screenplays into verified VP9 WebM demo videos and annotated PR screenshots.",
+  "description": "Record desktop, browser, and DCC-MCP workflows and render declarative JSON screenplays into shareable MP4 demos, VP9 WebM PR videos, and annotated screenshots.",
   "logo": "assets/icon.svg",
   "author": {
     "name": "DCC-MCP",

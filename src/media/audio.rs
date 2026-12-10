@@ -1,4 +1,4 @@
-//! Audio extraction, filter-graph trimming/resampling, Opus encoding, and
+//! Audio extraction, filter-graph trimming/resampling, AAC/Opus encoding, and
 //! verification for single-clip speed-1x audio paths and live macOS
 //! system audio capture.
 
@@ -13,17 +13,20 @@ use crate::ffmpeg_ffi::{
     codec_ctx_sample_rate, codec_ctx_set_bit_rate, codec_ctx_set_ch_layout,
     codec_ctx_set_codec_type, codec_ctx_set_flags, codec_ctx_set_pkt_timebase,
     codec_ctx_set_sample_fmt, codec_ctx_set_sample_rate, codec_ctx_set_time_base,
-    codec_ctx_time_base,
-    codecpar_codec_id, codecpar_codec_type, codecpar_initial_padding, fmt_nb_streams,
-    fmt_oformat, fmt_stream, frame_best_effort_timestamp, frame_data,
+    codec_ctx_time_base, codecpar_codec_id, codecpar_codec_type, codecpar_initial_padding,
+    fmt_nb_streams, fmt_oformat, fmt_stream, frame_best_effort_timestamp, frame_data,
     frame_nb_samples, frame_pts, frame_sample_rate, frame_set_ch_layout, frame_set_format,
     frame_set_nb_samples, frame_set_pts, frame_set_sample_rate, oformat_flags, stream_codecpar,
-    stream_set_time_base, stream_time_base, AVChannelLayout, AVPacketBuf,
-    AVRational, Ffmpeg, AVERROR_EAGAIN, AVERROR_EOF, AVFMT_GLOBALHEADER, AVMEDIA_TYPE_AUDIO,
-    AV_CODEC_FLAG_GLOBAL_HEADER, AV_NOPTS_VALUE, AV_SAMPLE_FMT_FLT, AV_SAMPLE_FMT_NONE,
+    stream_set_time_base, stream_time_base, AVChannelLayout, AVPacketBuf, AVRational, Ffmpeg,
+    AVERROR_EAGAIN, AVERROR_EOF, AVFMT_GLOBALHEADER, AVMEDIA_TYPE_AUDIO,
+    AV_CODEC_FLAG_GLOBAL_HEADER, AV_NOPTS_VALUE, AV_SAMPLE_FMT_FLT, AV_SAMPLE_FMT_FLTP,
+    AV_SAMPLE_FMT_NONE,
 };
 
-pub const OPUS_SAMPLE_RATE: i32 = 48_000;
+use super::VideoFormat;
+
+pub const AUDIO_SAMPLE_RATE: i32 = 48_000;
+pub const OPUS_SAMPLE_RATE: i32 = AUDIO_SAMPLE_RATE;
 const AUDIO_TIMESTAMP_TOLERANCE_SAMPLES: i64 = 48;
 
 pub struct SourceAudioDecoder {
@@ -245,11 +248,12 @@ pub fn extract_filtered_audio_f32(
         ff.check(r, "Create abuffersink filter")?;
 
         let filter_desc = CString::new(format!(
-            "atrim=start_pts={start_pts}:end_pts={end_pts},\
-             aresample={OPUS_SAMPLE_RATE}:async=1:first_pts=0:min_hard_comp=0.002,\
+            "atrim=start_pts=0:end_pts={},\
+             aresample={AUDIO_SAMPLE_RATE}:async=1:first_pts=0:min_hard_comp=0.002,\
              aformat=sample_fmts=flt,\
              apad,\
-             atrim=end_sample={target_samples}"
+             atrim=end_sample={target_samples}",
+            end_pts - start_pts
         ))?;
 
         let mut outputs = (ff.avfilter_inout_alloc)();
@@ -373,7 +377,9 @@ pub fn extract_filtered_audio_f32(
 
         // Signal EOF to filter graph and drain remaining filtered samples.
         let r = (ff.av_buffersrc_add_frame)(src_ctx, std::ptr::null_mut());
-        ff.check(r, "Flush audio filter graph")?;
+        if r != AVERROR_EOF {
+            ff.check(r, "Flush audio filter graph")?;
+        }
 
         drain_filter_sink(ff, sink_ctx, filt_frame, channels, &mut pcm)?;
 
@@ -429,15 +435,18 @@ unsafe fn drain_decoded_into_filter(
 
         let pts_in_sr = (ff.av_rescale_q)(ts, dec.stream_time_base, sr_tb);
         let nb = frame_nb_samples(dec_frame) as i64;
-        if pts_in_sr + nb > start_pts && pts_in_sr < end_pts {
-            *has_overlap = true;
+        if pts_in_sr + nb <= start_pts || pts_in_sr >= end_pts {
+            continue;
         }
+        *has_overlap = true;
 
-        frame_set_pts(dec_frame, pts_in_sr);
-        let ar = (ff.av_buffersrc_add_frame)(src_ctx, dec_frame);
-        ff.check(ar, "Push source audio frame to filter")?;
-
-        drain_filter_sink(ff, sink_ctx, filt_frame, channels, pcm)?;
+        // Rebase before resampling so a source trim starts at story time zero.
+        frame_set_pts(dec_frame, pts_in_sr - start_pts);
+        let added = (ff.av_buffersrc_add_frame)(src_ctx, dec_frame);
+        if added != AVERROR_EOF {
+            ff.check(added, "Push source audio frame to filter")?;
+            drain_filter_sink(ff, sink_ctx, filt_frame, channels, pcm)?;
+        }
     }
     Ok(())
 }
@@ -466,8 +475,8 @@ unsafe fn drain_filter_sink(
     Ok(())
 }
 
-/// Opus encoder stream attached to an output WebM `AVFormatContext`.
-pub struct OpusStreamEncoder {
+/// Audio encoder stream attached to an output `AVFormatContext`.
+pub struct AudioStreamEncoder {
     pub codec_ctx: *mut c_void,
     pub stream: *mut c_void,
     pub stream_index: c_int,
@@ -475,9 +484,12 @@ pub struct OpusStreamEncoder {
     pub frame_size: usize,
     pub next_pts: i64,
     pending: Vec<f32>,
+    sample_format: c_int,
 }
 
-impl Drop for OpusStreamEncoder {
+pub type OpusStreamEncoder = AudioStreamEncoder;
+
+impl Drop for AudioStreamEncoder {
     fn drop(&mut self) {
         if let Ok(ff) = Ffmpeg::get() {
             unsafe {
@@ -489,31 +501,46 @@ impl Drop for OpusStreamEncoder {
     }
 }
 
-impl OpusStreamEncoder {
+impl AudioStreamEncoder {
     pub unsafe fn new(
         ff: &Ffmpeg,
         fmt_ctx: *mut c_void,
         stream_index: c_int,
         channels: i32,
     ) -> Result<Self> {
+        Self::for_format(ff, fmt_ctx, stream_index, channels, VideoFormat::Webm)
+    }
+
+    pub(crate) unsafe fn for_format(
+        ff: &Ffmpeg,
+        fmt_ctx: *mut c_void,
+        stream_index: c_int,
+        channels: i32,
+        format: VideoFormat,
+    ) -> Result<Self> {
         if channels != 1 && channels != 2 {
             bail!("Audio track must be mono or stereo, found {channels} channels");
         }
-        let codec = (ff.avcodec_find_encoder_by_name)(c"libopus".as_ptr());
+        let name = format.audio_encoder();
+        let (sample_format, bitrate_per_channel) = match format {
+            VideoFormat::Mp4 => (AV_SAMPLE_FMT_FLTP, 48_000),
+            VideoFormat::Webm => (AV_SAMPLE_FMT_FLT, 64_000),
+        };
+        let codec = (ff.avcodec_find_encoder_by_name)(name.as_ptr());
         if codec.is_null() {
-            bail!("Packaged FFmpeg lacks libopus");
+            bail!("FFmpeg lacks the {} audio encoder", name.to_string_lossy());
         }
 
         let mut codec_ctx = (ff.avcodec_alloc_context3)(codec);
         if codec_ctx.is_null() {
-            bail!("Allocate libopus encoder context");
+            bail!("Allocate audio encoder context");
         }
 
         codec_ctx_set_codec_type(codec_ctx, AVMEDIA_TYPE_AUDIO);
-        codec_ctx_set_sample_rate(codec_ctx, OPUS_SAMPLE_RATE);
-        codec_ctx_set_sample_fmt(codec_ctx, AV_SAMPLE_FMT_FLT);
-        codec_ctx_set_bit_rate(codec_ctx, i64::from(channels) * 64_000);
-        codec_ctx_set_time_base(codec_ctx, AVRational::new(1, OPUS_SAMPLE_RATE));
+        codec_ctx_set_sample_rate(codec_ctx, AUDIO_SAMPLE_RATE);
+        codec_ctx_set_sample_fmt(codec_ctx, sample_format);
+        codec_ctx_set_bit_rate(codec_ctx, i64::from(channels) * bitrate_per_channel);
+        codec_ctx_set_time_base(codec_ctx, AVRational::new(1, AUDIO_SAMPLE_RATE));
 
         let mut layout = AVChannelLayout::default();
         (ff.av_channel_layout_default)(&mut layout, channels);
@@ -528,15 +555,15 @@ impl OpusStreamEncoder {
         let r = (ff.avcodec_open2)(codec_ctx, codec, std::ptr::null_mut());
         if r < 0 {
             (ff.avcodec_free_context)(&mut codec_ctx);
-            ff.check(r, "Open libopus encoder")?;
+            ff.check(r, "Open audio encoder")?;
         }
 
         let stream = (ff.avformat_new_stream)(fmt_ctx, std::ptr::null());
         if stream.is_null() {
             (ff.avcodec_free_context)(&mut codec_ctx);
-            bail!("Create WebM audio stream");
+            bail!("Create audio stream");
         }
-        stream_set_time_base(stream, AVRational::new(1, OPUS_SAMPLE_RATE));
+        stream_set_time_base(stream, AVRational::new(1, AUDIO_SAMPLE_RATE));
 
         let r = (ff.avcodec_parameters_from_context)(stream_codecpar(stream), codec_ctx);
         if r < 0 {
@@ -544,7 +571,7 @@ impl OpusStreamEncoder {
             ff.check(r, "Copy audio encoder parameters")?;
         }
 
-        let frame_size = codec_ctx_frame_size(codec_ctx).max(960) as usize;
+        let frame_size = codec_ctx_frame_size(codec_ctx).max(1) as usize;
 
         Ok(Self {
             codec_ctx,
@@ -554,6 +581,7 @@ impl OpusStreamEncoder {
             frame_size,
             next_pts: 0,
             pending: Vec::new(),
+            sample_format,
         })
     }
 
@@ -563,12 +591,25 @@ impl OpusStreamEncoder {
         fmt_ctx: *mut c_void,
         interleaved: &[f32],
     ) -> Result<()> {
-        self.pending.extend_from_slice(interleaved);
-        let chunk_floats = self.frame_size * (self.channels as usize);
-        while self.pending.len() >= chunk_floats {
-            let chunk: Vec<f32> = self.pending.drain(..chunk_floats).collect();
-            self.encode_chunk(ff, fmt_ctx, &chunk, self.frame_size)?;
+        let channels = self.channels as usize;
+        if interleaved.len() % channels != 0 {
+            bail!("Interleaved audio must have complete samples for every channel");
         }
+        let chunk_floats = self.frame_size * channels;
+        let fill = (chunk_floats - self.pending.len()).min(interleaved.len());
+        let (first, rest) = interleaved.split_at(fill);
+        self.pending.extend_from_slice(first);
+        if self.pending.len() == chunk_floats {
+            let mut chunk = std::mem::take(&mut self.pending);
+            self.encode_chunk(ff, fmt_ctx, &chunk, self.frame_size)?;
+            chunk.clear();
+            self.pending = chunk;
+        }
+        let mut chunks = rest.chunks_exact(chunk_floats);
+        for chunk in &mut chunks {
+            self.encode_chunk(ff, fmt_ctx, chunk, self.frame_size)?;
+        }
+        self.pending.extend_from_slice(chunks.remainder());
         Ok(())
     }
 
@@ -595,7 +636,7 @@ impl OpusStreamEncoder {
         }
         let r = (ff.avcodec_send_frame)(self.codec_ctx, std::ptr::null());
         if r < 0 && r != AVERROR_EOF {
-            ff.check(r, "Flush libopus encoder")?;
+            ff.check(r, "Flush audio encoder")?;
         }
         self.drain_packets(ff, fmt_ctx)
     }
@@ -614,8 +655,8 @@ impl OpusStreamEncoder {
         let _guard = FrameGuard(&mut frame);
 
         frame_set_nb_samples(frame, nb_samples as c_int);
-        frame_set_format(frame, AV_SAMPLE_FMT_FLT);
-        frame_set_sample_rate(frame, OPUS_SAMPLE_RATE);
+        frame_set_format(frame, self.sample_format);
+        frame_set_sample_rate(frame, AUDIO_SAMPLE_RATE);
 
         let mut layout = AVChannelLayout::default();
         (ff.av_channel_layout_default)(&mut layout, self.channels);
@@ -624,14 +665,24 @@ impl OpusStreamEncoder {
         let r = (ff.av_frame_get_buffer)(frame, 0);
         ff.check(r, "Allocate audio encode buffer")?;
 
-        let dst = frame_data(frame, 0) as *mut f32;
-        std::ptr::copy_nonoverlapping(interleaved.as_ptr(), dst, interleaved.len());
+        if self.sample_format == AV_SAMPLE_FMT_FLTP {
+            let channels = self.channels as usize;
+            for channel in 0..channels {
+                let plane = frame_data(frame, channel) as *mut f32;
+                for (i, sample) in interleaved[channel..].iter().step_by(channels).enumerate() {
+                    *plane.add(i) = *sample;
+                }
+            }
+        } else {
+            let dst = frame_data(frame, 0) as *mut f32;
+            std::ptr::copy_nonoverlapping(interleaved.as_ptr(), dst, interleaved.len());
+        }
 
         frame_set_pts(frame, self.next_pts);
         self.next_pts += nb_samples as i64;
 
         let r = (ff.avcodec_send_frame)(self.codec_ctx, frame);
-        ff.check(r, "Send audio frame to libopus")?;
+        ff.check(r, "Send audio frame to audio encoder")?;
 
         self.drain_packets(ff, fmt_ctx)
     }
@@ -647,13 +698,13 @@ impl OpusStreamEncoder {
             if r == AVERROR_EAGAIN || r == AVERROR_EOF {
                 break;
             }
-            ff.check(r, "Receive encoded Opus packet")?;
+            ff.check(r, "Receive encoded audio packet")?;
 
             pkt.set_stream_index(self.stream_index);
             (ff.av_packet_rescale_ts)(pkt.as_mut_ptr(), enc_tb, st_tb);
             let wr = (ff.av_interleaved_write_frame)(fmt_ctx, pkt.as_mut_ptr());
             (ff.av_packet_unref)(pkt.as_mut_ptr());
-            ff.check(wr, "Write encoded Opus packet")?;
+            ff.check(wr, "Write encoded audio packet")?;
         }
         Ok(())
     }
@@ -666,14 +717,23 @@ pub fn verify_rendered_audio(
     expected_channels: Option<i32>,
     expected_samples: Option<i64>,
 ) -> Result<i64> {
+    verify_rendered_audio_for_codec(path, expected_channels, expected_samples, "opus")
+}
+
+pub(crate) fn verify_rendered_audio_for_codec(
+    path: &Path,
+    expected_channels: Option<i32>,
+    expected_samples: Option<i64>,
+    expected_codec: &str,
+) -> Result<i64> {
     let ff = Ffmpeg::get()?;
     let dec = SourceAudioDecoder::open(path, 0)?;
 
     let st = unsafe { fmt_stream(dec.fmt_ctx, dec.stream_index as usize) };
     let par = unsafe { stream_codecpar(st) };
     let codec_name = ff.codec_name(unsafe { codecpar_codec_id(par) });
-    if codec_name != "opus" || dec.sample_rate != OPUS_SAMPLE_RATE {
-        bail!("Expected a 48 kHz Opus track");
+    if codec_name != expected_codec || dec.sample_rate != AUDIO_SAMPLE_RATE {
+        bail!("Expected a 48 kHz {expected_codec} track");
     }
     if let Some(ch) = expected_channels {
         if dec.channels() != ch {
@@ -685,7 +745,7 @@ pub fn verify_rendered_audio(
         }
     }
 
-    let sr_tb = AVRational::new(1, OPUS_SAMPLE_RATE);
+    let sr_tb = AVRational::new(1, AUDIO_SAMPLE_RATE);
     unsafe {
         let mut frame = (ff.av_frame_alloc)();
         if frame.is_null() {
@@ -704,7 +764,7 @@ pub fn verify_rendered_audio(
                 if r == AVERROR_EAGAIN || r == AVERROR_EOF {
                     break;
                 }
-                ff.check(r, "Verify decode Opus frame")?;
+                ff.check(r, "Verify decode audio frame")?;
                 let raw_ts = frame_best_effort_timestamp(frame);
                 let ts = if raw_ts != AV_NOPTS_VALUE {
                     raw_ts
@@ -749,11 +809,11 @@ pub fn verify_rendered_audio(
             bail!("Audio track contains no decoded frames");
         }
         if let Some(exp) = expected_samples {
-            // Opus packets are 20ms (960 samples) + pre-skip padding (typically 312 samples).
-            // Allow up to one Opus packet (960 samples) of container rounding tolerance.
+            // Audio encoders can pad the last packet to their frame size.
+            let tolerance = if expected_codec == "aac" { 1024 } else { 1920 };
             let diff_raw = (total_samples - exp).abs();
             let diff_eff = (effective - exp).abs();
-            if diff_raw.min(diff_eff) > 1920 {
+            if diff_raw.min(diff_eff) > tolerance {
                 bail!(
                     "Rendered audio sample count mismatch: expected {exp}, got {total_samples} (effective {effective})"
                 );

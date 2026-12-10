@@ -40,11 +40,14 @@ Keep reviewer time sacred:
 
 ## 3. Capture, compose, and visually verify
 
+For an interactive application demo, operate the exact target through the project DCC-CUA route. Before observing or acting, report `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`. Use scoped `dccmcp ui-control` for registered DCC instances and the official DCC-CUA route for other apps. Verify the visible result, then render the PR output as WebM.
+
 ```bash
 # Check CLI readiness
 stagecut doctor --json
 
-# Record target window (or use CDP capture + `stagecut encode-capture`)
+# Record the bound target window
+stagecut ensure-cua --status --json
 stagecut record --list --json
 stagecut record --window WINDOW_ID --duration-ms 15000 -o /abs/path/raw.webm --json
 

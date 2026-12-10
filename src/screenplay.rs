@@ -227,8 +227,34 @@ pub struct Edit {
     /// Opaque masks applied to every intersecting story frame, before resampling and after annotations.
     #[serde(default)]
     pub redactions: Vec<Overlay>,
+    /// Story-time image layers in output canvas pixels, drawn in list order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub graphics: Vec<Graphic>,
     #[serde(default)]
     pub style: Style,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Graphic {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// Destination rectangle in output canvas pixels.
+    pub rect: Crop,
+    pub source: GraphicSource,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GraphicSource {
+    Image {
+        path: String,
+    },
+    /// Consecutively numbered PNG files beginning at the lowest frame number.
+    Sequence {
+        directory: String,
+        fps: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]

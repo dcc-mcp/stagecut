@@ -9,7 +9,7 @@ Run `stagecut schema --json` for the authoritative draft 2020-12 JSON Schema.
   "version": 1,
   "render": { "width": 1280, "height": 720, "fps": 30 },
   "recording": {
-    "path": "/abs/path/raw.webm",
+    "path": "/abs/path/raw.mp4",
     "platform": "windows",
     "events": []
   },
@@ -39,8 +39,10 @@ Run `stagecut schema --json` for the authoritative draft 2020-12 JSON Schema.
 
 ## Key rules
 
-- `render.width` and `render.height` must be even integers (VP9 `yuv420p` requirement).
+- `render.width` and `render.height` must be even integers (`yuv420p` requirement).
 - `recording.events` timestamps use `source_ms` from frame 0 and full decoded frame pixel coordinates.
 - `cover.at_ms` selects the story frame encoded as frame 0 without shifting story timestamps.
 - Audio passthrough/Opus trimming applies automatically to a single speed-1x clip when the source has an audio track.
 - Always preview 2–4 timestamps via `stagecut frame screenplay.json --at-ms <ms> -o review.png` before running `stagecut render`.
+
+For image and animation layers, see [narration and graphics](narration-and-graphics.md). Use the live schema to check `edit.graphics`.

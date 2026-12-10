@@ -112,6 +112,7 @@ jobs:
 
       - name: Stage bundle and run full FFmpeg E2E tests
         env:
+          STAGECUT_REQUIRE_MP4: "1"
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: |
@@ -120,7 +121,7 @@ jobs:
           stage="dist/stagecut-${version}-${{ matrix.platform }}"
           mkdir -p "$stage"
           cp "target/release/stagecut${{ matrix.bin_ext }}" "$stage/"
-          cp LICENSE THIRD_PARTY_NOTICES.md sources.lock.json "$stage/"
+          cp LICENSE THIRD_PARTY_NOTICES.md sources.lock.json build/ffmpeg-lgpl/LICENSE.OpenH264 "$stage/"
           if [ -f "build/ffmpeg-lgpl/COPYING.LGPLv2.1" ]; then
             cp "build/ffmpeg-lgpl/COPYING.LGPLv2.1" "$stage/"
           fi

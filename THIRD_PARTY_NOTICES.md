@@ -18,4 +18,6 @@ StageCut dynamically loads user-replaceable FFmpeg 8.1.x shared libraries at run
 - **libvpx 1.17.0** — BSD-3-Clause, https://chromium.googlesource.com/webm/libvpx
 - **Opus 1.5.2** — BSD-3-Clause, https://opus-codec.org/
 
+- **OpenH264 2.6.0** (encoder only) - BSD-2-Clause, https://github.com/cisco/openh264
+
 When distributing compiled binaries bundled with FFmpeg shared libraries (for example in GitHub Releases), you must keep FFmpeg dynamically linked and user-replaceable, include the LGPL 2.1 license text, and provide corresponding FFmpeg source code per LGPL 2.1 Section 6.

@@ -24,7 +24,7 @@ use serde::Serialize;
 use tempfile::Builder;
 
 use crate::annotation::{save_png_no_overwrite, validate_png_output_path};
-use crate::media::{validate_webm_output_path, verify_rendered_webm, EncodeProfile, WebmEncoder};
+use crate::media::{verify_video, EncodeProfile, VideoEncoder, VideoFormat};
 use crate::screenplay::{Dimensions, MAX_FPS};
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
@@ -197,9 +197,9 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
 
     let output = req
         .output
-        .as_ref()
-        .ok_or_else(|| anyhow!("Output required."))?;
-    validate_webm_output_path(output)?;
+        .as_deref()
+        .unwrap_or_else(|| Path::new("recording.mp4"));
+    let format = VideoFormat::from_output(output)?;
 
     let fps = req.fps.unwrap_or(30);
     if fps == 0 || fps > MAX_FPS {
@@ -224,7 +224,7 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
 
     let tmp_video = Builder::new()
         .prefix(".stagecut-")
-        .suffix(".webm")
+        .suffix(format.suffix())
         .tempfile_in(out_parent)
         .context("Create temporary recording file")?;
     let tmp_video_path = tmp_video.path().to_path_buf();
@@ -260,13 +260,14 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
     let orig_w = first_img.width();
     let orig_h = first_img.height();
 
-    let mut encoder = WebmEncoder::create(
+    let mut encoder = VideoEncoder::for_format(
         &tmp_video_path,
         enc_w,
         enc_h,
         fps,
         EncodeProfile::Realtime,
         None,
+        format,
     )?;
 
     let frame_period = Duration::from_secs_f64(1.0 / fps as f64);
@@ -332,7 +333,15 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
 
     encoder.finish()?;
 
-    let verified = verify_rendered_webm(&tmp_video_path, enc_w, enc_h, fps, encoded_frames, None)?;
+    let verified = verify_video(
+        &tmp_video_path,
+        enc_w,
+        enc_h,
+        fps,
+        encoded_frames,
+        None,
+        format,
+    )?;
 
     let rel_name = output
         .file_name()

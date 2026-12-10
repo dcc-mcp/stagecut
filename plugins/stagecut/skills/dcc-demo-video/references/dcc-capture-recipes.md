@@ -9,4 +9,4 @@
 
 ## Pairing with OBS or DCC Buddy
 
-- When a showcase needs multi-source compositing (e.g., side-by-side Maya + Chrome webview + `dcc-buddy` overlay), record raw footage via `dcc-mcp-obs` and feed the resulting `.mkv` / `.mp4` / `.webm` directly into `stagecut` as `recording.path` for declarative trimming, camera zoom, captions, and VP9 WebM delivery.
+- When a showcase needs multi-source compositing (e.g., side-by-side Maya + Chrome webview + `dcc-buddy` overlay), record raw footage via `dcc-mcp-obs` and feed the resulting `.mkv` / `.mp4` / `.webm` directly into `stagecut` as `recording.path` for declarative trimming, camera zoom, captions, and MP4 sharing or VP9 WebM PR delivery.
