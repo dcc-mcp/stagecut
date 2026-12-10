@@ -59,6 +59,14 @@ For tool demos and Skill publishing tutorials, use the [recording and editing ch
 
 Choose a structure for the audience and destination with the [PR, showcase, and demo reel guide](plugins/stagecut/skills/stagecut/references/demo-formats.md).
 
+## Update StageCut
+
+Ordinary StageCut commands report a cached update notice on stderr. The initial check and periodic refresh run in the background. Query `stagecut --version` for the current version, or run `stagecut update --check --json` for a fresh check.
+
+Run `stagecut update --apply` after authorizing the update. It verifies the platform archive and Skill packages against the published SHA256 list before replacing an official archive installation. Matching older StageCut Skills in supported user Skill directories are refreshed with the runtime. Restart the agent to reload a Skill already in context. Package-manager installations should update through their installer.
+
+Set `STAGECUT_NO_UPDATE_CHECK=1` to disable automatic checks. Explicit update commands still work.
+
 ## Automated PR Demo Videos in Any Repository
 
 Add a workflow calling StageCut's reusable PR demo Action:

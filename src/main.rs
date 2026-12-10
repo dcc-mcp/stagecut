@@ -1,4 +1,5 @@
 mod cua;
+mod update;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -41,6 +42,16 @@ enum Command {
     Schema,
 
     Doctor,
+
+    /// Check for a release or install the verified runtime and Skills
+    Update {
+        /// Check for the latest published version
+        #[arg(long, conflicts_with = "apply")]
+        check: bool,
+        /// Authorize download and replacement of the runtime and official Skills
+        #[arg(long)]
+        apply: bool,
+    },
 
     /// Check or start the shared project-owned DCC-CUA runtime
     EnsureCua {
@@ -177,6 +188,8 @@ struct DoctorReport {
     system_fonts_required: bool,
     version: &'static str,
     video_formats: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    update: Option<update::Status>,
 }
 
 fn emit_json<T: Serialize>(value: &T, compact: bool) -> Result<()> {
@@ -205,12 +218,19 @@ fn load_and_compile(screenplay_path: &PathBuf) -> Result<CompiledStory> {
     CompiledStory::compile(&sp, screenplay_path, &info)
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
     let compact = cli.json;
     match cli.command {
         Command::Schema => {
             let schema = screenplay_schema();
             emit_json(&schema, compact)?;
+        }
+        Command::Update { apply, .. } => {
+            if apply {
+                emit_json(&update::apply()?, compact)?;
+            } else {
+                emit_json(&update::check()?, compact)?;
+            }
         }
         Command::Doctor => {
             let ff = Ffmpeg::get()?;
@@ -222,6 +242,7 @@ fn run(cli: Cli) -> Result<()> {
                 system_fonts_required: false,
                 version: env!("CARGO_PKG_VERSION"),
                 video_formats: available_video_formats()?,
+                update: cached_update.cloned(),
             };
             emit_json(&report, compact)?;
         }
@@ -329,6 +350,9 @@ fn run(cli: Cli) -> Result<()> {
 
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().collect();
+    if update::handle_worker(&raw_args[1..]) {
+        return ExitCode::SUCCESS;
+    }
     let wants_json = raw_args.iter().any(|a| a == "--json");
 
     let cli = match Cli::try_parse() {
@@ -352,8 +376,21 @@ fn main() -> ExitCode {
     };
 
     let json_err = cli.json;
-    match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+    let cached_update = if matches!(&cli.command, Command::Update { .. }) {
+        None
+    } else {
+        update::cached_status()
+    };
+    if !json_err {
+        update::report_notice(cached_update.as_ref(), false);
+    }
+    match run(cli, cached_update.as_ref()) {
+        Ok(()) => {
+            if json_err {
+                update::report_notice(cached_update.as_ref(), true);
+            }
+            ExitCode::SUCCESS
+        }
         Err(err) => {
             let msg = format!("{err:#}");
             if json_err {
