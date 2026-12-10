@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust-check-and-test:
     name: Rust (${{ matrix.os }})
@@ -28,14 +32,14 @@ jobs:
 
       - name: Build and test (Windows / macOS)
         if: runner.os != 'Linux'
-        run: cargo test -- --nocapture
+        run: cargo test --locked -- --nocapture
 
       - name: Build and test under Xvfb (Linux)
         if: runner.os == 'Linux'
-        run: xvfb-run -a cargo test -- --nocapture
+        run: xvfb-run -a cargo test --locked -- --nocapture
 
       - name: Release build check
-        run: cargo build --release
+        run: cargo build --release --locked
 
   plugin-and-skills:
     name: Agent Plugin & Multi-Platform Skills

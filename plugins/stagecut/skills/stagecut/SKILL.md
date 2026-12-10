@@ -14,7 +14,9 @@ metadata:
     dcc: python
     layer: infrastructure
     compatibility: Cross-platform Windows/macOS/Linux. Uses the independently installed StageCut CLI (stagecut) with replaceable LGPL 2.1 FFmpeg 8.1 shared libraries.
+    # x-release-please-start-version
     version: "0.4.0"
+    # x-release-please-end
     search-hint: "stagecut demo video PR demo pull request video DCC showcase screen recording screenplay VP9 WebM screenshot annotate caption highlight redact before after 演示视频 工具演示 Skill 上架 运镜 字幕 PR视频 录屏 标注 截图"
     tags: "stagecut, demo-video, pr-demo, dcc-showcase, screen-recording, screenplay, screenshot-annotation, vp9, webm, dcc-mcp"
   openclaw:
@@ -39,6 +41,8 @@ compact H.264 MP4 for chat and social sharing, VP9 WebM for PR demos, and annota
 ## Plan the walkthrough
 
 Record the actual tool against a safe input. Show what it does, the named operation, and the verified result. Hold before the first action and after the result, use a gentle opening and closing fade, and caption visible control names. For teaching demos, include the prerequisites and a realistic recovery path. [Tool demo production](references/tool-demo-production.md)
+
+Choose the story structure for a PR demo, showcase, demo reel, or how-to. [Demo formats](references/demo-formats.md)
 
 ## 1. Preflight the StageCut CLI
 

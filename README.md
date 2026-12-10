@@ -57,6 +57,8 @@ Add `--narration narration.json` to render speech and language-tagged `.srt` fil
 
 For tool demos and Skill publishing tutorials, use the [recording and editing checklist](plugins/stagecut/skills/stagecut/references/tool-demo-production.md).
 
+Choose a structure for the audience and destination with the [PR, showcase, and demo reel guide](plugins/stagecut/skills/stagecut/references/demo-formats.md).
+
 ## Automated PR Demo Videos in Any Repository
 
 Add a workflow calling StageCut's reusable PR demo Action:
@@ -111,6 +113,10 @@ cargo test -- --nocapture
 python scripts/validate_plugin.py
 python scripts/package_skills.py
 ```
+
+## Releases
+
+Release Please prepares version PRs from changes merged to `main`. Merging a version PR builds and tests the platform archives, then publishes the GitHub Release and checksums. [Release workflow and recovery](docs/releasing.md)
 
 ## License & Third-Party Notices
 
