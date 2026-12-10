@@ -105,7 +105,8 @@ jobs:
             archive_ext: zip
             bin_ext: ".exe"
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # The arm64 macOS pool is smaller; allow time to queue behind other jobs.
+    timeout-minutes: ${{ matrix.platform == 'macos-arm64' && 90 || 45 }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -411,7 +412,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-latest]
+        # skills.sh verification does not build an arm64 runtime. Use the Intel
+        # macOS pool so it does not compete with the arm64 release build.
+        os: [ubuntu-24.04, macos-15-intel, windows-latest]
     env:
       DISABLE_TELEMETRY: "1"
     defaults:
