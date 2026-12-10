@@ -132,7 +132,7 @@ rm -rf "$WORK/ffmpeg-src" && mkdir -p "$WORK/ffmpeg-src"
 tar -xzf "$WORK/ffmpeg.tar.gz" -C "$WORK/ffmpeg-src" --strip-components=1
 (
   cd "$WORK/ffmpeg-src"
-  export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+  export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
   ./configure \
     --prefix="$PREFIX" \
     --disable-everything \
