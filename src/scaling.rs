@@ -15,6 +15,24 @@ pub struct Crop {
     pub height: u32,
 }
 
+pub(crate) fn fitted_region(crop: Crop, canvas_width: u32, canvas_height: u32) -> Crop {
+    let source_scaled_width = u64::from(crop.width) * u64::from(canvas_height);
+    let canvas_scaled_width = u64::from(canvas_width) * u64::from(crop.height);
+    let (width, height) = if source_scaled_width > canvas_scaled_width {
+        let height = (canvas_scaled_width / u64::from(crop.width)).max(1);
+        (canvas_width, height as u32)
+    } else {
+        let width = (source_scaled_width / u64::from(crop.height)).max(1);
+        (width as u32, canvas_height)
+    };
+    Crop {
+        x: (canvas_width - width) / 2,
+        y: (canvas_height - height) / 2,
+        width,
+        height,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct View {
     pub crop_x0: u32,
@@ -55,6 +73,12 @@ impl View {
             step_x,
             step_y,
         }
+    }
+
+    pub(crate) fn positioned_in(mut self, region: Crop) -> Self {
+        self.left -= f64::from(region.x) * self.step_x;
+        self.top -= f64::from(region.y) * self.step_y;
+        self
     }
 
     pub fn map_point(&self, src_x: f64, src_y: f64) -> [f64; 2] {

@@ -1,46 +1,54 @@
 # StageCut Screenplay JSON Contract
 
-Run `stagecut schema --json` for the authoritative draft 2020-12 JSON Schema.
-
-## Top-level structure
+Run `stagecut schema --json` for the authoritative JSON Schema. This example assumes
+`raw.mp4` is a recording of at least 15 seconds and 1280×720. Replace the example
+events with verified input from your own recording.
 
 ```json
 {
   "version": 1,
-  "render": { "width": 1280, "height": 720, "fps": 30 },
   "recording": {
-    "path": "/abs/path/raw.webm",
+    "path": "raw.mp4",
     "platform": "windows",
-    "events": []
+    "dimensions": { "width": 1280, "height": 720 },
+    "events": [
+      { "type": "shortcut", "source_ms": 1600, "key": "K", "modifiers": ["CTRL"] },
+      { "type": "click", "source_ms": 7200, "position": { "x": 810, "y": 345 } }
+    ]
   },
-  "clips": [
-    { "id": "intro", "start_ms": 500, "end_ms": 4500, "speed": 1.0 },
-    { "id": "build", "start_ms": 4500, "end_ms": 10500, "speed": 2.5 },
-    { "id": "result", "start_ms": 10500, "end_ms": 15000, "speed": 1.0 }
-  ],
-  "cover": { "at_ms": 12000 },
-  "camera": [
-    { "at_ms": 1200, "zoom": 1.5, "center": { "x": 640, "y": 360 }, "duration_ms": 500 }
-  ],
-  "captions": [
-    { "start_ms": 200, "end_ms": 3800, "text": "Open the settings panel" }
-  ],
-  "highlights": [
-    { "start_ms": 1400, "end_ms": 3400, "rect": { "x": 420, "y": 240, "width": 260, "height": 90 } }
-  ],
-  "shortcuts": [
-    { "at_ms": 1300, "keys": ["Cmd", "K"], "duration_ms": 1100 }
-  ],
-  "privacy": [
-    { "rect": { "x": 10, "y": 10, "width": 220, "height": 32 } }
-  ]
+  "edit": {
+    "clips": [
+      { "start_ms": 0, "end_ms": 4000 },
+      { "start_ms": 4000, "end_ms": 6000, "speed": 2.0 },
+      { "start_ms": 6000, "end_ms": 15000 }
+    ],
+    "cover": { "at_ms": 0 },
+    "camera": [
+      { "at_ms": 0, "zoom": 1.0, "center": { "x": 640, "y": 360 } },
+      { "at_ms": 5350, "zoom": 1.35, "center": { "x": 780, "y": 340 } },
+      { "at_ms": 7100, "zoom": 1.35, "center": { "x": 780, "y": 340 } },
+      { "at_ms": 8100, "zoom": 1.0, "center": { "x": 640, "y": 360 } }
+    ],
+    "captions": [
+      { "start_ms": 1200, "end_ms": 3200, "text": "Open the command palette with Ctrl+K." },
+      { "start_ms": 5700, "end_ms": 7950, "text": "Select Validate to check the package." },
+      { "start_ms": 8100, "end_ms": 12000, "text": "Validation passed. The package is ready." }
+    ],
+    "highlights": [
+      { "start_ms": 5700, "end_ms": 7000, "rect": { "x": 740, "y": 315, "width": 145, "height": 60 } }
+    ],
+    "redactions": [
+      { "start_ms": 0, "end_ms": 14000, "rect": { "x": 10, "y": 10, "width": 220, "height": 32 } }
+    ]
+  }
 }
 ```
 
-## Key rules
+## Timing and output
 
-- `render.width` and `render.height` must be even integers (VP9 `yuv420p` requirement).
-- `recording.events` timestamps use `source_ms` from frame 0 and full decoded frame pixel coordinates.
-- `cover.at_ms` selects the story frame encoded as frame 0 without shifting story timestamps.
-- Audio passthrough/Opus trimming applies automatically to a single speed-1x clip when the source has an audio track.
-- Always preview 2–4 timestamps via `stagecut frame screenplay.json --at-ms <ms> -o review.png` before running `stagecut render`.
+- Omit `render` for a 1280×720 canvas at 24 fps, with footage centered at its original aspect ratio. For an explicit canvas, supply an even `render.width` and optionally an even `render.height`. The frame rate defaults to 24. Set `render.fit: true` to fit footage inside explicit dimensions.
+- `edit.clips` use recording time. Camera keyframes, captions, highlights, redactions, graphics, and narration use edited story time. The example’s 2-second clip at `2×` contributes 1 second, so a source click at 7200 ms appears at story time 6200 ms.
+- `recording.events` use `source_ms` and full recording pixels. Camera centers, highlight rectangles, and redaction rectangles also use full recording pixels. `edit.graphics` use output canvas pixels.
+- `edit.cover.at_ms` selects the frame prepended to the export. A cover at 0 works for an opening fade. Use `stagecut frame` to export a separate still for a thumbnail.
+- Set `edit.audio.source_track` to keep audio from one zero-based source track. Source audio requires contiguous clips at speed 1. Use `--narration` for timed audio cues with cuts or speed changes. MP4 encodes audio as AAC and WebM uses Opus. [Narration and graphics](narration-and-graphics.md)
+- Validate with `stagecut validate screenplay.json --json` and inspect review frames before rendering. [Tool demo production](tool-demo-production.md)

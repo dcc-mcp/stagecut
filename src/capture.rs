@@ -2,12 +2,11 @@
 //!
 //! Reads a capture manifest (`manifest.json`), validates frame timestamps,
 //! viewport stability, and pointer events, samples frames onto a fixed FPS
-//! cadence holding the last observed frame, encodes a verified WebM (VP9
+//! cadence holding the last observed frame, encodes a verified video (H.264 or VP9
 //! `yuv420p`), and writes normalized recording metadata to stdout and adjacent
 //! `<stem>.json` without overwriting existing files.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -16,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tempfile::Builder;
 
-use crate::media::{validate_webm_output_path, verify_rendered_webm, EncodeProfile, WebmEncoder};
+use crate::media::{publish_capture, verify_video, EncodeProfile, VideoEncoder, VideoFormat};
 use crate::screenplay::{Button, Dimensions, Event, Point, MAX_FPS};
 
 const SAMPLING_DESCRIPTION: &str = "Last observed compositor frame at each output timestamp";
@@ -111,7 +110,7 @@ pub fn encode_capture(
     output_path: &Path,
     fps: u32,
 ) -> Result<EncodeCaptureResult> {
-    validate_webm_output_path(output_path)?;
+    let format = VideoFormat::from_output(output_path)?;
     if fps == 0 || fps > MAX_FPS {
         bail!("Capture requires frames and fps in 1..240");
     }
@@ -238,19 +237,20 @@ pub fn encode_capture(
 
     let tmp_video = Builder::new()
         .prefix(".stagecut-capture-")
-        .suffix(".webm")
+        .suffix(format.suffix())
         .tempfile_in(out_parent)
         .context("Create temporary capture video")?;
     let tmp_video_path = tmp_video.path().to_path_buf();
 
     // Encode sampled frames onto fixed FPS grid holding the last observed frame.
-    let mut encoder = WebmEncoder::create(
+    let mut encoder = VideoEncoder::for_format(
         &tmp_video_path,
         width,
         height,
         fps,
         EncodeProfile::Offline,
         None,
+        format,
     )?;
 
     let mut current_src_idx = 0usize;
@@ -296,8 +296,16 @@ pub fn encode_capture(
 
     encoder.finish()?;
 
-    // Verify rendered output WebM before publishing.
-    let verified = verify_rendered_webm(&tmp_video_path, width, height, fps, output_frames, None)?;
+    // Verify the encoded video before publishing.
+    let verified = verify_video(
+        &tmp_video_path,
+        width,
+        height,
+        fps,
+        output_frames,
+        None,
+        format,
+    )?;
 
     let rel_video_name = output_path
         .file_name()
@@ -325,19 +333,7 @@ pub fn encode_capture(
         },
     };
 
-    // Publish video and adjacent JSON metadata without overwriting.
-    tmp_video
-        .persist_noclobber(output_path)
-        .map_err(|e| anyhow!("Publish encoded capture video: {}", e.error))?;
-
-    let meta_json = serde_json::to_string_pretty(&result)? + "\n";
-    let mut mf = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&meta_path)
-        .with_context(|| format!("Capture metadata already exists: {}", meta_path.display()))?;
-    mf.write_all(meta_json.as_bytes())
-        .context("Write capture metadata")?;
+    publish_capture(tmp_video, output_path, meta_path, &result)?;
 
     Ok(result)
 }
@@ -403,9 +399,7 @@ fn normalize_events(
                 out.push(serde_json::to_value(normalized)?);
             }
             "click" => {
-                let btn_num = ev
-                    .button
-                    .ok_or_else(|| anyhow!("Click button missing"))?;
+                let btn_num = ev.button.ok_or_else(|| anyhow!("Click button missing"))?;
                 let button = match btn_num {
                     0 => Button::Left,
                     1 => Button::Middle,

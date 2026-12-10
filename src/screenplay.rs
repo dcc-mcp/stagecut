@@ -12,6 +12,7 @@ pub const DEFAULT_CURSOR_SIZE: f64 = 1.0;
 pub const DEFAULT_CAMERA_RESPONSE_MS: f64 = 520.0;
 pub const MAX_DIMENSION: u32 = 16_384;
 pub const MAX_FPS: u32 = 240;
+pub const DEFAULT_FPS: u32 = 24;
 pub const MAX_ZOOM: f64 = 1000.0;
 
 fn default_speed() -> f64 {
@@ -44,6 +45,8 @@ pub struct Screenplay {
     pub version: u32,
     pub recording: Recording,
     pub edit: Edit,
+    /// Omit for the 1280 × 720 sharing canvas at 24 fps.
+    #[serde(default)]
     pub render: Render,
 }
 
@@ -227,8 +230,34 @@ pub struct Edit {
     /// Opaque masks applied to every intersecting story frame, before resampling and after annotations.
     #[serde(default)]
     pub redactions: Vec<Overlay>,
+    /// Story-time image layers in output canvas pixels, drawn in list order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub graphics: Vec<Graphic>,
     #[serde(default)]
     pub style: Style,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Graphic {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// Destination rectangle in output canvas pixels.
+    pub rect: Crop,
+    pub source: GraphicSource,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GraphicSource {
+    Image {
+        path: String,
+    },
+    /// Consecutively numbered PNG files beginning at the lowest frame number.
+    Sequence {
+        directory: String,
+        fps: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -334,8 +363,27 @@ pub struct Render {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 2, max = 16384))]
     pub height: Option<u32>,
+    #[serde(default = "default_fps")]
     #[schemars(range(min = 1, max = 240))]
     pub fps: u32,
+    /// Center the footage inside the canvas while preserving its proportions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fit: bool,
+}
+
+impl Default for Render {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: Some(720),
+            fps: DEFAULT_FPS,
+            fit: true,
+        }
+    }
+}
+
+fn default_fps() -> u32 {
+    DEFAULT_FPS
 }
 
 pub fn load_screenplay(path: &Path) -> Result<Screenplay> {
@@ -369,7 +417,7 @@ pub fn resolve_render_dimensions(region_w: u32, region_h: u32, render: &Render) 
             let src_ratio = region_w as f64 / region_h as f64;
             let dst_ratio = render.width as f64 / h as f64;
             let rel_diff = ((dst_ratio - src_ratio) / src_ratio).abs();
-            if h != proportional_h && rel_diff > 0.01 {
+            if !render.fit && h != proportional_h && rel_diff > 0.01 {
                 bail!(
                     "render: {}x{} would change the proportions of the {}x{} region. Use {}x{} or omit render.height",
                     render.width,

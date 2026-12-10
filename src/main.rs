@@ -1,3 +1,5 @@
+mod cua;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -8,13 +10,13 @@ use serde::Serialize;
 use stagecut::annotation::annotate_screenshot;
 use stagecut::capture::encode_capture;
 use stagecut::ffmpeg_ffi::Ffmpeg;
-use stagecut::media::{inspect_video, render_screenplay, render_single_frame};
+use stagecut::media::{
+    available_video_formats, inspect_video, render_screenplay_with_narration, render_single_frame,
+};
 use stagecut::model::CompiledStory;
 use stagecut::motion::sample_motion_curve;
-use stagecut::record::{
-    run_record, run_screenshot, CursorMode, RecordRequest, ScreenshotRequest,
-};
-use stagecut::screenplay::{load_screenplay, screenplay_schema};
+use stagecut::record::{run_record, run_screenshot, CursorMode, RecordRequest, ScreenshotRequest};
+use stagecut::screenplay::{load_screenplay, screenplay_schema, DEFAULT_FPS};
 
 const VERSION_STRING: &str = env!("CARGO_PKG_VERSION");
 
@@ -40,6 +42,16 @@ enum Command {
 
     Doctor,
 
+    /// Check or start the shared project-owned DCC-CUA runtime
+    EnsureCua {
+        /// Read component and host status without installing or starting anything
+        #[arg(long, conflicts_with = "yes")]
+        status: bool,
+        /// Allow dccmcp to install or repair a missing DCC-CUA component
+        #[arg(long)]
+        yes: bool,
+    },
+
     /// Record a screen or window on this host
     #[command(group(
         ArgGroup::new("source")
@@ -63,7 +75,7 @@ enum Command {
         #[arg(long)]
         window: Option<String>,
 
-        /// Include system audio in the WebM recording on macOS
+        /// Include system audio in the recording on macOS
         #[arg(long)]
         system_audio: bool,
 
@@ -115,9 +127,10 @@ enum Command {
     /// Encode timestamped capture frames and normalize recorded events
     EncodeCapture {
         manifest: PathBuf,
+        /// Destination .mp4 for sharing or .webm for PR workflows
         #[arg(short = 'o', long)]
-        output: PathBuf,
-        #[arg(long, default_value_t = 30)]
+        output: Option<PathBuf>,
+        #[arg(long, default_value_t = DEFAULT_FPS)]
         fps: u32,
     },
 
@@ -127,8 +140,12 @@ enum Command {
 
     Render {
         screenplay: PathBuf,
+        /// Destination .mp4 for sharing or .webm for PR workflows
         #[arg(short = 'o', long)]
-        output: PathBuf,
+        output: Option<PathBuf>,
+        /// Timed speech, recorded dialogue and multilingual subtitle cues
+        #[arg(long)]
+        narration: Option<PathBuf>,
     },
 
     Frame {
@@ -159,6 +176,7 @@ struct DoctorReport {
     self_contained: bool,
     system_fonts_required: bool,
     version: &'static str,
+    video_formats: Vec<&'static str>,
 }
 
 fn emit_json<T: Serialize>(value: &T, compact: bool) -> Result<()> {
@@ -203,8 +221,12 @@ fn run(cli: Cli) -> Result<()> {
                 self_contained: true,
                 system_fonts_required: false,
                 version: env!("CARGO_PKG_VERSION"),
+                video_formats: available_video_formats()?,
             };
             emit_json(&report, compact)?;
+        }
+        Command::EnsureCua { status, yes } => {
+            emit_json(&cua::ensure(status, yes)?, compact)?;
         }
         Command::Record {
             list,
@@ -259,6 +281,7 @@ fn run(cli: Cli) -> Result<()> {
             output,
             fps,
         } => {
+            let output = output.unwrap_or_else(|| manifest.with_extension("capture.mp4"));
             let report = encode_capture(&manifest, &output, fps)?;
             emit_json(&report, compact)?;
         }
@@ -267,9 +290,14 @@ fn run(cli: Cli) -> Result<()> {
             let report = story.validate_report();
             emit_json(&report, compact)?;
         }
-        Command::Render { screenplay, output } => {
+        Command::Render {
+            screenplay,
+            output,
+            narration,
+        } => {
             let story = load_and_compile(&screenplay)?;
-            let report = render_screenplay(&story, &output)?;
+            let output = output.unwrap_or_else(|| screenplay.with_extension("mp4"));
+            let report = render_screenplay_with_narration(&story, &output, narration.as_deref())?;
             emit_json(&report, compact)?;
         }
         Command::Frame {

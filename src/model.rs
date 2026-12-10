@@ -1,10 +1,11 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
+use crate::graphics::GraphicLayer;
 use crate::media::VideoInfo;
-use crate::scaling::Crop;
+use crate::scaling::{fitted_region, Crop};
 use crate::screenplay::{
     parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, Cover, Event, Overlay,
     Platform, Point, Rect, Screenplay, TypingDisplay, MAX_ZOOM,
@@ -102,6 +103,7 @@ pub struct CompiledCameraKeyframe {
 
 #[derive(Debug, Clone)]
 pub struct CompiledStory {
+    pub(crate) graphics: Vec<GraphicLayer>,
     pub source_path: PathBuf,
     pub source_width: u32,
     pub source_height: u32,
@@ -109,6 +111,7 @@ pub struct CompiledStory {
     pub crop: Crop,
     pub output_width: u32,
     pub output_height: u32,
+    pub(crate) output_region: Crop,
     pub fps: u32,
     pub clips: Vec<ClipSegment>,
     pub story_duration_ms: f64,
@@ -196,6 +199,11 @@ impl CompiledStory {
         // Render dimensions
         let (output_width, output_height) =
             resolve_render_dimensions(crop.width, crop.height, &screenplay.render)?;
+        let output_region = if screenplay.render.fit {
+            fitted_region(crop, output_width, output_height)
+        } else {
+            Crop { x: 0, y: 0, width: output_width, height: output_height }
+        };
         let fps = screenplay.render.fps;
 
         // Style validation
@@ -476,7 +484,20 @@ impl CompiledStory {
             }
         }
 
+        let root = screenplay_path.parent().unwrap_or_else(|| Path::new("."));
+        let graphics = screenplay
+            .edit
+            .graphics
+            .iter()
+            .enumerate()
+            .map(|(i, spec)| {
+                GraphicLayer::compile(spec, root, output_width, output_height, story_duration_ms)
+                    .with_context(|| format!("edit.graphics[{i}]"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
         Ok(Self {
+            graphics,
             source_path,
             source_width: src_w,
             source_height: src_h,
@@ -484,6 +505,7 @@ impl CompiledStory {
             crop,
             output_width,
             output_height,
+            output_region,
             fps,
             clips,
             story_duration_ms,

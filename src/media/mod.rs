@@ -1,17 +1,20 @@
-//! Video inspection, sequential RGBA decoding, VP9+Opus WebM encoding,
+//! Video inspection, sequential RGBA decoding, MP4 and WebM encoding,
 //! screenplay rendering, single-frame extraction, and post-render verification.
 
 pub mod audio;
+mod narration;
 
 use std::fs;
+use std::io::Write;
 use std::os::raw::{c_int, c_void};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use image::RgbaImage;
 use serde::Serialize;
-use tempfile::Builder;
+use tempfile::{Builder, NamedTempFile};
 
+use self::narration::Narration;
 use crate::annotation::{save_png_no_overwrite, validate_png_output_path};
 use crate::compositor::Compositor;
 use crate::ffmpeg_ffi::{
@@ -27,8 +30,10 @@ use crate::ffmpeg_ffi::{
     AV_CODEC_FLAG_GLOBAL_HEADER, AV_NOPTS_VALUE, AV_PIX_FMT_RGBA, AV_PIX_FMT_YUV420P, SWS_BICUBIC,
     SWS_BILINEAR,
 };
+use crate::graphics::Graphics;
 use crate::media::audio::{
-    extract_filtered_audio_f32, verify_rendered_audio, OpusStreamEncoder, OPUS_SAMPLE_RATE,
+    extract_filtered_audio_f32, verify_rendered_audio_for_codec, AudioStreamEncoder,
+    AUDIO_SAMPLE_RATE,
 };
 use crate::model::CompiledStory;
 use crate::screenplay::Cover;
@@ -63,10 +68,12 @@ pub struct RenderReport {
     pub source_audio_track: Option<usize>,
     pub story_duration_ms: f64,
     pub story_frames: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub subtitles: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
-pub struct VerifiedWebm {
+pub struct VerifiedVideo {
     pub bytes: u64,
     pub width: u32,
     pub height: u32,
@@ -106,14 +113,8 @@ pub fn inspect_video(path: &Path) -> Result<VideoInfo> {
             }
         }
 
-        let v_idx = (ff.av_find_best_stream)(
-            fmt_ctx,
-            AVMEDIA_TYPE_VIDEO,
-            -1,
-            -1,
-            std::ptr::null_mut(),
-            0,
-        );
+        let v_idx =
+            (ff.av_find_best_stream)(fmt_ctx, AVMEDIA_TYPE_VIDEO, -1, -1, std::ptr::null_mut(), 0);
         if v_idx < 0 {
             bail!("Source has no video stream");
         }
@@ -525,21 +526,167 @@ pub enum EncodeProfile {
     Realtime,
 }
 
-/// WebM (VP9 `yuv420p` + optional Opus 48 kHz) encoder.
-pub struct WebmEncoder {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VideoFormat {
+    Mp4,
+    Webm,
+}
+
+impl VideoFormat {
+    pub(crate) fn from_output(path: &Path) -> Result<Self> {
+        let ext = path.extension().and_then(|ext| ext.to_str());
+        match ext {
+            Some(ext) if ext.eq_ignore_ascii_case("mp4") => Ok(Self::Mp4),
+            Some(ext) if ext.eq_ignore_ascii_case("webm") => Ok(Self::Webm),
+            _ => bail!("Output path must end in .mp4 or .webm."),
+        }
+    }
+
+    pub(crate) fn suffix(self) -> &'static str {
+        match self {
+            Self::Mp4 => ".mp4",
+            Self::Webm => ".webm",
+        }
+    }
+
+    fn muxer(self) -> &'static std::ffi::CStr {
+        match self {
+            Self::Mp4 => c"mp4",
+            Self::Webm => c"webm",
+        }
+    }
+
+    fn encoder(self) -> &'static std::ffi::CStr {
+        match self {
+            Self::Mp4 => c"libopenh264",
+            Self::Webm => c"libvpx-vp9",
+        }
+    }
+
+    fn video_codec(self) -> &'static str {
+        match self {
+            Self::Mp4 => "h264",
+            Self::Webm => "vp9",
+        }
+    }
+
+    fn audio_encoder(self) -> &'static std::ffi::CStr {
+        match self {
+            Self::Mp4 => c"aac",
+            Self::Webm => c"libopus",
+        }
+    }
+
+    fn audio_codec(self) -> &'static str {
+        match self {
+            Self::Mp4 => "aac",
+            Self::Webm => "opus",
+        }
+    }
+
+    unsafe fn set_video_options(
+        self,
+        ff: &Ffmpeg,
+        video_ctx: *mut c_void,
+        opts: &mut *mut c_void,
+        pixels_per_second: i64,
+        fps: u32,
+        threads: usize,
+        profile: EncodeProfile,
+    ) -> Result<()> {
+        ff.dict_set(opts, "threads", &threads.to_string())?;
+        match self {
+            Self::Mp4 => {
+                // Roughly 1.5 Mbps at 720p/30. Keep every submitted frame for timing.
+                let bitrate = (pixels_per_second / 18).clamp(140_000, 6_000_000);
+                unsafe { codec_ctx_set_bit_rate(video_ctx, bitrate) };
+                ff.dict_set(opts, "g", &(i64::from(fps) * 2).to_string())?;
+                ff.dict_set(opts, "profile", "main")?;
+            }
+            Self::Webm => {
+                ff.dict_set(opts, "crf", "24")?;
+                ff.dict_set(opts, "b", "0")?;
+                let (deadline, cpu_used) = match profile {
+                    EncodeProfile::Offline => ("good", "4"),
+                    EncodeProfile::Realtime => {
+                        ff.dict_set(opts, "lag-in-frames", "0")?;
+                        ("realtime", "8")
+                    }
+                };
+                ff.dict_set(opts, "deadline", deadline)?;
+                ff.dict_set(opts, "cpu-used", cpu_used)?;
+                ff.dict_set(opts, "row-mt", "1")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Output formats supported by the loaded FFmpeg libraries.
+pub fn available_video_formats() -> Result<Vec<&'static str>> {
+    let ff = Ffmpeg::get()?;
+    let mut formats = Vec::new();
+    for format in [VideoFormat::Mp4, VideoFormat::Webm] {
+        unsafe {
+            let has_encoders = !(ff.avcodec_find_encoder_by_name)(format.encoder().as_ptr())
+                .is_null()
+                && !(ff.avcodec_find_encoder_by_name)(format.audio_encoder().as_ptr()).is_null();
+            if !has_encoders {
+                continue;
+            }
+            let mut context = std::ptr::null_mut();
+            let result = (ff.avformat_alloc_output_context2)(
+                &mut context,
+                std::ptr::null(),
+                format.muxer().as_ptr(),
+                std::ptr::null(),
+            );
+            if !context.is_null() {
+                (ff.avformat_free_context)(context);
+            }
+            if result >= 0 {
+                formats.push(format.suffix().trim_start_matches('.'));
+            }
+        }
+    }
+    Ok(formats)
+}
+
+fn encoded_pixel_rate(format: VideoFormat, width: u32, height: u32, fps: u32) -> Result<i64> {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 || fps == 0 {
+        bail!("Encoded video dimensions must be positive and even and fps must be positive");
+    }
+    if width > c_int::MAX as u32 / 4 || height > c_int::MAX as u32 || fps > c_int::MAX as u32 {
+        bail!("Encoded video dimensions or frame rate exceed the encoder range");
+    }
+    // OpenH264 supports H.264 Level 5.2, which allows at most 36,864 macroblocks.
+    if format == VideoFormat::Mp4
+        && u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16)) > 36_864
+    {
+        bail!("MP4 dimensions {width}x{height} exceed the H.264 Level 5.2 frame size limit. Reduce the dimensions or export WebM");
+    }
+    i64::from(width)
+        .checked_mul(i64::from(height))
+        .and_then(|pixels| pixels.checked_mul(i64::from(fps)))
+        .context("Encoded video pixel rate exceeds the encoder range")
+}
+
+/// Video encoder for MP4 (H.264/AAC) or WebM (VP9/Opus).
+pub struct VideoEncoder {
     fmt_ctx: *mut c_void,
     video_ctx: *mut c_void,
     video_stream: *mut c_void,
-    video_stream_index: c_int,
     sws_ctx: *mut c_void,
-    audio: Option<OpusStreamEncoder>,
+    audio: Option<AudioStreamEncoder>,
     width: u32,
     height: u32,
     fps: u32,
-    finished: bool,
 }
 
-impl Drop for WebmEncoder {
+/// Compatibility entry point for callers that explicitly encode WebM.
+pub type WebmEncoder = VideoEncoder;
+
+impl Drop for VideoEncoder {
     fn drop(&mut self) {
         if let Ok(ff) = Ffmpeg::get() {
             unsafe {
@@ -554,7 +701,6 @@ impl Drop for WebmEncoder {
                     let pb = *fmt_pb_ptr(self.fmt_ctx);
                     if !pb.is_null() {
                         (ff.avio_close)(pb);
-                        *fmt_pb_ptr(self.fmt_ctx) = std::ptr::null_mut();
                     }
                     (ff.avformat_free_context)(self.fmt_ctx);
                 }
@@ -563,7 +709,7 @@ impl Drop for WebmEncoder {
     }
 }
 
-impl WebmEncoder {
+impl VideoEncoder {
     pub fn create(
         path: &Path,
         width: u32,
@@ -572,151 +718,127 @@ impl WebmEncoder {
         profile: EncodeProfile,
         audio_channels: Option<i32>,
     ) -> Result<Self> {
-        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
-            bail!("Encoded video dimensions must be positive and even");
-        }
+        Self::for_format(
+            path,
+            width,
+            height,
+            fps,
+            profile,
+            audio_channels,
+            VideoFormat::Webm,
+        )
+    }
+
+    pub(crate) fn for_format(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        profile: EncodeProfile,
+        audio_channels: Option<i32>,
+        format: VideoFormat,
+    ) -> Result<Self> {
+        let pixel_rate = encoded_pixel_rate(format, width, height, fps)?;
         let ff = Ffmpeg::get()?;
         let cpath = Ffmpeg::path_to_cstring(path)?;
         let threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 8))
             .unwrap_or(4);
+        let mut encoder = Self {
+            fmt_ctx: std::ptr::null_mut(),
+            video_ctx: std::ptr::null_mut(),
+            video_stream: std::ptr::null_mut(),
+            sws_ctx: std::ptr::null_mut(),
+            audio: None,
+            width,
+            height,
+            fps,
+        };
 
         unsafe {
-            let mut fmt_ctx: *mut c_void = std::ptr::null_mut();
+            let codec = (ff.avcodec_find_encoder_by_name)(format.encoder().as_ptr());
+            if codec.is_null() {
+                bail!(
+                    "FFmpeg lacks {}. Install the current StageCut FFmpeg bundle or rebuild it with scripts/build-ffmpeg.sh.",
+                    format.encoder().to_string_lossy()
+                );
+            }
             let r = (ff.avformat_alloc_output_context2)(
-                &mut fmt_ctx,
+                &mut encoder.fmt_ctx,
                 std::ptr::null(),
-                c"webm".as_ptr(),
+                format.muxer().as_ptr(),
                 cpath.as_ptr(),
             );
-            ff.check(r, "Allocate WebM muxer")?;
+            ff.check(r, "Allocate video muxer")?;
 
-            let codec = (ff.avcodec_find_encoder_by_name)(c"libvpx-vp9".as_ptr());
-            if codec.is_null() {
-                (ff.avformat_free_context)(fmt_ctx);
-                bail!("Packaged FFmpeg lacks libvpx-vp9");
-            }
-
-            let mut video_ctx = (ff.avcodec_alloc_context3)(codec);
+            let video_ctx = (ff.avcodec_alloc_context3)(codec);
+            encoder.video_ctx = video_ctx;
             if video_ctx.is_null() {
-                (ff.avformat_free_context)(fmt_ctx);
-                bail!("Allocate VP9 encoder context");
+                bail!("Allocate video encoder context");
             }
-
+            let frame_time_base = AVRational::new(1, fps as c_int);
             codec_ctx_set_codec_type(video_ctx, AVMEDIA_TYPE_VIDEO);
             codec_ctx_set_dimensions(video_ctx, width as c_int, height as c_int);
             codec_ctx_set_pix_fmt(video_ctx, AV_PIX_FMT_YUV420P);
-            codec_ctx_set_bit_rate(video_ctx, 0);
-            codec_ctx_set_time_base(video_ctx, AVRational::new(1, fps as c_int));
+            codec_ctx_set_time_base(video_ctx, frame_time_base);
             codec_ctx_set_framerate(video_ctx, AVRational::new(fps as c_int, 1));
 
-            let ofmt = fmt_oformat(fmt_ctx);
+            let ofmt = fmt_oformat(encoder.fmt_ctx);
             if (oformat_flags(ofmt) & AVFMT_GLOBALHEADER) != 0 {
                 let flags = codec_ctx_flags(video_ctx);
                 codec_ctx_set_flags(video_ctx, flags | AV_CODEC_FLAG_GLOBAL_HEADER);
             }
 
-            let mut opts: *mut c_void = std::ptr::null_mut();
-            let threads_str = threads.to_string();
-            let opt_res = (|| -> Result<()> {
-                ff.dict_set(&mut opts, "crf", "24")?;
-                ff.dict_set(&mut opts, "b", "0")?;
-                match profile {
-                    EncodeProfile::Offline => {
-                        ff.dict_set(&mut opts, "deadline", "good")?;
-                        ff.dict_set(&mut opts, "cpu-used", "4")?;
-                    }
-                    EncodeProfile::Realtime => {
-                        ff.dict_set(&mut opts, "deadline", "realtime")?;
-                        ff.dict_set(&mut opts, "cpu-used", "8")?;
-                        ff.dict_set(&mut opts, "lag-in-frames", "0")?;
-                    }
-                }
-                ff.dict_set(&mut opts, "threads", &threads_str)?;
-                ff.dict_set(&mut opts, "row-mt", "1")?;
-                Ok(())
-            })();
-            if let Err(e) = opt_res {
-                (ff.av_dict_free)(&mut opts);
-                (ff.avcodec_free_context)(&mut video_ctx);
-                (ff.avformat_free_context)(fmt_ctx);
-                return Err(e);
-            }
-
-            let r = (ff.avcodec_open2)(video_ctx, codec, &mut opts);
+            let mut opts = std::ptr::null_mut();
+            let open = format
+                .set_video_options(ff, video_ctx, &mut opts, pixel_rate, fps, threads, profile)
+                .and_then(|()| {
+                    ff.check(
+                        (ff.avcodec_open2)(video_ctx, codec, &mut opts),
+                        "Open video encoder",
+                    )
+                });
             (ff.av_dict_free)(&mut opts);
-            if r < 0 {
-                (ff.avcodec_free_context)(&mut video_ctx);
-                (ff.avformat_free_context)(fmt_ctx);
-                ff.check(r, "Open VP9 encoder")?;
-            }
+            open?;
 
-            let video_stream = (ff.avformat_new_stream)(fmt_ctx, std::ptr::null());
+            let video_stream = (ff.avformat_new_stream)(encoder.fmt_ctx, std::ptr::null());
             if video_stream.is_null() {
-                (ff.avcodec_free_context)(&mut video_ctx);
-                (ff.avformat_free_context)(fmt_ctx);
-                bail!("Create WebM video stream");
+                bail!("Create video stream");
             }
-            stream_set_time_base(video_stream, AVRational::new(1, fps as c_int));
-
+            encoder.video_stream = video_stream;
+            stream_set_time_base(video_stream, frame_time_base);
             let r = (ff.avcodec_parameters_from_context)(stream_codecpar(video_stream), video_ctx);
-            if r < 0 {
-                (ff.avcodec_free_context)(&mut video_ctx);
-                (ff.avformat_free_context)(fmt_ctx);
-                ff.check(r, "Copy VP9 encoder parameters")?;
+            ff.check(r, "Copy video encoder parameters")?;
+
+            if let Some(ch) = audio_channels {
+                encoder.audio = Some(AudioStreamEncoder::for_format(
+                    ff,
+                    encoder.fmt_ctx,
+                    1,
+                    ch,
+                    format,
+                )?);
             }
 
-            let mut audio = if let Some(ch) = audio_channels {
-                match OpusStreamEncoder::new(ff, fmt_ctx, 1, ch) {
-                    Ok(enc) => Some(enc),
-                    Err(e) => {
-                        (ff.avcodec_free_context)(&mut video_ctx);
-                        (ff.avformat_free_context)(fmt_ctx);
-                        return Err(e);
-                    }
-                }
-            } else {
-                None
+            let r = (ff.avio_open)(fmt_pb_ptr(encoder.fmt_ctx), cpath.as_ptr(), AVIO_FLAG_WRITE);
+            ff.check(r, "Open video output file")?;
+
+            let mut mux_opts = std::ptr::null_mut();
+            let (key, value) = match format {
+                VideoFormat::Mp4 => ("movflags", "+faststart"),
+                VideoFormat::Webm => ("avoid_negative_ts", "disabled"),
             };
-
-            let r = (ff.avio_open)(fmt_pb_ptr(fmt_ctx), cpath.as_ptr(), AVIO_FLAG_WRITE);
-            if r < 0 {
-                audio.take();
-                (ff.avcodec_free_context)(&mut video_ctx);
-                (ff.avformat_free_context)(fmt_ctx);
-                ff.check(r, "Open WebM output file")?;
-            }
-
-            let mut mux_opts: *mut c_void = std::ptr::null_mut();
-            let _ = ff.dict_set(&mut mux_opts, "avoid_negative_ts", "disabled");
-            let r = (ff.avformat_write_header)(fmt_ctx, &mut mux_opts);
+            let header = ff.dict_set(&mut mux_opts, key, value).and_then(|()| {
+                ff.check(
+                    (ff.avformat_write_header)(encoder.fmt_ctx, &mut mux_opts),
+                    "Write video header",
+                )
+            });
             (ff.av_dict_free)(&mut mux_opts);
-            if r < 0 {
-                let pb = *fmt_pb_ptr(fmt_ctx);
-                if !pb.is_null() {
-                    (ff.avio_close)(pb);
-                    *fmt_pb_ptr(fmt_ctx) = std::ptr::null_mut();
-                }
-                audio.take();
-                (ff.avcodec_free_context)(&mut video_ctx);
-                (ff.avformat_free_context)(fmt_ctx);
-                ff.check(r, "Write WebM header")?;
-            }
+            header?;
 
-            let sws_ctx = create_rgba_to_yuv420p_scaler(ff, width, height, threads as i64)?;
-
-            Ok(Self {
-                fmt_ctx,
-                video_ctx,
-                video_stream,
-                video_stream_index: 0,
-                sws_ctx,
-                audio,
-                width,
-                height,
-                fps,
-                finished: false,
-            })
+            encoder.sws_ctx = create_rgba_to_yuv420p_scaler(ff, width, height, threads as i64)?;
+            Ok(encoder)
         }
     }
 
@@ -726,7 +848,7 @@ impl WebmEncoder {
         }
         let ff = Ffmpeg::get()?;
         unsafe {
-            // Allocate a fresh AVFrame per submission so VP9's lookahead queue
+            // Allocate a fresh AVFrame per submission so the encoder's lookahead queue
             // never aliases mutable pixel memory.
             let mut yuv = (ff.av_frame_alloc)();
             if yuv.is_null() {
@@ -774,7 +896,7 @@ impl WebmEncoder {
 
             frame_set_pts(yuv, pts);
             let r = (ff.avcodec_send_frame)(self.video_ctx, yuv);
-            ff.check(r, "Send frame to VP9 encoder")?;
+            ff.check(r, "Send frame to video encoder")?;
 
             self.drain_video_packets(ff)
         }
@@ -799,14 +921,11 @@ impl WebmEncoder {
     }
 
     pub fn finish(mut self) -> Result<()> {
-        if self.finished {
-            return Ok(());
-        }
         let ff = Ffmpeg::get()?;
         unsafe {
             let r = (ff.avcodec_send_frame)(self.video_ctx, std::ptr::null());
             if r < 0 && r != AVERROR_EOF {
-                ff.check(r, "Flush VP9 encoder")?;
+                ff.check(r, "Flush video encoder")?;
             }
             self.drain_video_packets(ff)?;
 
@@ -815,14 +934,14 @@ impl WebmEncoder {
             }
 
             let r = (ff.av_write_trailer)(self.fmt_ctx);
-            ff.check(r, "Write WebM trailer")?;
+            ff.check(r, "Write video trailer")?;
 
             let pb = *fmt_pb_ptr(self.fmt_ctx);
             if !pb.is_null() {
-                (ff.avio_close)(pb);
+                let close = (ff.avio_close)(pb);
                 *fmt_pb_ptr(self.fmt_ctx) = std::ptr::null_mut();
+                ff.check(close, "Close video output")?;
             }
-            self.finished = true;
             Ok(())
         }
     }
@@ -838,14 +957,14 @@ impl WebmEncoder {
             if r == AVERROR_EAGAIN || r == AVERROR_EOF {
                 break;
             }
-            ff.check(r, "Receive encoded VP9 packet")?;
+            ff.check(r, "Receive encoded video packet")?;
 
-            pkt.set_stream_index(self.video_stream_index);
+            pkt.set_stream_index(0);
             pkt.set_duration(1);
             (ff.av_packet_rescale_ts)(pkt.as_mut_ptr(), enc_tb, st_tb);
             let wr = (ff.av_interleaved_write_frame)(self.fmt_ctx, pkt.as_mut_ptr());
             (ff.av_packet_unref)(pkt.as_mut_ptr());
-            ff.check(wr, "Write encoded VP9 packet")?;
+            ff.check(wr, "Write encoded video packet")?;
         }
         Ok(())
     }
@@ -888,8 +1007,9 @@ unsafe fn create_rgba_to_yuv420p_scaler(
     Ok(ctx)
 }
 
-/// Verify an encoded WebM file by reading back its headers and decoding every
-/// video frame (and Opus audio if present).
+pub type VerifiedWebm = VerifiedVideo;
+
+/// Verify a VP9 WebM file by decoding its video and optional audio.
 pub fn verify_rendered_webm(
     path: &Path,
     expected_width: u32,
@@ -898,6 +1018,26 @@ pub fn verify_rendered_webm(
     expected_frames: usize,
     expected_audio_channels: Option<i32>,
 ) -> Result<VerifiedWebm> {
+    verify_video(
+        path,
+        expected_width,
+        expected_height,
+        expected_fps,
+        expected_frames,
+        expected_audio_channels,
+        VideoFormat::Webm,
+    )
+}
+
+pub(crate) fn verify_video(
+    path: &Path,
+    expected_width: u32,
+    expected_height: u32,
+    expected_fps: u32,
+    expected_frames: usize,
+    expected_audio_channels: Option<i32>,
+    format: VideoFormat,
+) -> Result<VerifiedVideo> {
     let meta = fs::metadata(path).context("Stat rendered video")?;
     let bytes = meta.len();
     if bytes == 0 || bytes > MAX_RENDER_BYTES {
@@ -905,9 +1045,10 @@ pub fn verify_rendered_webm(
     }
 
     let info = inspect_video(path)?;
-    if info.codec != "vp9" {
+    if info.codec != format.video_codec() {
         bail!(
-            "Rendered media does not match screenplay: expected vp9 codec, got {}",
+            "Rendered media does not match screenplay: expected {} codec, got {}",
+            format.video_codec(),
             info.codec
         );
     }
@@ -927,7 +1068,11 @@ pub fn verify_rendered_webm(
         );
     }
 
-    let expected_audio_streams = if expected_audio_channels.is_some() { 1 } else { 0 };
+    let expected_audio_streams = if expected_audio_channels.is_some() {
+        1
+    } else {
+        0
+    };
     if info.audio_streams != expected_audio_streams {
         bail!(
             "Rendered media does not match screenplay: expected {} audio stream(s), got {}",
@@ -954,14 +1099,8 @@ pub fn verify_rendered_webm(
         let r = (ff.avformat_find_stream_info)(fmt_ctx, std::ptr::null_mut());
         ff.check(r, "Inspect rendered video for verification")?;
 
-        let v_idx = (ff.av_find_best_stream)(
-            fmt_ctx,
-            AVMEDIA_TYPE_VIDEO,
-            -1,
-            -1,
-            std::ptr::null_mut(),
-            0,
-        );
+        let v_idx =
+            (ff.av_find_best_stream)(fmt_ctx, AVMEDIA_TYPE_VIDEO, -1, -1, std::ptr::null_mut(), 0);
         if v_idx < 0 {
             bail!("Source has no video stream");
         }
@@ -970,7 +1109,7 @@ pub fn verify_rendered_webm(
         let par = stream_codecpar(st);
         let decoder = (ff.avcodec_find_decoder)(codecpar_codec_id(par));
         if decoder.is_null() {
-            bail!("No VP9 decoder available");
+            bail!("No decoder available for the rendered video");
         }
 
         let mut codec_ctx = (ff.avcodec_alloc_context3)(decoder);
@@ -1064,13 +1203,18 @@ pub fn verify_rendered_webm(
             (ff.av_rescale_q)(
                 expected_frames as i64,
                 AVRational::new(1, expected_fps as c_int),
-                AVRational::new(1, OPUS_SAMPLE_RATE),
+                AVRational::new(1, AUDIO_SAMPLE_RATE),
             )
         };
-        verify_rendered_audio(path, Some(ch), Some(expected_audio_samples))?;
+        verify_rendered_audio_for_codec(
+            path,
+            Some(ch),
+            Some(expected_audio_samples),
+            format.audio_codec(),
+        )?;
     }
 
-    Ok(VerifiedWebm {
+    Ok(VerifiedVideo {
         bytes,
         width: info.width,
         height: info.height,
@@ -1093,10 +1237,18 @@ pub fn validate_webm_output_path(output: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Render a compiled screenplay to a verified WebM file without overwriting an
+/// Render a compiled screenplay to a verified video without overwriting an
 /// existing output file.
 pub fn render_screenplay(story: &CompiledStory, output_path: &Path) -> Result<RenderReport> {
-    validate_webm_output_path(output_path)?;
+    render_screenplay_with_narration(story, output_path, None)
+}
+
+pub fn render_screenplay_with_narration(
+    story: &CompiledStory,
+    output_path: &Path,
+    narration: Option<&Path>,
+) -> Result<RenderReport> {
+    let format = VideoFormat::from_output(output_path)?;
     if output_path.exists() {
         bail!("Output file already exists: {}", output_path.display());
     }
@@ -1109,42 +1261,61 @@ pub fn render_screenplay(story: &CompiledStory, output_path: &Path) -> Result<Re
 
     let tmp = Builder::new()
         .prefix(".stagecut-")
-        .suffix(".webm")
+        .suffix(format.suffix())
         .tempfile_in(parent)
         .context("Create temporary render file")?;
     let tmp_path = tmp.path().to_path_buf();
 
-    let total_frames = story.story_frames + 1;
+    let total_frames = story
+        .story_frames
+        .checked_add(1)
+        .context("Too many output frames")?;
+    let total_frames_i64 = i64::try_from(total_frames).context("Too many output frames")?;
     let ff = Ffmpeg::get()?;
 
     // Prepare optional audio (single speed-1x clip) upfront so errors fail fast.
-    let prepared_audio: Option<(Vec<f32>, i32, usize)> = if let (Some(track), Some((s0, s1))) =
-        (story.audio_source_track, story.audio_source_range_ms)
-    {
-        let total_audio_samples = unsafe {
-            (ff.av_rescale_q)(
-                total_frames as i64,
-                AVRational::new(1, story.fps as c_int),
-                AVRational::new(1, OPUS_SAMPLE_RATE),
-            )
-        };
-        let cover_silence_samples = unsafe {
-            (ff.av_rescale_q)(
-                1,
-                AVRational::new(1, story.fps as c_int),
-                AVRational::new(1, OPUS_SAMPLE_RATE),
-            )
-        } as usize;
-        let story_audio_samples = (total_audio_samples - cover_silence_samples as i64).max(1);
-        let (pcm, ch) =
-            extract_filtered_audio_f32(&story.source_path, track, s0, s1, story_audio_samples)?;
-        Some((pcm, ch, cover_silence_samples))
-    } else {
-        None
+    let narration = narration
+        .map(|path| Narration::load(path, story.story_duration_ms))
+        .transpose()?;
+    let subtitle_files = match &narration {
+        Some(plan) => plan.stage_subtitles(
+            output_path,
+            parent,
+            (1000.0 / story.fps as f64).round() as i64,
+            (story.story_frames as f64 * 1000.0 / story.fps as f64).round() as i64,
+        )?,
+        None => Vec::new(),
     };
 
-    let audio_channels = prepared_audio.as_ref().map(|(_, ch, _)| *ch);
+    let audio_samples = |frames: i64| unsafe {
+        (ff.av_rescale_q)(
+            frames,
+            AVRational::new(1, story.fps as c_int),
+            AVRational::new(1, AUDIO_SAMPLE_RATE),
+        )
+    };
+    let cover_silence_samples = audio_samples(1);
+    let story_audio_samples = audio_samples(total_frames_i64)
+        .checked_sub(cover_silence_samples)
+        .context("Audio duration exceeds the supported range")?
+        .max(1);
+    let source_audio = match (story.audio_source_track, story.audio_source_range_ms) {
+        (Some(track), Some((start, end))) => Some(extract_filtered_audio_f32(
+            &story.source_path,
+            track,
+            start,
+            end,
+            story_audio_samples,
+        )?),
+        _ => None,
+    };
+    let prepared_audio = match narration {
+        Some(plan) => plan.mix_audio(source_audio, story_audio_samples)?,
+        None => source_audio,
+    };
+    let audio_channels = prepared_audio.as_ref().map(|(_, ch)| *ch);
     let compositor = Compositor::new(story);
+    let mut graphics = Graphics::new(&story.graphics);
 
     // 1. Compose cover frame (encoded as frame 0 at PTS 0).
     let cover_story_ms = story.cover.at_ms as f64;
@@ -1152,17 +1323,18 @@ pub fn render_screenplay(story: &CompiledStory, output_path: &Path) -> Result<Re
     let cover_img = {
         let mut cover_reader = VideoReader::open(&story.source_path)?;
         let src_frame = cover_reader.frame_at(cover_source_ms)?;
-        compositor.compose_frame(story, src_frame, cover_story_ms)
+        compositor.compose_with_graphics(story, src_frame, cover_story_ms, &mut graphics)?
     };
 
     // 2. Encode cover frame + all story frames sequentially.
-    let mut encoder = WebmEncoder::create(
+    let mut encoder = VideoEncoder::for_format(
         &tmp_path,
         story.output_width,
         story.output_height,
         story.fps,
         EncodeProfile::Offline,
         audio_channels,
+        format,
     )?;
 
     encoder.encode_rgba(&cover_img, 0)?;
@@ -1172,29 +1344,30 @@ pub fn render_screenplay(story: &CompiledStory, output_path: &Path) -> Result<Re
         let story_ms = (idx as f64) * 1000.0 / story.fps as f64;
         let source_ms = story.story_to_source_ms(story_ms);
         let src_frame = reader.frame_at(source_ms)?;
-        let composed = compositor.compose_frame(story, src_frame, story_ms);
+        let composed =
+            compositor.compose_with_graphics(story, src_frame, story_ms, &mut graphics)?;
         encoder.encode_rgba(&composed, (idx + 1) as i64)?;
     }
 
-    if let Some((pcm, _ch, cover_silence_samples)) = prepared_audio {
-        encoder.push_audio_silence(cover_silence_samples)?;
+    if let Some((pcm, _)) = prepared_audio {
+        encoder.push_audio_silence(cover_silence_samples as usize)?;
         encoder.push_audio_samples(&pcm)?;
     }
 
     encoder.finish()?;
 
-    // 3. Verify the rendered WebM before publishing to the final output path.
-    let verified = verify_rendered_webm(
+    // 3. Verify the rendered video before publishing to the final output path.
+    let verified = verify_video(
         &tmp_path,
         story.output_width,
         story.output_height,
         story.fps,
         total_frames,
         audio_channels,
+        format,
     )?;
 
-    tmp.persist_noclobber(output_path)
-        .map_err(|e| anyhow!("Publish verified output: {}", e.error))?;
+    let published_subtitles = publish_video_with_sidecars(tmp, output_path, subtitle_files)?;
 
     Ok(RenderReport {
         audio_streams: verified.audio_streams,
@@ -1211,7 +1384,99 @@ pub fn render_screenplay(story: &CompiledStory, output_path: &Path) -> Result<Re
         source_audio_track: story.audio_source_track,
         story_duration_ms: story.story_duration_ms,
         story_frames: story.story_frames,
+        subtitles: published_subtitles
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
     })
+}
+
+pub(crate) fn publish_capture(
+    video: NamedTempFile,
+    output: &Path,
+    metadata_path: PathBuf,
+    metadata: &impl Serialize,
+) -> Result<()> {
+    let mut sidecar = Builder::new()
+        .prefix(".stagecut-")
+        .tempfile_in(
+            video
+                .path()
+                .parent()
+                .context("Find capture staging directory")?,
+        )
+        .context("Stage capture metadata")?;
+    serde_json::to_writer_pretty(&mut sidecar, metadata).context("Write capture metadata")?;
+    sidecar
+        .write_all(b"\n")
+        .context("Finish capture metadata")?;
+    publish_video_with_sidecars(video, output, [(sidecar, metadata_path)])?;
+    Ok(())
+}
+
+// Publish the video last. If another writer wins either path, keep its output
+// and remove only sidecars already published by this invocation.
+fn publish_video_with_sidecars(
+    video: NamedTempFile,
+    output: &Path,
+    sidecars: impl IntoIterator<Item = (NamedTempFile, PathBuf)>,
+) -> Result<Vec<PathBuf>> {
+    let mut published = Vec::new();
+    let result = (|| -> Result<()> {
+        for (file, path) in sidecars {
+            file.persist_noclobber(&path)
+                .map_err(|e| anyhow!("Publish sidecar {}: {}", path.display(), e.error))?;
+            published.push(path);
+        }
+        video
+            .persist_noclobber(output)
+            .map_err(|e| anyhow!("Publish verified output {}: {}", output.display(), e.error))?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        for path in published {
+            if let Err(cleanup) = fs::remove_file(&path) {
+                return Err(
+                    error.context(format!("Could not roll back {}: {cleanup}", path.display()))
+                );
+            }
+        }
+        return Err(error);
+    }
+    Ok(published)
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn encoder_rejects_oversized_inputs_before_ffmpeg() {
+        let too_large = encoded_pixel_rate(VideoFormat::Mp4, 5120, 2880, 30).unwrap_err();
+        assert!(too_large.to_string().contains("5120x2880"));
+        assert!(encoded_pixel_rate(VideoFormat::Mp4, 3840, 2160, 30).is_ok());
+        assert!(encoded_pixel_rate(VideoFormat::Webm, 5120, 2880, 30).is_ok());
+        assert!(encoded_pixel_rate(VideoFormat::Webm, 536_870_910, 2_147_483_646, 30).is_err());
+    }
+
+    #[test]
+    fn capture_sidecars_do_not_leave_partial_outputs_on_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("capture.mp4");
+        let meta = dir.path().join("capture.json");
+        fs::write(&meta, "keep metadata").unwrap();
+        let video = NamedTempFile::new_in(dir.path()).unwrap();
+        assert!(publish_capture(video, &output, meta.clone(), &42).is_err());
+        assert!(!output.exists());
+        assert_eq!(fs::read_to_string(&meta).unwrap(), "keep metadata");
+
+        fs::remove_file(&meta).unwrap();
+        fs::write(&output, "keep video").unwrap();
+        let video = NamedTempFile::new_in(dir.path()).unwrap();
+        assert!(publish_capture(video, &output, meta.clone(), &42).is_err());
+        assert!(!meta.exists());
+        assert_eq!(fs::read_to_string(&output).unwrap(), "keep video");
+    }
 }
 
 /// Render a single composed PNG frame at `at_ms` (`stagecut frame`).
@@ -1222,10 +1487,12 @@ pub fn render_single_frame(story: &CompiledStory, at_ms: i64, output_path: &Path
     }
 
     let compositor = Compositor::new(story);
+    let mut graphics = Graphics::new(&story.graphics);
     let source_ms = story.story_to_source_ms(at_ms as f64);
     let mut reader = VideoReader::open(&story.source_path)?;
     let src_frame = reader.frame_at(source_ms)?;
-    let composed = compositor.compose_frame(story, src_frame, at_ms as f64);
+    let composed =
+        compositor.compose_with_graphics(story, src_frame, at_ms as f64, &mut graphics)?;
     save_png_no_overwrite(&composed, output_path)
 }
 

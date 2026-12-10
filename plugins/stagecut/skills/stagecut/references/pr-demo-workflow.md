@@ -6,10 +6,7 @@ visual UI, CLI behavior, or DCC-MCP scene operations.
 ## 1. Derive the storyboard from the PR diff
 
 1. Inspect changed files and PR title/description (`git diff --stat origin/main...HEAD`).
-2. Keep the walkthrough under **15–30 seconds** (3–5 beats):
-   - Beat 1: Starting state / context (2–3 s)
-   - Beat 2–3: Trigger the new feature or fix with cursor click + optional shortcut pill
-   - Beat 4: Final verified outcome (hold 2–3 s; pick `cover.at_ms` here)
+2. Aim for 15–30 seconds. Hold on the real starting state, caption the changed operation, then hold on the verified result before fading out. If the PR changes recovery behavior, show the observed error and a verified retry. [Tool demo production](tool-demo-production.md)
 3. Prefer an annotated before/after PNG (`stagecut annotate`) when static layout changes communicate the fix without motion.
 
 ## 2. Capture & render locally
@@ -53,5 +50,5 @@ pushes commit-pinned media to the `pr-demos` branch, and posts/updates an idempo
 
 ### Option B: Direct PR attachment via GitHub / GitLab
 
-- **GitHub**: Upload `pr-demo.webm` directly in the PR description/comment editor, OR push `cover.png` + `pr-demo.webm` to a dedicated `pr-demos` branch and embed commit-pinned `blob/<sha>/...?raw=true` links (never mutable branch links).
+- **GitHub**. For an inline player, render a compact H.264 MP4 and upload it with `gh pr edit --attach` or the PR editor. Keep the resulting attachment URL alone in a paragraph. Commit-pinned media links provide downloads. [GitHub CLI attachment guide](https://docs.github.com/en/github-cli/github-cli/attaching-files-with-github-cli)
 - **GitLab**: Upload via GitLab's project uploads API (`POST /projects/:id/uploads`) or commit-pinned media branch and embed the returned Markdown link in the MR description.

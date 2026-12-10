@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build minimal LGPL 2.1 FFmpeg 8.1.3 + libvpx 1.17.0 + Opus 1.5.2 shared libraries
+# Build minimal LGPL 2.1 FFmpeg 8.1.3 with libvpx, Opus and OpenH264
 # directly from pinned upstream source tarballs in sources.lock.json.
 # Supports Linux (x86_64/arm64), macOS (arm64/x86_64), and Windows (MSYS2 CLANG64/MINGW64).
 set -euo pipefail
@@ -20,6 +20,9 @@ LIBVPX_SHA="6fef3305b6759a6271e03a6c9441c47a194faee8b0ff279cdd0474dc006dfe10"
 OPUS_URL="https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz"
 OPUS_SHA="65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1"
 
+OPENH264_URL="https://codeload.github.com/cisco/openh264/tar.gz/refs/tags/v2.6.0"
+OPENH264_SHA="558544ad358283a7ab2930d69a9ceddf913f4a51ee9bf1bfb9e377322af81a69"
+
 fetch_and_verify() {
   local url="$1" sha="$2" out="$3"
   if [ ! -f "$out" ]; then
@@ -36,9 +39,12 @@ fetch_and_verify "$OPUS_URL" "$OPUS_SHA" "$WORK/opus.tar.gz"
 fetch_and_verify "$LIBVPX_URL" "$LIBVPX_SHA" "$WORK/libvpx.tar.gz"
 fetch_and_verify "$FFMPEG_URL" "$FFMPEG_SHA" "$WORK/ffmpeg.tar.gz"
 
+fetch_and_verify "$OPENH264_URL" "$OPENH264_SHA" "$WORK/openh264.tar.gz"
+
 UNAME_S="$(uname -s)"
 EXTRA_FFMPEG_FLAGS=()
 LIBVPX_EXTRA_FLAGS=()
+OPENH264_FLAGS=()
 
 case "$UNAME_S" in
   MINGW*|MSYS*|CYGWIN*)
@@ -62,8 +68,14 @@ case "$UNAME_S" in
       EXTRA_FFMPEG_FLAGS+=(--cc=clang --cxx=clang++ --ar=llvm-ar --nm=llvm-nm --ranlib=llvm-ranlib --strip=llvm-strip --windres=llvm-windres)
     fi
     LIBVPX_EXTRA_FLAGS+=(--target=x86_64-win64-gcc --as=nasm)
+    OPENH264_FLAGS+=(OS=mingw_nt)
+    if [ "${CXX:-}" = clang++ ]; then
+      # CLANG64 ships libc++ and the compiler's own static C++ runtime.
+      OPENH264_FLAGS+=(STATIC_LDFLAGS=-l:libc++.a)
+    fi
     ;;
   Darwin)
+    OPENH264_FLAGS+=(STATIC_LDFLAGS=-lc++)
     EXTRA_FFMPEG_FLAGS+=(
       --enable-avdevice
       --disable-indevs
@@ -88,7 +100,7 @@ rm -rf "$WORK/opus-src" && mkdir -p "$WORK/opus-src"
 tar -xzf "$WORK/opus.tar.gz" -C "$WORK/opus-src" --strip-components=1
 (
   cd "$WORK/opus-src"
-  ./configure --prefix="$PREFIX" --disable-doc --disable-extra-programs --enable-shared=no --enable-static=yes --with-pic
+  ./configure --prefix="$PREFIX" --disable-doc --disable-extra-programs --disable-dependency-tracking --enable-shared=no --enable-static=yes --with-pic
   make -j"$JOBS"
   make install
 )
@@ -106,7 +118,16 @@ tar -xzf "$WORK/libvpx.tar.gz" -C "$WORK/libvpx-src" --strip-components=1
   make install
 )
 
-# 3. Build minimal LGPL 2.1 FFmpeg 8.1.3 shared libraries
+# 3. Build OpenH264 (BSD-2-Clause).
+rm -rf "$WORK/openh264-src" && mkdir -p "$WORK/openh264-src"
+tar -xzf "$WORK/openh264.tar.gz" -C "$WORK/openh264-src" --strip-components=1
+(
+  cd "$WORK/openh264-src"
+  make -j"$JOBS" PREFIX="$PREFIX" ${OPENH264_FLAGS[@]+"${OPENH264_FLAGS[@]}"} install-static
+)
+cp "$WORK/openh264-src/LICENSE" "$PREFIX/LICENSE.OpenH264"
+
+# 4. Build minimal LGPL 2.1 FFmpeg 8.1.3 shared libraries
 rm -rf "$WORK/ffmpeg-src" && mkdir -p "$WORK/ffmpeg-src"
 tar -xzf "$WORK/ffmpeg.tar.gz" -C "$WORK/ffmpeg-src" --strip-components=1
 (
@@ -129,9 +150,9 @@ tar -xzf "$WORK/ffmpeg.tar.gz" -C "$WORK/ffmpeg-src" --strip-components=1
     --disable-debug \
     --enable-protocol=file \
     --enable-bsf=vp9_superframe \
-    --enable-muxer=webm \
+    --enable-muxer=webm,mp4 \
     --enable-demuxer=image2,matroska,mov,ogg,wav,mp3,flac,aac \
-    --enable-encoder=libvpx_vp9,libopus \
+    --enable-encoder=libvpx_vp9,libopus,libopenh264,aac \
     --enable-decoder=vp8,vp9,h264,hevc,prores,rawvideo,bmp,opus,vorbis,aac,flac,mp3float,alac,pcm_* \
     --enable-parser=bmp,vp8,vp9,h264,hevc,opus,vorbis,aac,flac,mpegaudio \
     --enable-avfilter \
@@ -139,6 +160,7 @@ tar -xzf "$WORK/ffmpeg.tar.gz" -C "$WORK/ffmpeg-src" --strip-components=1
     --enable-filter=abuffer,abuffersink,atrim,aresample,aformat,apad \
     --enable-libvpx \
     --enable-libopus \
+    --enable-libopenh264 \
     --disable-libx264 \
     --disable-libx265 \
     ${EXTRA_FFMPEG_FLAGS[@]+"${EXTRA_FFMPEG_FLAGS[@]}"} || {
@@ -149,7 +171,7 @@ tar -xzf "$WORK/ffmpeg.tar.gz" -C "$WORK/ffmpeg-src" --strip-components=1
   make install
 )
 
-# 4. Make macOS dylibs fully relocatable via @loader_path
+# 5. Make macOS dylibs fully relocatable via @loader_path
 if [ "$UNAME_S" = "Darwin" ]; then
   for dylib in "$PREFIX"/lib/*.dylib; do
     [ -L "$dylib" ] && continue
@@ -162,7 +184,7 @@ if [ "$UNAME_S" = "Darwin" ]; then
   done
 fi
 
-# 5. Copy upstream LGPL 2.1 license text alongside built libraries for LGPL compliance
+# 6. Copy upstream LGPL 2.1 license text alongside built libraries for LGPL compliance
 if [ -f "$WORK/ffmpeg-src/COPYING.LGPLv2.1" ]; then
   cp "$WORK/ffmpeg-src/COPYING.LGPLv2.1" "$PREFIX/COPYING.LGPLv2.1"
 fi

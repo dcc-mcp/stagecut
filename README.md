@@ -4,13 +4,14 @@
   <img src="assets/icon.svg" alt="StageCut icon" width="72" height="72" />
 </p>
 
-**StageCut** (`stagecut`) is a cross-platform Rust CLI and multi-platform Agent Plugin for recording desktop, browser, and **DCC-MCP** workflows and rendering declarative JSON screenplays into verified **VP9 WebM** demo videos, PR walkthroughs, and annotated PNG screenshots.
+**StageCut** (`stagecut`) is a cross-platform Rust CLI and multi-platform Agent Plugin for recording desktop, browser, and **DCC-MCP** workflows and rendering declarative JSON screenplays into verified **H.264 MP4** demos, **VP9 WebM** PR walkthroughs, and annotated PNG screenshots.
 
 ## Highlights
 
 - **Declarative JSON Screenplays (`stagecut render`, `stagecut frame`, `stagecut schema`)**:
-  - Multi-clip trimming, speed ramps (`speed > 1` with fast-forward badge), cover frame selection, and optional single-clip Opus audio passthrough/trimming.
+  - Multi-clip trimming, speed ramps (`speed > 1` with fast-forward badge), cover frame selection, and optional source audio trimming.
   - Smooth Catmull-Rom bicubic zoom/pan camera curves, cubic-bezier cursor animation with original geometric dart pointer and click rings, highlight callouts, privacy blur/mask rects, OS-aware keyboard shortcut pills, and bottom captions.
+  - Timed image and PNG-sequence graphics, recorded dialogue, Edge TTS or local Piper, and multilingual UTF-8 subtitle sidecars.
 - **Native Screen / Window Capture & CDP Browser Capture (`stagecut record`, `stagecut screenshot`, `stagecut encode-capture`)**:
   - Windows (DPI-aware Win32 + GDI), Linux (X11 `x11rb` with `_NET_WM_NAME` + root coordinate translation), and macOS (CoreGraphics + Screen Recording permission flow).
   - Timestamped browser frame + pointer capture helper (`capture.mjs`) for crisp deterministic web & AuroraView UI walkthroughs.
@@ -19,7 +20,7 @@
 - **Pull Request Demo Video Automation**:
   - Reusable GitHub Actions workflow (`dcc-mcp/stagecut/.github/workflows/pr-demo-video.yml`) renders `demo.webm` + `cover.png` on PRs and posts/updates an idempotent PR preview comment.
 - **DCC-MCP Showcase Ready**:
-  - Works seamlessly alongside `dccmcp`, `dcc-cua`, and `dcc-buddy` for Maya, Blender, Houdini, 3ds Max, Unreal Engine, Photoshop, Godot, and Nuke demos.
+  - `stagecut ensure-cua` checks and starts the shared DCC-CUA runtime through `dccmcp`. Pair StageCut exact-window capture with DCC-MCP typed operations and scoped UI control.
 - **Replaceable LGPL 2.1 FFmpeg 8.1 Runtime**:
   - Dynamically loads FFmpeg 8.1 shared libraries at runtime with 64-bit compile guards and runtime ABI major-version checks (`avutil 60`, `avcodec 62`, `avformat 62`, `avfilter 11`, `swscale 9`).
 
@@ -41,6 +42,20 @@ Included Skills:
 - **`stagecut`**: Unified CLI & demo workflow router (setup, capture, screenplay render, screenshot annotate, PR demos, DCC-MCP showcases).
 - **`pr-demo-video`**: Turn branch diffs into 10–30 s verified PR demo videos and embed them into GitHub PRs / GitLab MRs.
 - **`dcc-demo-video`**: Pair `dccmcp` + optional `dcc-buddy` + `stagecut` for crisp DCC-MCP viewport demos and before/after comparisons.
+
+## Share a demo
+
+```bash
+stagecut ensure-cua --status --json            # Read-only check for a UI-driven demo
+stagecut render screenplay.json --json         # Writes screenplay.mp4 alongside the JSON
+stagecut render screenplay.json -o demo.webm    # VP9/Opus for an explicit PR workflow
+```
+
+Omit the screenplay’s render settings to use the 1280×720 canvas at 24 fps. StageCut centers footage on the canvas while preserving its proportions. MP4 uses H.264 yuv420p, AAC for audio, and fast-start metadata for progressive playback. Set explicit render dimensions for a vertical export. Use a camera crop or zoom to preserve legibility of dense controls. Run `stagecut ensure-cua --yes` if the shared component needs installation through DCCMCP.
+
+Add `--narration narration.json` to render speech and language-tagged `.srt` files. Use `edit.graphics` in the screenplay to place images or transparent Remotion frames over the recording. See [narration, subtitles, and graphics](plugins/stagecut/skills/stagecut/references/narration-and-graphics.md).
+
+For tool demos and Skill publishing tutorials, use the [recording and editing checklist](plugins/stagecut/skills/stagecut/references/tool-demo-production.md).
 
 ## Automated PR Demo Videos in Any Repository
 

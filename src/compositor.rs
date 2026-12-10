@@ -7,6 +7,7 @@ use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
 
+use crate::graphics::Graphics;
 use crate::model::{CompiledStory, FastForwardInterval};
 use crate::motion::{evaluate_camera, smootherstep, CursorTrack};
 use crate::scaling::{resample_bicubic, View};
@@ -54,6 +55,23 @@ impl Compositor {
         source_frame: &RgbaImage,
         story_ms: f64,
     ) -> RgbaImage {
+        let (out, view) = Self::compose_base(story, source_frame, story_ms);
+        self.compose_annotations(out, view, story, story_ms)
+    }
+
+    pub(crate) fn compose_with_graphics(
+        &self,
+        story: &CompiledStory,
+        source_frame: &RgbaImage,
+        story_ms: f64,
+        graphics: &mut Graphics<'_>,
+    ) -> Result<RgbaImage> {
+        let (mut out, view) = Self::compose_base(story, source_frame, story_ms);
+        graphics.draw(&mut out, story_ms)?;
+        Ok(self.compose_annotations(out, view, story, story_ms))
+    }
+
+    fn compose_base(story: &CompiledStory, source_frame: &RgbaImage, story_ms: f64) -> (RgbaImage, View) {
         // 1. Apply source-space opaque redactions before resampling so redacted pixels
         //    never bleed through bicubic filter taps.
         let mut src_work = source_frame.clone();
@@ -65,9 +83,22 @@ impl Compositor {
 
         // 2. Evaluate camera & resample to output dimensions.
         let camera = evaluate_camera(&story.camera, story_ms, story.reduced_motion);
-        let view = View::from_camera(story.crop, camera, story.output_width, story.output_height);
-        let mut out = resample_bicubic(&src_work, view, story.output_width, story.output_height);
+        let region = story.output_region;
+        let view = View::from_camera(story.crop, camera, region.width, region.height);
+        let content = resample_bicubic(&src_work, view, region.width, region.height);
+        if content.dimensions() == (story.output_width, story.output_height) {
+            return (content, view);
+        }
+        let mut canvas = RgbaImage::from_pixel(
+            story.output_width,
+            story.output_height,
+            Rgba([0, 0, 0, 255]),
+        );
+        image::imageops::replace(&mut canvas, &content, region.x.into(), region.y.into());
+        (canvas, view.positioned_in(region))
+    }
 
+    fn compose_annotations(&self, mut out: RgbaImage, view: View, story: &CompiledStory, story_ms: f64) -> RgbaImage {
         // 3. Draw highlights (mapped through camera view).
         for hl in &story.highlights {
             if is_interval_active(story_ms, hl.start_ms, hl.end_ms) {

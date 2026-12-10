@@ -3,7 +3,7 @@ name: dcc-demo-video
 description: >-
   Produce polished DCC-MCP showcase demo videos and annotated before/after viewport captures
   for Maya, Blender, Houdini, 3ds Max, Unreal Engine, Photoshop, Godot, and Nuke by combining
-  dccmcp typed tools, optional dcc-buddy overlays, and StageCut screenplay rendering.
+  dccmcp typed tools, scoped DCC-CUA, optional dcc-buddy overlays, and StageCut screenplay rendering.
 license: MIT-0
 allowed-tools: Bash Read Write Edit
 metadata:
@@ -21,13 +21,14 @@ metadata:
 
 # DCC Demo Video — Showcase Production for DCC-MCP
 
-Turn live DCC-MCP operations into clean, high-contrast VP9 WebM showcase reels and
+Turn live DCC-MCP operations into shareable MP4 showcase reels and
 annotated before/after viewport comparisons.
 
 ## 1. Preflight DCC-MCP and StageCut
 
 ```bash
 dccmcp list
+stagecut ensure-cua --status --json
 stagecut doctor --json
 stagecut record --list --json
 ```
@@ -39,25 +40,31 @@ stagecut record --list --json
 ## 2. Capture the exact DCC window
 
 1. Match the target DCC window from `stagecut record --list --json` (exact `HWND` / X11 window ID / macOS window ID).
-2. Capture a clean starting screenshot if producing a Before / After pair:
+2. Discover the PID and native HWND through the official DCC-CUA metadata route and report
+   `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>` before the first observation or input.
+   Check the starting state with scoped `dccmcp ui-control` for the registered instance.
+3. Capture a clean starting screenshot if producing a Before / After pair:
 
    ```bash
    stagecut screenshot --window <WINDOW_ID> -o /abs/path/before.png --json
    ```
 
-3. Start a bounded recording while driving the scene through consolidated typed `dccmcp call` batches:
+4. Start a bounded recording while driving scene changes through typed `dccmcp call` batches.
+   Use the same scoped DCC-CUA window for visible interface gestures and verify the state after each action:
 
    ```bash
-   stagecut record --window <WINDOW_ID> --duration-ms 20000 -o /abs/path/dcc-raw.webm --json
+   stagecut record --window <WINDOW_ID> --duration-ms 20000 -o /abs/path/dcc-raw.mp4 --json
    ```
 
-4. Log the `source_ms` timestamps of each major pipeline stage (modeling, rigging, lookdev, lighting, render preview).
+5. Log the `source_ms` timestamps of each major pipeline stage (modeling, rigging, lookdev, lighting, render preview).
 
-## 3. Compose a declarative StageCut screenplay
+## 3. Compose and review
 
-1. Trim setup delays and accelerate slow cooks (`speed: 2.5`–`4.0`) while preserving hero viewport updates at `1.0`.
-2. Add `camera` zooms (`1.3`–`1.8`) on node graphs, shader parameters, or modifier stacks, then return to `1.0` for the final viewport framing.
-3. Add concise `captions`, `highlights`, and `shortcuts` pills, plus `privacy` masks over any local file paths in window title bars.
-4. Render and inspect 3–4 review frames (`stagecut frame screenplay.json --at-ms <ms> -o review.png`) with `read_file` before running `stagecut render`.
+1. Open with a stable view identifying the tool and scene. Caption the real operation as it occurs, using the command, panel, or control name.
+2. Push in when a node or parameter is difficult to see. Hold through the change, then return to the overview for the result. Keep important scene transitions at normal speed and shorten waits with `edit.clips`.
+3. Hold the verified result for 1.5–3 seconds before fading out. Leave a clean opening for the fade-in. Use `edit.redactions` for sensitive regions and keep important labels clear of both transitions.
+4. Inspect key frames with `stagecut frame` and watch the full export. For an instructional showcase, demonstrate a recoverable failure with a safe scene and verify the retry.
 
-See [DCC capture recipes](references/dcc-capture-recipes.md) for host-specific framing and before/after tips.
+For host framing, see [DCC capture recipes](references/dcc-capture-recipes.md). For the full checklist, load the StageCut skill and read its Tool Demo Production reference.
+
+Render as MP4 for direct sharing or an inline GitHub player. Use an explicit `.webm` output for VP9 evidence.

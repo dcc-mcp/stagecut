@@ -2,9 +2,10 @@
 name: stagecut
 description: >-
   Record desktop, browser, and DCC-MCP application walkthroughs and render declarative JSON
-  screenplays into verified VP9 WebM demo videos, PR demos, and annotated PNG screenshots with
+  screenplays into shareable MP4 demos, VP9 WebM PR demos, and annotated PNG screenshots with
   StageCut. Use when creating a PR demo video, recording a DCC-MCP showcase (Maya, Blender,
-  Houdini, 3ds Max, Unreal, Photoshop, Godot), capturing browser UI flows, or annotating
+  Houdini, 3ds Max, Unreal, Photoshop, Godot), demonstrating a tool or Skill publishing workflow,
+  capturing browser UI flows, or annotating
   before/after screenshots with highlights, redactions, and captions.
 license: MIT-0
 allowed-tools: Bash Read Write Edit
@@ -14,7 +15,7 @@ metadata:
     layer: infrastructure
     compatibility: Cross-platform Windows/macOS/Linux. Uses the independently installed StageCut CLI (stagecut) with replaceable LGPL 2.1 FFmpeg 8.1 shared libraries.
     version: "0.4.0"
-    search-hint: "stagecut demo video PR demo pull request video DCC showcase screen recording screenplay VP9 WebM screenshot annotate caption highlight redact before after 演示视频 PR视频 录屏 标注 截图"
+    search-hint: "stagecut demo video PR demo pull request video DCC showcase screen recording screenplay VP9 WebM screenshot annotate caption highlight redact before after 演示视频 工具演示 Skill 上架 运镜 字幕 PR视频 录屏 标注 截图"
     tags: "stagecut, demo-video, pr-demo, dcc-showcase, screen-recording, screenplay, screenshot-annotation, vp9, webm, dcc-mcp"
   openclaw:
     emoji: "🎬"
@@ -24,16 +25,20 @@ metadata:
 # StageCut — Demo Video, PR Walkthrough & Screenshot Toolkit
 
 Use StageCut (`stagecut`) to turn live desktop, browser, or DCC-MCP workflows into
-crisp, deterministic VP9 WebM demo videos and annotated PNG screenshots — ideal for
-pull request reviews, feature walkthroughs, and DCC-MCP product showcases.
+compact H.264 MP4 for chat and social sharing, VP9 WebM for PR demos, and annotated PNG screenshots.
 
 ## Choose the right format first
 
 | Situation | Format | Commands |
 | --- | --- | --- |
 | Static UI state, layout tweak, or Before / After comparison | Annotated PNG screenshot | `stagecut screenshot` → `stagecut annotate` |
-| Interactive web/desktop feature or PR verification | VP9 WebM demo video (10–30 s) | `stagecut record` or CDP `encode-capture` → `screenplay.json` → `frame` → `render` |
-| DCC-MCP scene edit, viewport modeling, rigging, or shader showcase | DCC showcase video or side-by-side PNG | `dccmcp` + optional `dcc-buddy` + `stagecut record --window <HWND>` → `render` |
+| Interactive web, desktop or DCC walkthrough | H.264 yuv420p MP4 (1280×720 at 24 fps by default) | DCC-CUA + `stagecut record` → `frame` → `render` |
+| PR/MR video | VP9 WebM (10–30 s) | `stagecut render screenplay.json -o pr-demo.webm` |
+| DCC-MCP scene edit, viewport modeling, rigging, or shader showcase | DCC showcase video or side-by-side PNG | `dccmcp` + scoped DCC-CUA + `stagecut record --window <HWND>` → `render` |
+
+## Plan the walkthrough
+
+Record the actual tool against a safe input. Show what it does, the named operation, and the verified result. Hold before the first action and after the result, use a gentle opening and closing fade, and caption visible control names. For teaching demos, include the prerequisites and a realistic recovery path. [Tool demo production](references/tool-demo-production.md)
 
 ## 1. Preflight the StageCut CLI
 
@@ -46,7 +51,7 @@ stagecut doctor --json
 ```
 
 - `stagecut doctor --json` verifies replaceable LGPL 2.1 FFmpeg 8.1 shared libraries
-  (`libavutil 60`, `libavcodec 62`, `libavformat 62`, `libavfilter 11`, `libswscale 9`).
+  (`libavutil 60`, `libavcodec 62`, `libavformat 62`, `libavfilter 11`, `libswscale 9`). MP4 needs the current StageCut FFmpeg bundle with OpenH264 and AAC.
 - `stagecut annotate` works standalone without FFmpeg.
 - If `stagecut` is not installed yet, ask user consent before downloading a verified
   release archive from `https://github.com/dcc-mcp/stagecut/releases` (and verifying
@@ -54,12 +59,22 @@ stagecut doctor --json
 
 ## 2. Capture source footage or screenshots
 
+### Workflows that operate an application UI
+
+Use the project-owned DCC-CUA route. Start with `stagecut ensure-cua --status --json`
+and run `stagecut ensure-cua` to start the existing shared host. Use `--yes` when authorized to install or repair its component.
+Before the first observation or input, identify the exact target and report
+`provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`. Use scoped `dccmcp ui-control`
+for registered DCC apps and the official `dccmcp cua --` route for browser and non-DCC
+windows. Verify the actual post-action state and record that same window with StageCut.
+See [DCC showcase workflow](references/dcc-showcase-workflow.md).
+
 ### Desktop, native app, or DCC window
 
 ```bash
 stagecut record --list --json
 # Record a specific window (e.g., Maya, Blender, Unreal, Electron, browser)
-stagecut record --window WINDOW_ID --duration-ms 12000 -o /abs/path/raw.webm --json
+stagecut record --window WINDOW_ID --duration-ms 12000 -o /abs/path/raw.mp4 --json
 # Or capture a single clean PNG
 stagecut screenshot --window WINDOW_ID -o /abs/path/raw.png --json
 ```
@@ -69,11 +84,12 @@ stagecut screenshot --window WINDOW_ID -o /abs/path/raw.png --json
 
 ### Browser UI with exact pointer & click timing (CDP / Playwright)
 
-When demonstrating web apps or AuroraView / webview UIs, use `scripts/capture.mjs` to
-record timestamped frames plus exact pointer/click events into `manifest.json`, then encode:
+For an explicitly selected CDP recorder or pre-existing CDP footage, use
+`scripts/capture.mjs` to produce timestamped frames and pointer/click events. For
+DCC-CUA-driven app demonstrations, use the scoped window route above. Encode an existing capture manifest with:
 
 ```bash
-stagecut encode-capture /abs/path/capture-dir/manifest.json -o /abs/path/raw.webm --json
+stagecut encode-capture /abs/path/capture-dir/manifest.json -o /abs/path/raw.mp4 --json
 ```
 
 See [Recorders & event timing](references/recorders-and-timing.md) for coordinate normalization and FPS rules.
@@ -94,30 +110,32 @@ stagecut annotate /abs/path/raw.png /abs/path/annotations.json -o /abs/path/anno
 
    ```bash
    stagecut schema --json
-   stagecut inspect /abs/path/raw.webm --json
+   stagecut inspect /abs/path/raw.mp4 --json
    ```
 
 2. Author `screenplay.json` (see [Screenplay contract](references/screenplay-contract.md)):
-   - Trim dead setup/wait time with `clips`; speed up repetitive waits (`speed: 2`–`4`) rather than hiding state transitions.
+   - Trim idle setup with `edit.clips`. Speed up repeat waits while keeping causal state transitions visible.
    - Use `camera` zoom (`1.2`–`2.0`) only on dense panels, small buttons, or viewport details.
-   - Add `cursor` click beats, `shortcuts` key badges, `highlights` callouts, `captions`, and `privacy` redactions for secrets or local paths.
-   - Choose `cover.at_ms` at the clearest moment so PR thumbnails open on the strongest frame.
+   - Use timed `edit.captions` and `edit.highlights` to identify the actual operation. Use verified `recording.events` for click or keyboard badges and `edit.redactions` for sensitive regions.
+   - Hold on the outcome before fading out. Use `edit.cover.at_ms = 0` for an opening fade, and export a separate thumbnail from the clearest outcome.
 3. Render and visually inspect 2–4 review PNG frames BEFORE full encoding:
 
    ```bash
    stagecut frame /abs/path/screenplay.json --at-ms 1500 -o /abs/path/review-1.png
    ```
 
-   Inspect every review PNG (`read_file`) to confirm zero cropped controls, legible captions, accurate redactions, and crisp cursor placement.
-4. Render the final verified VP9 WebM:
+   Inspect review PNGs for clipped controls, legible captions, accurate redactions, and cursor placement. Watch the full render for timing and audio.
+4. Render a compact MP4 for sharing or a GitHub inline player. Use an explicit `.webm` path for VP9 evidence:
 
    ```bash
-   stagecut render /abs/path/screenplay.json -o /abs/path/demo.webm --json
+   stagecut render /abs/path/screenplay.json -o /abs/path/demo.mp4 --json
    ```
 
 ## 4. Specialized workflows
 
-Read only the reference matching your task:
+Read the reference matching your task:
+
+- **Narration, subtitles, and graphics** (recorded voices, Edge TTS, Piper, ImageGen and transparent Remotion frame sequences): [Narration and graphics](references/narration-and-graphics.md)
 
 - **PR submission demo videos** (GitHub PR / GitLab MR preview comment, media branch, reusable CI workflow): [PR demo workflow](references/pr-demo-workflow.md)
 - **DCC-MCP & DCC Buddy showcases** (Maya, Blender, Houdini, 3ds Max, Unreal, Photoshop viewport capture, multi-agent overlay sync, before/after validation): [DCC showcase workflow](references/dcc-showcase-workflow.md)
