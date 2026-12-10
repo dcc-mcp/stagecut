@@ -88,6 +88,10 @@ def main() -> int:
     if not SEMVER_RE.fullmatch(version):
         raise ValueError(f"Cargo.toml version must be stable semver: {version}")
 
+    release_manifest = json.loads((ROOT / ".release-please-manifest.json").read_text(encoding="utf-8"))
+    if release_manifest.get(".") != version:
+        raise ValueError("Release Please manifest version must match Cargo.toml")
+
     # 1. Verify zero stray binary artifacts in repo
     for path in ROOT.rglob("*"):
         if any(p in {".git", "target", "build", "dist", "runtime"} for p in path.parts):

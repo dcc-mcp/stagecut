@@ -11,7 +11,9 @@ metadata:
     dcc: python
     layer: infrastructure
     compatibility: Cross-platform Windows/macOS/Linux. Pairs the independently installed dccmcp CLI and StageCut CLI (stagecut).
+    # x-release-please-start-version
     version: "0.4.0"
+    # x-release-please-end
     search-hint: "DCC demo video DCC-MCP showcase Maya Blender Houdini 3ds Max Unreal Photoshop viewport recording dcc-buddy stagecut 演示视频 录制"
     tags: "dcc-mcp, dcc-showcase, demo-video, maya, blender, houdini, 3dsmax, unreal, photoshop, stagecut, dcc-buddy"
   openclaw:

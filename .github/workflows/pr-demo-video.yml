@@ -27,7 +27,7 @@ on:
         description: StageCut release version to install (e.g. 0.4.0)
         required: false
         type: string
-        default: "0.4.0"
+        default: "0.4.0" # x-release-please-version
       cover_at_ms:
         description: Timestamp in ms for the PR cover PNG frame
         required: false
