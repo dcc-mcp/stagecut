@@ -96,7 +96,7 @@ jobs:
             platform: linux-x86_64
             archive_ext: tar.gz
             bin_ext: ""
-          - os: macos-latest
+          - os: macos-15
             platform: macos-arm64
             archive_ext: tar.gz
             bin_ext: ""
@@ -124,7 +124,9 @@ jobs:
 
       - name: Install macOS FFmpeg build tools
         if: runner.os == 'macOS'
-        run: brew install nasm pkg-config
+        run: |
+          test "$(uname -m)" = arm64
+          brew install nasm pkg-config
 
       - name: Setup MSYS2 CLANG64 for Windows LGPL FFmpeg build
         if: runner.os == 'Windows'
@@ -409,7 +411,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-15, windows-latest]
     env:
       DISABLE_TELEMETRY: "1"
     defaults:
