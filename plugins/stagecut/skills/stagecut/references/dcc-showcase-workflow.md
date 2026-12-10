@@ -19,6 +19,36 @@ interaction, and StageCut to record and render the visible result.
    before starting capture. Use a fresh observation for state-dependent actions
    and verify resulting UI or scene state before advancing.
 
+## Record a floating tool inside its DCC host
+
+Bind two windows when a panel floats over Maya or another host. The camera uses
+the main window's HWND. Input uses the tool panel's HWND. Verify the PID and
+owner relationship with DCC-CUA and report both bindings. Place the panel
+where its controls, the relevant viewport area, and any window-edge companion
+fit inside the camera bounds.
+
+Use the shared Buddy worker for the walkthrough. An `agent-buddy ensure --json`
+receipt identifies the worker PID and endpoint. Check the same worker when CLI
+and CUA both report activity. If the worker excludes its overlay from capture,
+describe the recording as host-only. Label any separate renderer replay with
+its source and timing.
+
+On Windows, StageCut samples the visible desktop region inside the specified
+window. An overlapping app can enter the recording. Take a scoped DCC-CUA
+host snapshot with the shared worker's normal capture handoff, finish the
+host observation, then attach the panel actor. Activate the host and inspect a
+StageCut sample before the take:
+
+```bash
+stagecut screenshot --window HOST_HWND -o host-sample.png --json
+```
+
+The sample must show recognizable host UI and the verified panel. For a Buddy
+demo, confirm that the intended companion is visible as well. Recheck after a
+window move, DPI change or focus change. Discard any take containing an
+unrelated application. Recording the transparent overlay HWND alone produces
+companion-layer footage.
+
 ## Capture and edit
 
 ```bash
@@ -36,6 +66,7 @@ stagecut record --window WINDOW_ID --duration-ms 20000 -o raw.mp4 --json
 - Optionally use `dcc-buddy` on an interactive desktop when the visible
   companion aids the demo. Keep unrelated windows and sensitive scene data
   out of the frame.
+- Compare the recording receipt's duration and observed frame count with the action clock. If capture falls behind, use a smaller verified host window or a sustainable frame rate for the next take. Place cues against the recorded frame times.
 - Start and finish with a steady viewport hold. Caption the actual operation, use a restrained camera move when detail matters, and fade around the clean holds. Review the key frames and full export. [Tool demo production](tool-demo-production.md)
 - Render `demo.mp4` for chat or social sharing. Use `pr-demo.webm` when the
   deliverable is a PR or MR. For a static comparison, capture matching

@@ -66,7 +66,7 @@ and run `stagecut ensure-cua` to start the existing shared host. Use `--yes` whe
 Before the first observation or input, identify the exact target and report
 `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`. Use scoped `dccmcp ui-control`
 for registered DCC apps and the official `dccmcp cua --` route for browser and non-DCC
-windows. Verify the actual post-action state and record that same window with StageCut.
+windows. Verify the actual post-action state. For a floating DCC tool, bind its panel for input and its owning host window for StageCut recording.
 See [DCC showcase workflow](references/dcc-showcase-workflow.md).
 
 ### Desktop, native app, or DCC window
@@ -80,7 +80,7 @@ stagecut screenshot --window WINDOW_ID -o /abs/path/raw.png --json
 ```
 
 - Record silently unless audio is part of the demonstrated behavior (`--system-audio` on macOS).
-- On Windows/macOS/Linux, prefer `--window` over full `--screen` to avoid leaking unrelated desktop content.
+- Prefer a bound window for application walkthroughs. On Windows, `--window` reads the desktop pixels within the window's client rectangle. Bring the host forward and check a sample frame for the viewport and the tool before recording.
 
 ### Browser UI with exact pointer & click timing (CDP / Playwright)
 
