@@ -19,6 +19,27 @@ use stagecut::screenplay::{
 };
 use tempfile::TempDir;
 
+#[cfg(windows)]
+#[test]
+fn windows_skill_forwards_cli_exit_status() {
+    use std::process::Command;
+
+    let cli = env!("CARGO_BIN_EXE_stagecut");
+    let resolver_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("plugins/stagecut/skills/stagecut/scripts");
+    for (argument, should_succeed) in [("--version", true), ("invalid-subcommand", false)] {
+        let direct = Command::new(cli).arg(argument).output().unwrap();
+        assert_eq!(direct.status.success(), should_succeed);
+        let wrapped = Command::new("cmd.exe")
+            .current_dir(&resolver_dir)
+            .env("STAGECUT_BIN", cli)
+            .args(["/d", "/c", "stagecut.cmd", argument])
+            .output()
+            .unwrap();
+        assert_eq!(wrapped.status.code(), direct.status.code(), "{argument}");
+    }
+}
+
 fn ffmpeg_available() -> bool {
     Ffmpeg::get().is_ok()
 }
