@@ -6,10 +6,7 @@ visual UI, CLI behavior, or DCC-MCP scene operations.
 ## 1. Derive the storyboard from the PR diff
 
 1. Inspect changed files and PR title/description (`git diff --stat origin/main...HEAD`).
-2. Keep the walkthrough under **15–30 seconds** (3–5 beats):
-   - Beat 1: Starting state / context (2–3 s)
-   - Beat 2–3: Trigger the new feature or fix with cursor click + optional shortcut pill
-   - Beat 4: Final verified outcome (hold 2–3 s; pick `cover.at_ms` here)
+2. Aim for 15–30 seconds. Hold on the real starting state, caption the changed operation, then hold on the verified result before fading out. If the PR changes recovery behavior, show the observed error and a verified retry. [Tool demo production](tool-demo-production.md)
 3. Prefer an annotated before/after PNG (`stagecut annotate`) when static layout changes communicate the fix without motion.
 
 ## 2. Capture & render locally

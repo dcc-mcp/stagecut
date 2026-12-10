@@ -55,6 +55,8 @@ Omit the screenplay’s render settings to use the 1280×720 canvas at 24 fps. S
 
 Add `--narration narration.json` to render speech and language-tagged `.srt` files. Use `edit.graphics` in the screenplay to place images or transparent Remotion frames over the recording. See [narration, subtitles, and graphics](plugins/stagecut/skills/stagecut/references/narration-and-graphics.md).
 
+For tool demos and Skill publishing tutorials, use the [recording and editing checklist](plugins/stagecut/skills/stagecut/references/tool-demo-production.md).
+
 ## Automated PR Demo Videos in Any Repository
 
 Add a workflow calling StageCut's reusable PR demo Action:

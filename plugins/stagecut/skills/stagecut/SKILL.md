@@ -4,7 +4,8 @@ description: >-
   Record desktop, browser, and DCC-MCP application walkthroughs and render declarative JSON
   screenplays into shareable MP4 demos, VP9 WebM PR demos, and annotated PNG screenshots with
   StageCut. Use when creating a PR demo video, recording a DCC-MCP showcase (Maya, Blender,
-  Houdini, 3ds Max, Unreal, Photoshop, Godot), capturing browser UI flows, or annotating
+  Houdini, 3ds Max, Unreal, Photoshop, Godot), demonstrating a tool or Skill publishing workflow,
+  capturing browser UI flows, or annotating
   before/after screenshots with highlights, redactions, and captions.
 license: MIT-0
 allowed-tools: Bash Read Write Edit
@@ -14,7 +15,7 @@ metadata:
     layer: infrastructure
     compatibility: Cross-platform Windows/macOS/Linux. Uses the independently installed StageCut CLI (stagecut) with replaceable LGPL 2.1 FFmpeg 8.1 shared libraries.
     version: "0.4.0"
-    search-hint: "stagecut demo video PR demo pull request video DCC showcase screen recording screenplay VP9 WebM screenshot annotate caption highlight redact before after 演示视频 PR视频 录屏 标注 截图"
+    search-hint: "stagecut demo video PR demo pull request video DCC showcase screen recording screenplay VP9 WebM screenshot annotate caption highlight redact before after 演示视频 工具演示 Skill 上架 运镜 字幕 PR视频 录屏 标注 截图"
     tags: "stagecut, demo-video, pr-demo, dcc-showcase, screen-recording, screenplay, screenshot-annotation, vp9, webm, dcc-mcp"
   openclaw:
     emoji: "🎬"
@@ -34,6 +35,10 @@ compact H.264 MP4 for chat and social sharing, VP9 WebM for PR demos, and annota
 | Interactive web, desktop or DCC walkthrough | H.264 yuv420p MP4 (1280×720 at 24 fps by default) | DCC-CUA + `stagecut record` → `frame` → `render` |
 | PR/MR video | VP9 WebM (10–30 s) | `stagecut render screenplay.json -o pr-demo.webm` |
 | DCC-MCP scene edit, viewport modeling, rigging, or shader showcase | DCC showcase video or side-by-side PNG | `dccmcp` + scoped DCC-CUA + `stagecut record --window <HWND>` → `render` |
+
+## Plan the walkthrough
+
+Record the actual tool against a safe input. Show what it does, the named operation, and the verified result. Hold before the first action and after the result, use a gentle opening and closing fade, and caption visible control names. For teaching demos, include the prerequisites and a realistic recovery path. [Tool demo production](references/tool-demo-production.md)
 
 ## 1. Preflight the StageCut CLI
 
@@ -109,18 +114,18 @@ stagecut annotate /abs/path/raw.png /abs/path/annotations.json -o /abs/path/anno
    ```
 
 2. Author `screenplay.json` (see [Screenplay contract](references/screenplay-contract.md)):
-   - Trim dead setup/wait time with `clips`; speed up repetitive waits (`speed: 2`–`4`) rather than hiding state transitions.
+   - Trim idle setup with `edit.clips`. Speed up repeat waits while keeping causal state transitions visible.
    - Use `camera` zoom (`1.2`–`2.0`) only on dense panels, small buttons, or viewport details.
-   - Add `cursor` click beats, `shortcuts` key badges, `highlights` callouts, `captions`, and `privacy` redactions for secrets or local paths.
-   - Choose `cover.at_ms` at the clearest moment so PR thumbnails open on the strongest frame.
+   - Use timed `edit.captions` and `edit.highlights` to identify the actual operation. Use verified `recording.events` for click or keyboard badges and `edit.redactions` for sensitive regions.
+   - Hold on the outcome before fading out. Use `edit.cover.at_ms = 0` for an opening fade, and export a separate thumbnail from the clearest outcome.
 3. Render and visually inspect 2–4 review PNG frames BEFORE full encoding:
 
    ```bash
    stagecut frame /abs/path/screenplay.json --at-ms 1500 -o /abs/path/review-1.png
    ```
 
-   Inspect every review PNG (`read_file`) to confirm zero cropped controls, legible captions, accurate redactions, and crisp cursor placement.
-4. Render a compact MP4 for sharing. Use an explicit `.webm` path for a PR/MR:
+   Inspect review PNGs for clipped controls, legible captions, accurate redactions, and cursor placement. Watch the full render for timing and audio.
+4. Render a compact MP4 for sharing or a GitHub inline player. Use an explicit `.webm` path for VP9 evidence:
 
    ```bash
    stagecut render /abs/path/screenplay.json -o /abs/path/demo.mp4 --json

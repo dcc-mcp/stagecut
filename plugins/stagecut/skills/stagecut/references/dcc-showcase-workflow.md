@@ -36,8 +36,7 @@ stagecut record --window WINDOW_ID --duration-ms 20000 -o raw.mp4 --json
 - Optionally use `dcc-buddy` on an interactive desktop when the visible
   companion aids the demo. Keep unrelated windows and sensitive scene data
   out of the frame.
-- Trim waits and add restrained camera keyframes and captions. Render and
-  inspect several review PNGs with `stagecut frame`.
+- Start and finish with a steady viewport hold. Caption the actual operation, use a restrained camera move when detail matters, and fade around the clean holds. Review the key frames and full export. [Tool demo production](tool-demo-production.md)
 - Render `demo.mp4` for chat or social sharing. Use `pr-demo.webm` when the
   deliverable is a PR or MR. For a static comparison, capture matching
   before/after PNGs and annotate with `stagecut annotate`.

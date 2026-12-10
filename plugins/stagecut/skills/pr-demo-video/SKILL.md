@@ -1,8 +1,8 @@
 ---
 name: pr-demo-video
 description: >-
-  Generate and attach a concise, verified VP9 WebM demo video or annotated before/after
-  screenshot when creating or updating a pull request. Use whenever submitting a PR with UI,
+  Attach a verified H.264 MP4, VP9 WebM, or annotated before/after screenshot when creating
+  or updating a pull request. Use whenever submitting a PR with UI,
   CLI, web, or DCC-MCP visual changes so reviewers see real behavior directly in the PR.
 license: MIT-0
 allowed-tools: Bash Read Write Edit
@@ -28,19 +28,20 @@ Attach concrete visual proof to every UI, CLI, or DCC-MCP pull request using Sta
 Inspect `git diff --stat` and the user-visible impact:
 
 - **Static change** (styling, spacing, layout, icon, single render frame) → capture matched Before / After PNGs with `stagecut screenshot` and highlight/caption with `stagecut annotate`.
-- **Interactive / animated / multi-step flow** (UI workflow, browser interaction, DCC viewport modeling/rigging/animation, CLI progress) → record and render a **10–30 second** VP9 WebM video with `stagecut`.
+- **Interactive, animated, or multi-step flow**. Record a short real-tool walkthrough with StageCut. Use H.264 MP4 for a GitHub inline player or export VP9 WebM when the PR evidence calls for it.
 
-## 2. Plan a tight 3–5 beat storyboard
+## 2. Plan the evidence
 
-Keep reviewer time sacred:
+1. Hold the starting state long enough to identify the tool and change. Leave clean time at the beginning for a brief fade-in.
+2. Show the real action and caption the control name or CLI command. Use one restrained camera move when a detail is hard to read.
+3. Verify the result in the real application or destination. Hold 1.5–3 seconds before fading out. Use cover time 0 for an opening fade and export a separate outcome thumbnail when needed.
+4. If the PR changes an error path, show the error, the corrective step, and the verified retry with safe test data.
 
-1. **Setup state (2 s)**: show the clean starting UI/viewport.
-2. **Action beats (5–15 s)**: execute the exact flow changed by the PR; record timestamps (`source_ms`) for cursor clicks, keyboard shortcuts, and captions.
-3. **Verified outcome (2–4 s)**: hold clearly on the final result; set `cover.at_ms` here so the PR preview thumbnail is immediately informative.
+For the full checklist, load the StageCut skill and read its Tool Demo Production reference.
 
 ## 3. Capture, compose, and visually verify
 
-For an interactive application demo, operate the exact target through the project DCC-CUA route. Before observing or acting, report `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`. Use scoped `dccmcp ui-control` for registered DCC instances and the official DCC-CUA route for other apps. Verify the visible result, then render the PR output as WebM.
+For an interactive application demo, operate the exact target through the project DCC-CUA route. Before observing or acting, report `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`. Use scoped `dccmcp ui-control` for registered DCC instances and the official DCC-CUA route for other apps. Verify the visible result before rendering.
 
 ```bash
 # Check CLI readiness
@@ -54,11 +55,11 @@ stagecut record --window WINDOW_ID --duration-ms 15000 -o /abs/path/raw.webm --j
 # Inspect and compile screenplay.json
 stagecut inspect /abs/path/raw.webm --json
 stagecut frame /abs/path/screenplay.json --at-ms 2500 -o /abs/path/cover.png
-stagecut render /abs/path/screenplay.json -o /abs/path/pr-demo.webm --json
+stagecut render /abs/path/screenplay.json -o /abs/path/pr-demo.mp4 --json
 ```
 
-- Always inspect `cover.png` and 1–2 mid-action review PNGs with `read_file` before publishing.
-- Redact tokens, emails, personal bookmarks, and machine-local paths using `privacy` rectangles (video) or `redactions` (screenshot).
+- Inspect the cover, mid-action review frames, and the rendered clip before publishing.
+- Redact tokens, emails, personal bookmarks, and machine-local paths using `edit.redactions` rectangles (video) or `redactions` (screenshot).
 
 ## 4. Publish to the Pull Request
 
