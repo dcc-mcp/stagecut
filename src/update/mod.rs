@@ -1,0 +1,276 @@
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use semver::Version;
+use serde::{Deserialize, Serialize};
+
+mod install;
+
+const RELEASES: &str = "https://github.com/dcc-mcp/stagecut/releases";
+const CURRENT: &str = env!("CARGO_PKG_VERSION");
+const WORKER: &str = "__update-check-worker";
+const CACHE: &str = "latest-release.json";
+const APPLY: &str = "stagecut update --apply";
+const CHECK_TIMEOUT: Duration = Duration::from_secs(6);
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Cache {
+    checked_at: u64,
+    latest: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct Status {
+    current_version: &'static str,
+    latest_version: String,
+    update_available: bool,
+    update_command: Option<&'static str>,
+}
+
+impl Cache {
+    fn load(root: &Path) -> Option<Self> {
+        let reader = File::open(root.join(CACHE)).ok()?.take(2048);
+        serde_json::from_reader(reader).ok()
+    }
+
+    fn fresh(&self) -> bool {
+        let ttl = if self.latest.is_some() { 86_400 } else { 3_600 };
+        now()
+            .checked_sub(self.checked_at)
+            .is_some_and(|age| age < ttl)
+    }
+
+    fn write(root: &Path, latest: Option<String>) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(root)?;
+        serde_json::to_writer(
+            &mut file,
+            &Self {
+                checked_at: now(),
+                latest,
+            },
+        )?;
+        file.persist(root.join(CACHE))?;
+        Ok(())
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn home() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let variable = "USERPROFILE";
+    #[cfg(not(windows))]
+    let variable = "HOME";
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+fn cache_dir() -> Option<PathBuf> {
+    let var = |key| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    if cfg!(windows) {
+        var("LOCALAPPDATA")
+            .or_else(home)
+            .map(|root| root.join("StageCut").join("cache"))
+    } else {
+        var("XDG_CACHE_HOME")
+            .or_else(|| Some(home()?.join(".cache")))
+            .map(|root| root.join("stagecut"))
+    }
+}
+
+fn automatic_enabled() -> bool {
+    !matches!(std::env::var("CI").as_deref(), Ok("true" | "1"))
+        && std::env::var_os("STAGECUT_NO_UPDATE_CHECK").as_deref() != Some("1".as_ref())
+}
+
+fn stable(s: &str) -> Result<Version> {
+    let parsed = Version::parse(s)?;
+    if !parsed.pre.is_empty() || !parsed.build.is_empty() {
+        bail!("Expected a stable StageCut release version");
+    }
+    Ok(parsed)
+}
+
+fn status(latest: String) -> Result<Status> {
+    let update_available = stable(&latest)? > stable(CURRENT)?;
+    Ok(Status {
+        current_version: CURRENT,
+        latest_version: latest,
+        update_available,
+        update_command: update_available.then_some(APPLY),
+    })
+}
+
+fn client(timeout: Duration, redirects: u32) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .https_only(true)
+        .max_redirects(redirects)
+        .timeout_global(Some(timeout))
+        .build()
+        .into()
+}
+
+fn version_from_location(location: &str) -> Result<Version> {
+    let tag = location
+        .strip_prefix(&format!("{RELEASES}/tag/v"))
+        .context("GitHub did not redirect to the official StageCut release tag")?;
+    stable(tag)
+}
+
+fn latest_version() -> Result<String> {
+    let response = client(CHECK_TIMEOUT, 0)
+        .get(format!("{RELEASES}/latest"))
+        .header("User-Agent", "StageCut")
+        .call()
+        .context("Check GitHub for the latest StageCut release")?;
+    if !response.status().is_redirection() {
+        bail!("GitHub did not return a StageCut release redirect");
+    }
+    let location = response
+        .headers()
+        .get("location")
+        .context("Missing release location")?
+        .to_str()?;
+    Ok(version_from_location(location)?.to_string())
+}
+
+fn file_lock(path: &Path) -> Result<File> {
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    lock.try_lock()
+        .map_err(|err| anyhow::anyhow!("Another StageCut update may be running: {err}"))?;
+    Ok(lock)
+}
+
+fn refresh() -> Result<()> {
+    let dir = cache_dir().context("Locate StageCut update cache")?;
+    fs::create_dir_all(&dir)?;
+    let _lock = file_lock(&dir.join("check.lock"))?;
+    if !Cache::load(&dir).is_some_and(|cache| cache.fresh()) {
+        Cache::write(&dir, latest_version().ok())?;
+    }
+    Ok(())
+}
+
+pub fn handle_worker(args: &[String]) -> bool {
+    if args == [WORKER] {
+        if automatic_enabled() {
+            let _ = refresh();
+        }
+        true
+    } else {
+        false
+    }
+}
+
+pub fn cached_status() -> Option<Status> {
+    if !automatic_enabled() {
+        return None;
+    }
+    let dir = cache_dir()?;
+    let cache = Cache::load(&dir);
+    if !cache.as_ref().is_some_and(Cache::fresh) {
+        let mut worker = Command::new(std::env::current_exe().ok()?);
+        worker
+            .arg(WORKER)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            worker.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        if let Ok(mut child) = worker.spawn() {
+            let _ = std::thread::Builder::new().spawn(move || child.wait());
+        }
+    }
+    let cached = cache.filter(Cache::fresh)?;
+    status(cached.latest?).ok()
+}
+
+pub fn report_notice(check: Option<&Status>, json: bool) {
+    let Some(check) = check.filter(|s| s.update_available) else {
+        return;
+    };
+    let mut output = std::io::stderr().lock();
+    if json {
+        let _ = writeln!(output, "{}", serde_json::json!({"stagecut_update": check}));
+    } else {
+        let _ = writeln!(
+            output,
+            "StageCut update available: v{} → v{}. Run `{}` to update the runtime and skills.",
+            CURRENT, check.latest_version, APPLY
+        );
+    }
+}
+
+pub fn check() -> Result<Status> {
+    let latest = latest_version()?;
+    if let Some(dir) = cache_dir() {
+        if fs::create_dir_all(&dir).is_ok() {
+            let _ = Cache::write(&dir, Some(latest.clone()));
+        }
+    }
+    status(latest)
+}
+
+pub fn apply() -> Result<install::Report> {
+    let available = check()?;
+    install::apply(available)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_accepts_stable_official_redirects() {
+        assert_eq!(
+            version_from_location(&format!("{RELEASES}/tag/v1.2.3"))
+                .unwrap()
+                .to_string(),
+            "1.2.3"
+        );
+        for uri in [
+            "https://example.com/dcc-mcp/stagecut/releases/tag/v1.2.3",
+            "https://github.com/dcc-mcp/stagecut/releases/tag/v1.2.3-rc.1",
+            "https://github.com/dcc-mcp/stagecut/releases/tag/v1.2.3/../latest",
+        ] {
+            assert!(version_from_location(uri).is_err(), "{uri}");
+        }
+    }
+
+    #[test]
+    fn cache_detects_newer_version_and_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        Cache::write(dir.path(), Some("9000.0.0".into())).unwrap();
+        let mut cache = Cache::load(dir.path()).unwrap();
+        assert!(cache.fresh());
+        assert_eq!(
+            status(cache.latest.take().unwrap()).unwrap().update_command,
+            Some(APPLY)
+        );
+        cache.checked_at = 0;
+        assert!(!cache.fresh());
+        assert!(!status(CURRENT.into()).unwrap().update_available);
+    }
+}
