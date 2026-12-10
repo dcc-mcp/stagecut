@@ -51,7 +51,7 @@ stagecut render screenplay.json --json         # Writes screenplay.mp4 alongside
 stagecut render screenplay.json -o demo.webm    # VP9/Opus for an explicit PR workflow
 ```
 
-MP4 uses H.264, AAC when audio is present, and fast-start metadata for progressive playback. For chat and social uploads, author a short screenplay around 1280×720 (or 720×1280 for vertical footage) at 24–30 fps. Use a camera crop or zoom to preserve legibility of dense controls. Run `stagecut ensure-cua --yes` if the shared component needs installation through DCCMCP.
+Omit the screenplay’s render settings to use the 1280×720 canvas at 24 fps. StageCut centers footage on the canvas while preserving its proportions. MP4 uses H.264 yuv420p, AAC for audio, and fast-start metadata for progressive playback. Set explicit render dimensions for a vertical export. Use a camera crop or zoom to preserve legibility of dense controls. Run `stagecut ensure-cua --yes` if the shared component needs installation through DCCMCP.
 
 Add `--narration narration.json` to render speech and language-tagged `.srt` files. Use `edit.graphics` in the screenplay to place images or transparent Remotion frames over the recording. See [narration, subtitles, and graphics](plugins/stagecut/skills/stagecut/references/narration-and-graphics.md).
 

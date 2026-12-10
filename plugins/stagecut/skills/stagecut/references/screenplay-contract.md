@@ -39,6 +39,8 @@ Run `stagecut schema --json` for the authoritative draft 2020-12 JSON Schema.
 
 ## Key rules
 
+- Omit `render` for a 1280×720 canvas at 24 fps, with footage centered at its original aspect ratio.
+- When supplying `render`, set the canvas width. `fps` defaults to 24. Set `fit: true` to fit footage within explicit dimensions.
 - `render.width` and `render.height` must be even integers (`yuv420p` requirement).
 - `recording.events` timestamps use `source_ms` from frame 0 and full decoded frame pixel coordinates.
 - `cover.at_ms` selects the story frame encoded as frame 0 without shifting story timestamps.

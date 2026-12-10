@@ -686,12 +686,9 @@ pub fn sample_motion_curve(story: &CompiledStory, step_ms: i64) -> Vec<MotionPoi
             rotation: 0.0,
         });
         let cam = evaluate_camera(&story.camera, t as f64, story.reduced_motion);
-        let view = crate::scaling::View::from_camera(
-            story.crop,
-            cam,
-            story.output_width,
-            story.output_height,
-        );
+        let region = story.output_region;
+        let view = crate::scaling::View::from_camera(story.crop, cam, region.width, region.height)
+            .positioned_in(region);
         let pos = view.map_point(s.position[0], s.position[1]);
         out.push(MotionPoint {
             at_ms: t,

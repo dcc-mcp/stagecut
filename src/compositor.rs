@@ -83,9 +83,19 @@ impl Compositor {
 
         // 2. Evaluate camera & resample to output dimensions.
         let camera = evaluate_camera(&story.camera, story_ms, story.reduced_motion);
-        let view = View::from_camera(story.crop, camera, story.output_width, story.output_height);
-        let out = resample_bicubic(&src_work, view, story.output_width, story.output_height);
-        (out, view)
+        let region = story.output_region;
+        let view = View::from_camera(story.crop, camera, region.width, region.height);
+        let content = resample_bicubic(&src_work, view, region.width, region.height);
+        if content.dimensions() == (story.output_width, story.output_height) {
+            return (content, view);
+        }
+        let mut canvas = RgbaImage::from_pixel(
+            story.output_width,
+            story.output_height,
+            Rgba([0, 0, 0, 255]),
+        );
+        image::imageops::replace(&mut canvas, &content, region.x.into(), region.y.into());
+        (canvas, view.positioned_in(region))
     }
 
     fn compose_annotations(&self, mut out: RgbaImage, view: View, story: &CompiledStory, story_ms: f64) -> RgbaImage {

@@ -64,5 +64,5 @@ stagecut render /abs/path/screenplay.json -o /abs/path/pr-demo.webm --json
 
 Read the host guide matching your git forge:
 
-- **GitHub Pull Requests** (native upload, commit-pinned `pr-demos` media branch, or reusable `dcc-mcp/stagecut/.github/workflows/pr-demo-video.yml` Action): [GitHub PR video guide](references/github-pr-video.md)
+- **GitHub Pull Requests** (inline H.264 MP4 with `gh pr edit --attach`, or downloadable evidence): [GitHub PR video guide](references/github-pr-video.md)
 - **GitLab Merge Requests**: [GitLab MR video guide](references/gitlab-mr-video.md)

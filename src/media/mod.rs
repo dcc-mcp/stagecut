@@ -5,14 +5,16 @@ pub mod audio;
 mod narration;
 
 use std::fs;
+use std::io::Write;
 use std::os::raw::{c_int, c_void};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use image::RgbaImage;
 use serde::Serialize;
-use tempfile::Builder;
+use tempfile::{Builder, NamedTempFile};
 
+use self::narration::Narration;
 use crate::annotation::{save_png_no_overwrite, validate_png_output_path};
 use crate::compositor::Compositor;
 use crate::ffmpeg_ffi::{
@@ -34,7 +36,6 @@ use crate::media::audio::{
     AUDIO_SAMPLE_RATE,
 };
 use crate::model::CompiledStory;
-use self::narration::Narration;
 use crate::screenplay::Cover;
 
 pub const MAX_RENDER_BYTES: u64 = 100 * 1024 * 1024;
@@ -112,14 +113,8 @@ pub fn inspect_video(path: &Path) -> Result<VideoInfo> {
             }
         }
 
-        let v_idx = (ff.av_find_best_stream)(
-            fmt_ctx,
-            AVMEDIA_TYPE_VIDEO,
-            -1,
-            -1,
-            std::ptr::null_mut(),
-            0,
-        );
+        let v_idx =
+            (ff.av_find_best_stream)(fmt_ctx, AVMEDIA_TYPE_VIDEO, -1, -1, std::ptr::null_mut(), 0);
         if v_idx < 0 {
             bail!("Source has no video stream");
         }
@@ -605,7 +600,7 @@ impl VideoFormat {
                 // Roughly 1.5 Mbps at 720p/30. Keep every submitted frame for timing.
                 let bitrate = (pixels_per_second / 18).clamp(140_000, 6_000_000);
                 unsafe { codec_ctx_set_bit_rate(video_ctx, bitrate) };
-                ff.dict_set(opts, "g", &(fps * 2).to_string())?;
+                ff.dict_set(opts, "g", &(i64::from(fps) * 2).to_string())?;
                 ff.dict_set(opts, "profile", "main")?;
             }
             Self::Webm => {
@@ -633,7 +628,8 @@ pub fn available_video_formats() -> Result<Vec<&'static str>> {
     let mut formats = Vec::new();
     for format in [VideoFormat::Mp4, VideoFormat::Webm] {
         unsafe {
-            let has_encoders = !(ff.avcodec_find_encoder_by_name)(format.encoder().as_ptr()).is_null()
+            let has_encoders = !(ff.avcodec_find_encoder_by_name)(format.encoder().as_ptr())
+                .is_null()
                 && !(ff.avcodec_find_encoder_by_name)(format.audio_encoder().as_ptr()).is_null();
             if !has_encoders {
                 continue;
@@ -654,6 +650,25 @@ pub fn available_video_formats() -> Result<Vec<&'static str>> {
         }
     }
     Ok(formats)
+}
+
+fn encoded_pixel_rate(format: VideoFormat, width: u32, height: u32, fps: u32) -> Result<i64> {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 || fps == 0 {
+        bail!("Encoded video dimensions must be positive and even and fps must be positive");
+    }
+    if width > c_int::MAX as u32 / 4 || height > c_int::MAX as u32 || fps > c_int::MAX as u32 {
+        bail!("Encoded video dimensions or frame rate exceed the encoder range");
+    }
+    // OpenH264 supports H.264 Level 5.2, which allows at most 36,864 macroblocks.
+    if format == VideoFormat::Mp4
+        && u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16)) > 36_864
+    {
+        bail!("MP4 dimensions {width}x{height} exceed the H.264 Level 5.2 frame size limit. Reduce the dimensions or export WebM");
+    }
+    i64::from(width)
+        .checked_mul(i64::from(height))
+        .and_then(|pixels| pixels.checked_mul(i64::from(fps)))
+        .context("Encoded video pixel rate exceeds the encoder range")
 }
 
 /// Video encoder for MP4 (H.264/AAC) or WebM (VP9/Opus).
@@ -723,9 +738,7 @@ impl VideoEncoder {
         audio_channels: Option<i32>,
         format: VideoFormat,
     ) -> Result<Self> {
-        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 || fps == 0 {
-            bail!("Encoded video dimensions must be positive and even and fps must be positive");
-        }
+        let pixel_rate = encoded_pixel_rate(format, width, height, fps)?;
         let ff = Ffmpeg::get()?;
         let cpath = Ffmpeg::path_to_cstring(path)?;
         let threads = std::thread::available_parallelism()
@@ -778,15 +791,7 @@ impl VideoEncoder {
 
             let mut opts = std::ptr::null_mut();
             let open = format
-                .set_video_options(
-                    ff,
-                    video_ctx,
-                    &mut opts,
-                    i64::from(width) * i64::from(height) * i64::from(fps),
-                    fps,
-                    threads,
-                    profile,
-                )
+                .set_video_options(ff, video_ctx, &mut opts, pixel_rate, fps, threads, profile)
                 .and_then(|()| {
                     ff.check(
                         (ff.avcodec_open2)(video_ctx, codec, &mut opts),
@@ -933,8 +938,9 @@ impl VideoEncoder {
 
             let pb = *fmt_pb_ptr(self.fmt_ctx);
             if !pb.is_null() {
-                (ff.avio_close)(pb);
+                let close = (ff.avio_close)(pb);
                 *fmt_pb_ptr(self.fmt_ctx) = std::ptr::null_mut();
+                ff.check(close, "Close video output")?;
             }
             Ok(())
         }
@@ -1093,14 +1099,8 @@ pub(crate) fn verify_video(
         let r = (ff.avformat_find_stream_info)(fmt_ctx, std::ptr::null_mut());
         ff.check(r, "Inspect rendered video for verification")?;
 
-        let v_idx = (ff.av_find_best_stream)(
-            fmt_ctx,
-            AVMEDIA_TYPE_VIDEO,
-            -1,
-            -1,
-            std::ptr::null_mut(),
-            0,
-        );
+        let v_idx =
+            (ff.av_find_best_stream)(fmt_ctx, AVMEDIA_TYPE_VIDEO, -1, -1, std::ptr::null_mut(), 0);
         if v_idx < 0 {
             bail!("Source has no video stream");
         }
@@ -1266,7 +1266,11 @@ pub fn render_screenplay_with_narration(
         .context("Create temporary render file")?;
     let tmp_path = tmp.path().to_path_buf();
 
-    let total_frames = story.story_frames + 1;
+    let total_frames = story
+        .story_frames
+        .checked_add(1)
+        .context("Too many output frames")?;
+    let total_frames_i64 = i64::try_from(total_frames).context("Too many output frames")?;
     let ff = Ffmpeg::get()?;
 
     // Prepare optional audio (single speed-1x clip) upfront so errors fail fast.
@@ -1283,15 +1287,18 @@ pub fn render_screenplay_with_narration(
         None => Vec::new(),
     };
 
-    let audio_samples = |frames: usize| unsafe {
+    let audio_samples = |frames: i64| unsafe {
         (ff.av_rescale_q)(
-            frames as i64,
+            frames,
             AVRational::new(1, story.fps as c_int),
             AVRational::new(1, AUDIO_SAMPLE_RATE),
         )
     };
     let cover_silence_samples = audio_samples(1);
-    let story_audio_samples = (audio_samples(total_frames) - cover_silence_samples).max(1);
+    let story_audio_samples = audio_samples(total_frames_i64)
+        .checked_sub(cover_silence_samples)
+        .context("Audio duration exceeds the supported range")?
+        .max(1);
     let source_audio = match (story.audio_source_track, story.audio_source_range_ms) {
         (Some(track), Some((start, end))) => Some(extract_filtered_audio_f32(
             &story.source_path,
@@ -1360,23 +1367,7 @@ pub fn render_screenplay_with_narration(
         format,
     )?;
 
-    let mut published_subtitles = Vec::new();
-    let publish = (|| -> Result<()> {
-        for (file, path) in subtitle_files {
-            file.persist_noclobber(&path)
-                .map_err(|e| anyhow!("Publish subtitle {}: {}", path.display(), e.error))?;
-            published_subtitles.push(path);
-        }
-        tmp.persist_noclobber(output_path)
-            .map_err(|e| anyhow!("Publish verified output: {}", e.error))?;
-        Ok(())
-    })();
-    if let Err(error) = publish {
-        for path in published_subtitles {
-            let _ = fs::remove_file(path);
-        }
-        return Err(error);
-    }
+    let published_subtitles = publish_video_with_sidecars(tmp, output_path, subtitle_files)?;
 
     Ok(RenderReport {
         audio_streams: verified.audio_streams,
@@ -1398,6 +1389,94 @@ pub fn render_screenplay_with_narration(
             .map(|path| path.to_string_lossy().into_owned())
             .collect(),
     })
+}
+
+pub(crate) fn publish_capture(
+    video: NamedTempFile,
+    output: &Path,
+    metadata_path: PathBuf,
+    metadata: &impl Serialize,
+) -> Result<()> {
+    let mut sidecar = Builder::new()
+        .prefix(".stagecut-")
+        .tempfile_in(
+            video
+                .path()
+                .parent()
+                .context("Find capture staging directory")?,
+        )
+        .context("Stage capture metadata")?;
+    serde_json::to_writer_pretty(&mut sidecar, metadata).context("Write capture metadata")?;
+    sidecar
+        .write_all(b"\n")
+        .context("Finish capture metadata")?;
+    publish_video_with_sidecars(video, output, [(sidecar, metadata_path)])?;
+    Ok(())
+}
+
+// Publish the video last. If another writer wins either path, keep its output
+// and remove only sidecars already published by this invocation.
+fn publish_video_with_sidecars(
+    video: NamedTempFile,
+    output: &Path,
+    sidecars: impl IntoIterator<Item = (NamedTempFile, PathBuf)>,
+) -> Result<Vec<PathBuf>> {
+    let mut published = Vec::new();
+    let result = (|| -> Result<()> {
+        for (file, path) in sidecars {
+            file.persist_noclobber(&path)
+                .map_err(|e| anyhow!("Publish sidecar {}: {}", path.display(), e.error))?;
+            published.push(path);
+        }
+        video
+            .persist_noclobber(output)
+            .map_err(|e| anyhow!("Publish verified output {}: {}", output.display(), e.error))?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        for path in published {
+            if let Err(cleanup) = fs::remove_file(&path) {
+                return Err(
+                    error.context(format!("Could not roll back {}: {cleanup}", path.display()))
+                );
+            }
+        }
+        return Err(error);
+    }
+    Ok(published)
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn encoder_rejects_oversized_inputs_before_ffmpeg() {
+        let too_large = encoded_pixel_rate(VideoFormat::Mp4, 5120, 2880, 30).unwrap_err();
+        assert!(too_large.to_string().contains("5120x2880"));
+        assert!(encoded_pixel_rate(VideoFormat::Mp4, 3840, 2160, 30).is_ok());
+        assert!(encoded_pixel_rate(VideoFormat::Webm, 5120, 2880, 30).is_ok());
+        assert!(encoded_pixel_rate(VideoFormat::Webm, 536_870_910, 2_147_483_646, 30).is_err());
+    }
+
+    #[test]
+    fn capture_sidecars_do_not_leave_partial_outputs_on_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("capture.mp4");
+        let meta = dir.path().join("capture.json");
+        fs::write(&meta, "keep metadata").unwrap();
+        let video = NamedTempFile::new_in(dir.path()).unwrap();
+        assert!(publish_capture(video, &output, meta.clone(), &42).is_err());
+        assert!(!output.exists());
+        assert_eq!(fs::read_to_string(&meta).unwrap(), "keep metadata");
+
+        fs::remove_file(&meta).unwrap();
+        fs::write(&output, "keep video").unwrap();
+        let video = NamedTempFile::new_in(dir.path()).unwrap();
+        assert!(publish_capture(video, &output, meta.clone(), &42).is_err());
+        assert!(!meta.exists());
+        assert_eq!(fs::read_to_string(&output).unwrap(), "keep video");
+    }
 }
 
 /// Render a single composed PNG frame at `at_ms` (`stagecut frame`).

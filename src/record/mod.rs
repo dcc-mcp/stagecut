@@ -3,15 +3,14 @@
 
 pub mod system_audio;
 
-#[cfg(windows)]
-mod windows;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+mod windows;
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -24,8 +23,8 @@ use serde::Serialize;
 use tempfile::Builder;
 
 use crate::annotation::{save_png_no_overwrite, validate_png_output_path};
-use crate::media::{verify_video, EncodeProfile, VideoEncoder, VideoFormat};
-use crate::screenplay::{Dimensions, MAX_FPS};
+use crate::media::{publish_capture, verify_video, EncodeProfile, VideoEncoder, VideoFormat};
+use crate::screenplay::{Dimensions, DEFAULT_FPS, MAX_FPS};
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -201,7 +200,7 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
         .unwrap_or_else(|| Path::new("recording.mp4"));
     let format = VideoFormat::from_output(output)?;
 
-    let fps = req.fps.unwrap_or(30);
+    let fps = req.fps.unwrap_or(DEFAULT_FPS);
     if fps == 0 || fps > MAX_FPS {
         bail!("Capture requires frames and fps in 1..240");
     }
@@ -297,9 +296,7 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
         let next_tick = frame_period.mul_f64(encoded_frames as f64);
         if let Some(sleep_dur) = next_tick.checked_sub(rec_start.elapsed()) {
             let cap_sleep = if let Some(limit) = max_duration {
-                limit
-                    .saturating_sub(rec_start.elapsed())
-                    .min(sleep_dur)
+                limit.saturating_sub(rec_start.elapsed()).min(sleep_dur)
             } else {
                 sleep_dur
             };
@@ -370,20 +367,9 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
         },
     };
 
-    tmp_video
-        .persist_noclobber(output)
-        .map_err(|e| anyhow!("Save recording without overwriting: {}", e.error))?;
-
-    let meta_json = serde_json::to_string_pretty(&report)? + "\n";
-    let mut mf = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&meta_path)
-        .context("Save recording metadata without overwriting")?;
-    mf.write_all(meta_json.as_bytes())
-        .context("Save recording metadata without overwriting")?;
-
-    Ok(serde_json::to_value(report)?)
+    let report = serde_json::to_value(report)?;
+    publish_capture(tmp_video, output, meta_path, &report)?;
+    Ok(report)
 }
 
 fn resolve_target(screen: &Option<String>, window: &Option<String>) -> Result<CaptureTarget> {

@@ -6,7 +6,7 @@ use std::ffi::CString;
 use std::os::raw::{c_int, c_void};
 use std::path::Path;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 
 use crate::ffmpeg_ffi::{
     codec_ctx_ch_layout, codec_ctx_flags, codec_ctx_frame_size, codec_ctx_sample_fmt,
@@ -28,6 +28,20 @@ use super::VideoFormat;
 pub const AUDIO_SAMPLE_RATE: i32 = 48_000;
 pub const OPUS_SAMPLE_RATE: i32 = AUDIO_SAMPLE_RATE;
 const AUDIO_TIMESTAMP_TOLERANCE_SAMPLES: i64 = 48;
+
+const MAX_PCM_BUFFER_BYTES: usize = 256 * 1024 * 1024;
+
+pub(super) fn pcm_buffer(samples: i64, channels: i32) -> Result<(Vec<f32>, usize)> {
+    let len = usize::try_from(samples)
+        .ok()
+        .and_then(|samples| samples.checked_mul(channels as usize))
+        .filter(|&len| len <= MAX_PCM_BUFFER_BYTES / std::mem::size_of::<f32>())
+        .context("Audio exceeds the 256 MiB PCM buffer limit. Shorten or split the audio edit")?;
+    let mut pcm = Vec::new();
+    pcm.try_reserve_exact(len)
+        .context("Reserve PCM audio buffer")?;
+    Ok((pcm, len))
+}
 
 pub struct SourceAudioDecoder {
     fmt_ctx: *mut c_void,
@@ -311,7 +325,7 @@ pub fn extract_filtered_audio_f32(
 
         let mut decoded_frames = 0usize;
         let mut has_overlap = false;
-        let mut pcm: Vec<f32> = Vec::with_capacity((target_samples as usize) * (channels as usize));
+        let (mut pcm, expected_len) = pcm_buffer(target_samples, channels)?;
 
         // Decode packets and feed frames into filter graph.
         loop {
@@ -383,7 +397,6 @@ pub fn extract_filtered_audio_f32(
 
         drain_filter_sink(ff, sink_ctx, filt_frame, channels, &mut pcm)?;
 
-        let expected_len = (target_samples as usize) * (channels as usize);
         if pcm.len() < expected_len {
             pcm.resize(expected_len, 0.0);
         } else if pcm.len() > expected_len {

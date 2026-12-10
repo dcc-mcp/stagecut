@@ -16,7 +16,7 @@ use stagecut::media::{
 use stagecut::model::CompiledStory;
 use stagecut::motion::sample_motion_curve;
 use stagecut::record::{run_record, run_screenshot, CursorMode, RecordRequest, ScreenshotRequest};
-use stagecut::screenplay::{load_screenplay, screenplay_schema};
+use stagecut::screenplay::{load_screenplay, screenplay_schema, DEFAULT_FPS};
 
 const VERSION_STRING: &str = env!("CARGO_PKG_VERSION");
 
@@ -130,7 +130,7 @@ enum Command {
         /// Destination .mp4 for sharing or .webm for PR workflows
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
-        #[arg(long, default_value_t = 30)]
+        #[arg(long, default_value_t = DEFAULT_FPS)]
         fps: u32,
     },
 

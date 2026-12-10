@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use image::imageops::{overlay, resize, FilterType};
-use image::RgbaImage;
+use image::{DynamicImage, RgbaImage};
 
 use crate::scaling::Crop;
 use crate::screenplay::{Graphic, GraphicSource, MAX_FPS};
@@ -150,16 +150,7 @@ impl<'a> Graphics<'a> {
                 let pixels = image::open(path)
                     .with_context(|| format!("Decode graphic {}", path.display()))?
                     .into_rgba8();
-                let pixels = if pixels.dimensions() == (layer.rect.width, layer.rect.height) {
-                    pixels
-                } else {
-                    resize(
-                        &pixels,
-                        layer.rect.width,
-                        layer.rect.height,
-                        FilterType::Triangle,
-                    )
-                };
+                let pixels = resize_graphic(pixels, layer.rect.width, layer.rect.height);
                 *cached = Some((index, pixels));
             }
             if let Some((_, pixels)) = cached {
@@ -167,5 +158,47 @@ impl<'a> Graphics<'a> {
             }
         }
         Ok(())
+    }
+}
+
+fn resize_graphic(pixels: RgbaImage, width: u32, height: u32) -> RgbaImage {
+    if pixels.dimensions() == (width, height) {
+        return pixels;
+    }
+    if pixels.pixels().all(|pixel| pixel[3] == 255) {
+        return resize(&pixels, width, height, FilterType::Triangle);
+    }
+
+    // Filter premultiplied colors so transparent pixels cannot tint the edge.
+    let mut premultiplied = DynamicImage::ImageRgba8(pixels).into_rgba32f();
+    for pixel in premultiplied.pixels_mut() {
+        let alpha = pixel[3];
+        for color in &mut pixel.0[..3] {
+            *color *= alpha;
+        }
+    }
+    let mut resized = resize(&premultiplied, width, height, FilterType::Triangle);
+    for pixel in resized.pixels_mut() {
+        let alpha = pixel[3];
+        if alpha > 0.0 {
+            for color in &mut pixel.0[..3] {
+                *color /= alpha;
+            }
+        }
+    }
+    DynamicImage::ImageRgba32F(resized).into_rgba8()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    #[test]
+    fn resizing_transparency_keeps_the_color_of_the_opaque_edge() {
+        let mut input = RgbaImage::new(2, 1);
+        input.put_pixel(0, 0, Rgba([255, 0, 0, 255]));
+        let scaled = resize_graphic(input, 1, 1);
+        assert_eq!(*scaled.get_pixel(0, 0), Rgba([255, 0, 0, 128]));
     }
 }

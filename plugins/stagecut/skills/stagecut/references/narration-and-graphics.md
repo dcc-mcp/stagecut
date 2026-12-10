@@ -44,7 +44,7 @@ languages, and recordings. Subtitle-only cues can omit `audio`.
   voice model and its matching config file. A multi-speaker model can use
   `speaker` with a numeric ID. [Piper CLI](https://github.com/OHF-Voice/piper1-gpl/blob/main/docs/CLI.md)
 - Supply translations in `subtitles` using language tags. StageCut writes UTF-8
-  files such as `demo.en.srt` and `demo.zh-cn.srt`, with timing shifted past the
+  files such as `demo.mp4.en.srt` and `demo.mp4.zh-cn.srt`, with timing shifted past the
   initial cover frame. Upload the SRT with the video on platforms that accept
   subtitle files. For a chat video that carries captions in its pixels, render
   the selected language in a transparent graphic with a font that supports it.

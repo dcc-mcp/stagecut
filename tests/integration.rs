@@ -417,15 +417,54 @@ fn e2e_share_with_graphics_recorded_dialogue_and_subtitles() {
     assert_eq!(report["frames"], 25);
     assert_eq!(report["subtitles"].as_array().unwrap().len(), 3);
     assert!(root.join(video).is_file());
-    let chinese = fs::read_to_string(root.join("demo.zh-cn.srt")).unwrap();
+    let chinese_track = root.join(format!("{video}.zh-cn.srt"));
+    let chinese = fs::read_to_string(&chinese_track).unwrap();
     assert_eq!(chinese, "1\n00:00:00,142 --> 00:00:00,742\n\u{51c6}\u{5907}\n\n");
+
+    if mp4 {
+        let second = root.join("demo.webm");
+        let report = stagecut::media::render_screenplay_with_narration(&story, &second, Some(&narration)).unwrap();
+        assert_eq!(report.codec, "vp9");
+        assert_eq!(fs::read_to_string(&chinese_track).unwrap(), chinese);
+        assert_eq!(fs::read_to_string(root.join("demo.webm.zh-cn.srt")).unwrap(), chinese);
+    }
 
     // An existing subtitle must prevent a second render from replacing it or publishing a video.
     let retry = root.join("retry.webm");
-    fs::write(root.join("retry.en.srt"), "keep").unwrap();
+    fs::write(root.join("retry.webm.en.srt"), "keep").unwrap();
     let result = stagecut::media::render_screenplay_with_narration(&story, &retry, Some(&narration));
     assert!(result.is_err());
     assert!(!retry.exists());
-    assert!(!root.join("retry.ar.srt").exists());
-    assert_eq!(fs::read_to_string(root.join("retry.en.srt")).unwrap(), "keep");
+    assert!(!root.join("retry.webm.ar.srt").exists());
+    assert_eq!(fs::read_to_string(root.join("retry.webm.en.srt")).unwrap(), "keep");
+}
+
+#[test]
+fn omitted_render_uses_720p_24fps_and_preserves_source_aspect_ratio() {
+    use stagecut::compositor::Compositor;
+    use stagecut::media::VideoInfo;
+
+    let settings: Screenplay = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "recording": {"path": "source.webm"},
+        "edit": {
+            "clips": [{"start_ms": 0, "end_ms": 1000}],
+            "cover": {"at_ms": 0}
+        }
+    })).unwrap();
+    let info = VideoInfo {
+        width: 240, height: 240, duration_ms: 1000.0, codec: "vp9".into(),
+        pixel_format: "yuv420p".into(), fps: 24.0, audio_streams: 0,
+    };
+    let story = CompiledStory::compile(&settings, Path::new("screenplay.json"), &info).unwrap();
+    assert_eq!(story.output_width, 1280);
+    assert_eq!(story.output_height, 720);
+    assert_eq!(story.fps, 24);
+
+    let red = Rgba([255, 0, 0, 255]);
+    let frame = Compositor::new(&story).compose_frame(&story, &RgbaImage::from_pixel(240, 240, red), 0.0);
+    assert_eq!(*frame.get_pixel(279, 360), Rgba([0, 0, 0, 255]));
+    assert_eq!(*frame.get_pixel(280, 360), red);
+    assert_eq!(*frame.get_pixel(999, 360), red);
+    assert_eq!(*frame.get_pixel(1000, 360), Rgba([0, 0, 0, 255]));
 }

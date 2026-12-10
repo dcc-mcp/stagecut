@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use tempfile::NamedTempFile;
 
-use super::audio::{extract_filtered_audio_f32, AUDIO_SAMPLE_RATE};
+use super::audio::{extract_filtered_audio_f32, pcm_buffer, AUDIO_SAMPLE_RATE};
 
 const SAMPLES_PER_MS: i64 = AUDIO_SAMPLE_RATE as i64 / 1000;
 
@@ -149,15 +149,19 @@ impl Narration {
             }));
         }
 
+        let (mut mixed, len) = pcm_buffer(story_samples, 2)?;
+        mixed.resize(len, 0.0);
         let scratch = tempfile::tempdir().context("Create narration staging directory")?;
-        let mut mixed = vec![0.0; story_samples as usize * 2];
         if let Some((pcm, channels)) = source {
             add_stereo(&mut mixed, &pcm, channels, self.source_audio_gain);
         }
         for (index, cue) in self.cues.iter().enumerate() {
             let Some(voice) = &cue.audio else { continue };
-            let start = (cue.start_ms * SAMPLES_PER_MS).min(story_samples);
-            let end = (cue.end_ms * SAMPLES_PER_MS).min(story_samples);
+            let start = cue
+                .start_ms
+                .saturating_mul(SAMPLES_PER_MS)
+                .min(story_samples);
+            let end = cue.end_ms.saturating_mul(SAMPLES_PER_MS).min(story_samples);
             let count = end - start;
             if count == 0 {
                 continue;
@@ -207,8 +211,8 @@ impl Narration {
                 *count += 1;
                 body.push_str(&format!(
                     "{count}\n{} --> {}\n",
-                    srt_time(cue.start_ms + cover_ms),
-                    srt_time(end + cover_ms)
+                    srt_time(cue.start_ms.saturating_add(cover_ms)),
+                    srt_time(end.saturating_add(cover_ms))
                 ));
                 for line in text.trim().lines().filter(|line| !line.trim().is_empty()) {
                     body.push_str(line);
@@ -220,7 +224,9 @@ impl Narration {
         tracks
             .into_iter()
             .map(|(lang, (_, body))| {
-                let path = output.with_extension(format!("{lang}.srt"));
+                let mut path = output.as_os_str().to_os_string();
+                path.push(format!(".{lang}.srt"));
+                let path = PathBuf::from(path);
                 if path.exists() {
                     bail!("Subtitle output already exists: {}", path.display());
                 }
@@ -339,4 +345,30 @@ fn synthesize(mut command: Command, engine: &str, audio: &Path) -> Result<()> {
         bail!("{engine} produced no audio");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_narration_is_rejected_before_loading_voice_assets() {
+        let plan = Narration {
+            version: 1,
+            source_audio_gain: 1.0,
+            root: PathBuf::new(),
+            cues: vec![Cue {
+                start_ms: 0,
+                end_ms: 1000,
+                audio: Some(Voice::Recorded {
+                    path: PathBuf::from("unused.wav"),
+                    offset_ms: 0,
+                }),
+                gain: 1.0,
+                subtitles: BTreeMap::new(),
+            }],
+        };
+        let error = plan.mix_audio(None, i64::MAX).unwrap_err();
+        assert!(error.to_string().contains("PCM buffer limit"));
+    }
 }

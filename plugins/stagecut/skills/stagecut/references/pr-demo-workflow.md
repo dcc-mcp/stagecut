@@ -53,5 +53,5 @@ pushes commit-pinned media to the `pr-demos` branch, and posts/updates an idempo
 
 ### Option B: Direct PR attachment via GitHub / GitLab
 
-- **GitHub**: Upload `pr-demo.webm` directly in the PR description/comment editor, OR push `cover.png` + `pr-demo.webm` to a dedicated `pr-demos` branch and embed commit-pinned `blob/<sha>/...?raw=true` links (never mutable branch links).
+- **GitHub**. For an inline player, render a compact H.264 MP4 and upload it with `gh pr edit --attach` or the PR editor. Keep the resulting attachment URL alone in a paragraph. Commit-pinned media links provide downloads. [GitHub CLI attachment guide](https://docs.github.com/en/github-cli/github-cli/attaching-files-with-github-cli)
 - **GitLab**: Upload via GitLab's project uploads API (`POST /projects/:id/uploads`) or commit-pinned media branch and embed the returned Markdown link in the MR description.

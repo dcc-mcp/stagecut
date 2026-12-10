@@ -31,7 +31,7 @@ compact H.264 MP4 for chat and social sharing, VP9 WebM for PR demos, and annota
 | Situation | Format | Commands |
 | --- | --- | --- |
 | Static UI state, layout tweak, or Before / After comparison | Annotated PNG screenshot | `stagecut screenshot` → `stagecut annotate` |
-| Interactive web, desktop or DCC walkthrough | H.264 MP4 (24–30 fps for sharing) | DCC-CUA + `stagecut record` → `frame` → `render` |
+| Interactive web, desktop or DCC walkthrough | H.264 yuv420p MP4 (1280×720 at 24 fps by default) | DCC-CUA + `stagecut record` → `frame` → `render` |
 | PR/MR video | VP9 WebM (10–30 s) | `stagecut render screenplay.json -o pr-demo.webm` |
 | DCC-MCP scene edit, viewport modeling, rigging, or shader showcase | DCC showcase video or side-by-side PNG | `dccmcp` + scoped DCC-CUA + `stagecut record --window <HWND>` → `render` |
 

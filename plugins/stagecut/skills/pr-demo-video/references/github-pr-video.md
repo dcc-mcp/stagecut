@@ -1,6 +1,39 @@
 # Sharing PR Demo Videos on GitHub
 
-## Option 1: Reusable GitHub Actions workflow (automated per PR)
+## Put a playable video in the PR
+
+Render and visually verify the demo with StageCut. Use H.264 MP4 for broad
+browser playback support. Keep the file under 10 MB for GitHub repositories
+on the free plan. [GitHub attachment requirements](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/attaching-files)
+
+Use GitHub CLI with push access to the repository. Check that
+`gh pr edit --help` lists `--attach`, then append the video to the existing PR body.
+
+```bash
+gh pr edit PR_NUMBER --repo OWNER/REPO --attach ./stagecut-demo.mp4
+```
+
+To place the player in a specific section, preserve the current PR body in
+`pr-body.md` and add `![](./stagecut-demo.mp4)` by itself in a paragraph.
+Keep the video beside the Markdown file or use matching absolute local paths.
+
+```bash
+gh pr edit PR_NUMBER --repo OWNER/REPO --body-file ./pr-body.md --attach ./stagecut-demo.mp4
+```
+
+GitHub CLI uploads the attachment and replaces the placeholder with the
+hosted URL. Leave this URL alone in its paragraph so GitHub renders a player.
+Confirm the published description contains the attachment. Verify it renders as
+a player on the PR, using the authorized application route if a browser is
+needed. A video URL to a file committed on a media branch provides a download
+link. [GitHub CLI attachment documentation](https://docs.github.com/en/github-cli/github-cli/attaching-files-with-github-cli)
+
+If the installed CLI lacks `--attach`, use GitHub's PR editor attachment control
+through the authorized browser route. When native upload is unavailable, link
+the verified VP9 WebM and cover as downloadable evidence and report that the PR
+uses a download link.
+
+## Reusable workflow for downloadable evidence
 
 Add a thin workflow in your repository that calls StageCut's reusable PR demo workflow:
 
@@ -31,10 +64,10 @@ The workflow:
 3. Uploads both as GitHub Actions artifacts.
 4. Optionally pushes commit-pinned assets to `pr-demos` and upserts an idempotent PR comment marked with `<!-- stagecut-pr-demo -->`.
 
-## Option 2: Direct PR comment or description
+## Media branch links
 
-- When editing a PR in the browser, drag-and-drop `pr-demo.webm` (or `annotated.png`) directly into the Markdown box so GitHub hosts the attachment natively.
-- When updating via `gh pr edit` / `gh pr comment` and a dedicated media branch is permitted, commit `cover.png` and `pr-demo.webm` to `pr-demos` and link them with **immutable commit SHA URLs**:
-  - Image preview: `https://github.com/<owner>/<repo>/blob/<sha>/pr-<n>/cover.png?raw=true`
-  - Video download/playback: `https://github.com/<owner>/<repo>/raw/<sha>/pr-<n>/pr-demo.webm`
-- Never commit large binary video artifacts onto the PR source branch itself.
+Keep videos out of the PR source branch. A dedicated `pr-demos` media branch
+can store `cover.png` and `pr-demo.webm`. Use immutable commit links in the PR.
+
+- Cover image `https://github.com/OWNER/REPO/blob/MEDIA_SHA/pr-N/cover.png?raw=true`
+- Video download `https://github.com/OWNER/REPO/raw/MEDIA_SHA/pr-N/pr-demo.webm`
