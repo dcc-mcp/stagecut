@@ -218,7 +218,7 @@ fn load_and_compile(screenplay_path: &PathBuf) -> Result<CompiledStory> {
     CompiledStory::compile(&sp, screenplay_path, &info)
 }
 
-fn run(cli: Cli, cached_update: Option<update::Status>) -> Result<()> {
+fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
     let compact = cli.json;
     match cli.command {
         Command::Schema => {
@@ -242,7 +242,7 @@ fn run(cli: Cli, cached_update: Option<update::Status>) -> Result<()> {
                 system_fonts_required: false,
                 version: env!("CARGO_PKG_VERSION"),
                 video_formats: available_video_formats()?,
-                update: cached_update,
+                update: cached_update.cloned(),
             };
             emit_json(&report, compact)?;
         }
@@ -381,9 +381,16 @@ fn main() -> ExitCode {
     } else {
         update::cached_status()
     };
-    update::report_notice(cached_update.as_ref(), json_err);
-    match run(cli, cached_update) {
-        Ok(()) => ExitCode::SUCCESS,
+    if !json_err {
+        update::report_notice(cached_update.as_ref(), false);
+    }
+    match run(cli, cached_update.as_ref()) {
+        Ok(()) => {
+            if json_err {
+                update::report_notice(cached_update.as_ref(), true);
+            }
+            ExitCode::SUCCESS
+        }
         Err(err) => {
             let msg = format!("{err:#}");
             if json_err {

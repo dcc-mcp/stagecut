@@ -109,6 +109,11 @@ fn unpack_zip(archive: &Path, dir: &Path) -> Result<()> {
         }
         if !entry.is_dir() {
             extract_file(dir, &path, &mut entry, &mut left)?;
+            #[cfg(unix)]
+            if let Some(mode) = entry.unix_mode() {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(dir.join(&path), fs::Permissions::from_mode(mode & 0o777))?;
+            }
         }
     }
     Ok(())

@@ -23,7 +23,7 @@ struct Cache {
     latest: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Status {
     current_version: &'static str,
     latest_version: String,
