@@ -12,6 +12,14 @@ use crate::screenplay::{
     TypingDisplay, Watermark, WatermarkPosition, MAX_ZOOM,
 };
 
+/// Dedicated non-overlapping strip height reserved for `edit.chapters` so the
+/// segmented chapter bar never covers the application's UI or viewport.
+pub fn chapter_bar_band_height(output_height: u32) -> u32 {
+    let scale_ui = (output_height as f32 / 540.0).clamp(0.6, 2.0);
+    let band = (29.0 * scale_ui).round() as u32;
+    band.min(output_height / 5).max(22)
+}
+
 #[derive(Debug, Clone)]
 pub struct ClipSegment {
     pub source_start_ms: i64,
@@ -211,14 +219,30 @@ impl CompiledStory {
             }
         };
 
-        // Render dimensions
+        // Render dimensions — when `edit.chapters` is requested, reserve a dedicated
+        // non-overlapping top or bottom strip so the chapter bar never covers the software UI.
         let (output_width, output_height) =
             resolve_render_dimensions(crop.width, crop.height, &screenplay.render)?;
-        let output_region = if screenplay.render.fit {
-            fitted_region(crop, output_width, output_height)
+        let has_chapters = !screenplay.edit.chapters.is_empty();
+        let chapter_band_h = if has_chapters {
+            chapter_bar_band_height(output_height)
         } else {
-            Crop { x: 0, y: 0, width: output_width, height: output_height }
+            0
         };
+        let avail_h = output_height.saturating_sub(chapter_band_h).max(2);
+        let y_offset = if has_chapters
+            && screenplay.edit.style.chapter_bar_position == ChapterBarPosition::Top
+        {
+            chapter_band_h
+        } else {
+            0
+        };
+        let mut output_region = if screenplay.render.fit || has_chapters {
+            fitted_region(crop, output_width, avail_h)
+        } else {
+            Crop { x: 0, y: 0, width: output_width, height: avail_h }
+        };
+        output_region.y = output_region.y.saturating_add(y_offset);
         let fps = screenplay.render.fps;
 
         // Style validation

@@ -90,10 +90,15 @@ impl Compositor {
         if content.dimensions() == (story.output_width, story.output_height) {
             return (content, view);
         }
+        let bg_pixel = if story.chapters.is_empty() {
+            Rgba([0, 0, 0, 255])
+        } else {
+            Rgba([13, 16, 22, 255])
+        };
         let mut canvas = RgbaImage::from_pixel(
             story.output_width,
             story.output_height,
-            Rgba([0, 0, 0, 255]),
+            bg_pixel,
         );
         image::imageops::replace(&mut canvas, &content, region.x.into(), region.y.into());
         (canvas, view.positioned_in(region))
@@ -663,39 +668,31 @@ fn draw_chapter_bar(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64, s
     let total_ms = story.story_duration_ms.max(1.0);
     let iw = img.width();
     let ih = img.height();
+    let band_h = crate::model::chapter_bar_band_height(ih).min(ih);
 
-    // Subtle borderless edge scrim so chapter labels stay tack-sharp even over
-    // dense top application menus (e.g. Blender/Maya menu bars) without a boxed card.
-    let scrim_h = (38.0 * scale_ui).round().clamp(26.0, ih as f32 * 0.25) as u32;
-    if is_top {
-        let solid_h = (26.0 * scale_ui).round().min(scrim_h as f32) as u32;
-        for y in 0..scrim_h.min(ih) {
-            let alpha = if y < solid_h {
-                0.86
-            } else {
-                let t = 1.0 - ((y - solid_h) as f64 / (scrim_h.saturating_sub(solid_h).max(1) as f64));
-                0.86 * t * t
-            };
-            if alpha > 0.002 {
-                for x in 0..iw {
-                    blend_pixel(img, x, y, 11, 14, 19, alpha);
-                }
-            }
-        }
+    // Fill the dedicated reserved studio header/footer strip outside `story.output_region`
+    // so zero pixels of the software screen are ever covered, separated by a crisp 1px rule.
+    let (band_y0, sep_y) = if is_top {
+        (0u32, band_h.saturating_sub(1))
     } else {
-        let scrim_y0 = ih.saturating_sub(scrim_h);
-        for y in scrim_y0..ih {
-            let t = (y - scrim_y0) as f64 / (scrim_h.max(1) as f64);
-            let alpha = 0.68 * t * t;
-            if alpha > 0.002 {
-                for x in 0..iw {
-                    blend_pixel(img, x, y, 11, 14, 19, alpha);
-                }
-            }
+        let y0 = ih.saturating_sub(band_h);
+        (y0, y0)
+    };
+    for y in band_y0..(band_y0 + band_h).min(ih) {
+        for x in 0..iw {
+            img.put_pixel(x, y, Rgba([13, 16, 22, 255]));
+        }
+    }
+    if sep_y < ih {
+        for x in 0..iw {
+            blend_pixel(img, x, sep_y, 255, 255, 255, 0.11);
         }
     }
 
-    let margin_x = 18.0 * scale_ui;
+    // Align the chapter bar horizontally with the fitted software frame below/above it.
+    let region = story.output_region;
+    let left_edge = (region.x as f32).max(16.0 * scale_ui);
+    let right_edge = ((region.x + region.width) as f32).min(iw as f32 - 16.0 * scale_ui);
     let [ar, ag, ab] = story.accent_rgb;
 
     // Active chapter lookup (fall back to nearest prior chapter if in a gap)
@@ -706,8 +703,8 @@ fn draw_chapter_bar(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64, s
         }
     }
 
-    // Quiet right-aligned micro timecode beside the hairline track
-    let micro_font = (10.5 * scale_ui).clamp(9.5, 16.0);
+    // Quiet right-aligned micro timecode beside the segmented chapter labels
+    let micro_font = (10.5 * scale_ui).clamp(9.0, 16.0);
     let cur_s = (story_ms.clamp(0.0, total_ms) / 1000.0).floor() as u64;
     let tot_s = (total_ms / 1000.0).round() as u64;
     let time_str = format!(
@@ -718,20 +715,21 @@ fn draw_chapter_bar(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64, s
         tot_s % 60
     );
     let time_w = measure_text_width(&time_str, micro_font);
-    let time_x = (iw as f32 - margin_x - time_w).max(margin_x + 80.0);
+    let time_x = (right_edge - time_w).max(left_edge + 80.0);
 
-    let bar_x = margin_x;
-    let bar_w = (time_x - 12.0 * scale_ui - bar_x).max(60.0);
+    let bar_x = left_edge;
+    let bar_w = (time_x - 14.0 * scale_ui - bar_x).max(60.0);
     let base_bar_h = (3.0 * scale_ui).clamp(2.5, 5.0);
-    let active_bar_h = (4.2 * scale_ui).clamp(3.5, 6.5);
+    let active_bar_h = (4.0 * scale_ui).clamp(3.2, 6.0);
+    let band_top = band_y0 as f32;
+    let band_hf = band_h as f32;
     let (base_bar_y, label_cy) = if is_top {
-        let by = 6.5 * scale_ui;
-        let ly = by + active_bar_h + 9.5 * scale_ui;
+        let by = band_top + (band_hf * 0.22).max(4.0);
+        let ly = band_top + band_hf * 0.67;
         (by, ly)
     } else {
-        let margin_b = 7.5 * scale_ui;
-        let by = (ih as f32 - margin_b - base_bar_h).max(4.0);
-        let ly = (by - 10.5 * scale_ui).max(8.0);
+        let ly = band_top + band_hf * 0.36;
+        let by = band_top + band_hf - base_bar_h - (band_hf * 0.16).max(4.0);
         (by, ly)
     };
 

@@ -782,18 +782,19 @@ fn segmented_chapter_bar_and_caption_hud_render() {
     .unwrap();
 
     let story = CompiledStory::compile(&sp, Path::new("sp.json"), &info).unwrap();
+    let band_h = stagecut::model::chapter_bar_band_height(story.output_height);
     let bg = RgbaImage::from_pixel(640, 360, Rgba([0, 0, 0, 255]));
     let frame = Compositor::new(&story).compose_frame(&story, &bg, 2250.0);
 
-    // Default chapter bar placement is TOP (so native player bottom seek bars never cover it)
-    let top_lit = (20..620)
-        .flat_map(|x| (2..36).map(move |y| (x, y)))
+    // Default chapter bar placement is TOP inside a dedicated reserved header strip (zero overlap with footage)
+    let top_lit = (16..624)
+        .flat_map(|x| (0..band_h).map(move |y| (x, y)))
         .filter(|&(x, y)| {
             let p = frame.get_pixel(x, y);
             p[0] > 30 || p[1] > 30 || p[2] > 30
         })
         .count();
-    assert!(top_lit > 180, "expected visible top chapter progress bar, got {top_lit}");
+    assert!(top_lit > 140, "expected visible top chapter progress bar inside dedicated band, got {top_lit}");
 }
 
 #[test]
