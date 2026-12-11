@@ -640,13 +640,13 @@ fn draw_chapter_bar(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64, s
         return;
     }
     let total_ms = story.story_duration_ms.max(1.0);
-    let margin_x = 24.0 * scale_ui;
-    let margin_b = 14.0 * scale_ui;
-    let dock_h = 48.0 * scale_ui;
-    let dock_w = (img.width() as f32 - margin_x * 2.0).max(160.0);
+    let margin_x = 20.0 * scale_ui;
+    let margin_b = 12.0 * scale_ui;
+    let dock_h = 50.0 * scale_ui;
+    let dock_w = (img.width() as f32 - margin_x * 2.0).max(180.0);
     let dock_x = margin_x;
     let dock_y = (img.height() as f32 - dock_h - margin_b).max(4.0);
-    let pad_x = 16.0 * scale_ui;
+    let pad_x = 14.0 * scale_ui;
 
     let [ar, ag, ab] = story.accent_rgb;
 
@@ -654,10 +654,10 @@ fn draw_chapter_bar(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64, s
     if let Some(dock_path) = rounded_rect_path(dock_x, dock_y, dock_w, dock_h, 12.0 * scale_ui) {
         let mut bg = Paint::default();
         bg.anti_alias = true;
-        bg.set_color_rgba8(14, 17, 23, 214);
+        bg.set_color_rgba8(14, 17, 23, 218);
         let mut border = Paint::default();
         border.anti_alias = true;
-        border.set_color_rgba8(255, 255, 255, 36);
+        border.set_color_rgba8(255, 255, 255, 38);
         let mut stroke = Stroke::default();
         stroke.width = 1.0;
         paint_on_image(img, |pm| {
@@ -673,26 +673,9 @@ fn draw_chapter_bar(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64, s
             active_idx = idx;
         }
     }
-    let active_ch = &chapters[active_idx];
 
-    // Top row: accent dot + "03/08  Chapter Title" on left, "00:09 / 00:24" on right
-    let top_cy = dock_y + 16.5 * scale_ui;
-    let dot_r = 3.8 * scale_ui;
-    let dot_cx = dock_x + pad_x + dot_r;
-    if let Some(dot) = PathBuilder::from_circle(dot_cx, top_cy, dot_r) {
-        let mut dp = Paint::default();
-        dp.anti_alias = true;
-        dp.set_color_rgba8(ar, ag, ab, 245);
-        paint_on_image(img, |pm| {
-            pm.fill_path(&dot, &dp, FillRule::Winding, Transform::identity(), None);
-        });
-    }
-
-    let badge_font = (14.5 * scale_ui).clamp(11.0, 24.0);
-    let idx_str = format!("{:02}/{:02}", active_idx + 1, chapters.len());
-    let idx_x = dot_cx + dot_r + 8.0 * scale_ui;
-    draw_text_centered_y(img, &idx_str, idx_x, top_cy, badge_font, [ar, ag, ab], 0.96);
-
+    // Right-aligned compact timecode column so the full left width belongs to labeled segments
+    let time_font = (12.5 * scale_ui).clamp(10.0, 20.0);
     let cur_s = (story_ms.clamp(0.0, total_ms) / 1000.0).floor() as u64;
     let tot_s = (total_ms / 1000.0).round() as u64;
     let time_str = format!(
@@ -702,22 +685,39 @@ fn draw_chapter_bar(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64, s
         tot_s / 60,
         tot_s % 60
     );
-    let time_w = measure_text_width(&time_str, badge_font);
-    let title_x = idx_x + measure_text_width(&idx_str, badge_font) + 10.0 * scale_ui;
-    let time_x = (dock_x + dock_w - pad_x - time_w).max(title_x + 12.0);
-    let max_title_w = (time_x - title_x - 14.0 * scale_ui).max(24.0);
-    let fitted_title = fit_text_width(&active_ch.title, badge_font, max_title_w);
-    draw_text_centered_y(img, &fitted_title, title_x, top_cy, badge_font, [245, 248, 255], 0.96);
-    draw_text_centered_y(img, &time_str, time_x, top_cy, badge_font, [190, 200, 214], 0.90);
+    let time_w = measure_text_width(&time_str, time_font);
+    let time_x = (dock_x + dock_w - pad_x - time_w).max(dock_x + pad_x + 80.0);
+    let time_cy = dock_y + dock_h * 0.5;
+    draw_text_centered_y(img, &time_str, time_x, time_cy, time_font, [196, 206, 220], 0.90);
 
-    // Bottom row: proportional segmented timeline bar
+    // Subtle vertical divider between segmented chapters and timecode
+    let div_x = time_x - 10.0 * scale_ui;
+    if div_x > dock_x + pad_x + 60.0 {
+        let mut pb = PathBuilder::new();
+        pb.move_to(div_x, dock_y + 10.0 * scale_ui);
+        pb.line_to(div_x, dock_y + dock_h - 10.0 * scale_ui);
+        if let Some(div_path) = pb.finish() {
+            let mut dp = Paint::default();
+            dp.anti_alias = true;
+            dp.set_color_rgba8(255, 255, 255, 34);
+            let mut st = Stroke::default();
+            st.width = 1.0;
+            paint_on_image(img, |pm| {
+                pm.stroke_path(&div_path, &dp, &st, Transform::identity(), None);
+            });
+        }
+    }
+
+    // Proportional segmented timeline bar where EVERY segment displays its own title above its track
     let bar_x = dock_x + pad_x;
-    let bar_w = (dock_w - pad_x * 2.0).max(40.0);
-    let bar_h = (6.0 * scale_ui).clamp(4.0, 10.0);
-    let bar_y = dock_y + dock_h - bar_h - 10.0 * scale_ui;
-    let gap = (4.5 * scale_ui).min(bar_w / (chapters.len() as f32 * 3.0).max(1.0));
+    let bar_w = (div_x - 10.0 * scale_ui - bar_x).max(60.0);
+    let bar_h = (6.5 * scale_ui).clamp(4.5, 10.0);
+    let bar_y = dock_y + dock_h - bar_h - 9.5 * scale_ui;
+    let label_cy = dock_y + 17.0 * scale_ui;
+    let seg_font = (12.5 * scale_ui).clamp(10.0, 20.0);
+    let gap = (6.0 * scale_ui).min(bar_w / (chapters.len() as f32 * 3.5).max(1.0));
     let total_gaps = gap * (chapters.len().saturating_sub(1) as f32);
-    let usable_w = (bar_w - total_gaps).max(16.0);
+    let usable_w = (bar_w - total_gaps).max(24.0);
     let sum_ch_ms: f64 = chapters
         .iter()
         .map(|c| (c.end_ms - c.start_ms).max(1) as f64)
@@ -727,21 +727,51 @@ fn draw_chapter_bar(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64, s
     let mut cur_x = bar_x;
     for (idx, ch) in chapters.iter().enumerate() {
         let dur = (ch.end_ms - ch.start_ms).max(1) as f64;
-        let seg_w = ((dur / sum_ch_ms) as f32 * usable_w).max(6.0);
+        let seg_w = ((dur / sum_ch_ms) as f32 * usable_w).max(10.0);
         let radius = bar_h * 0.5;
+        let is_active = idx == active_idx;
+        let is_done = story_ms >= ch.end_ms as f64;
 
-        // Track background
+        // Per-segment chapter label directly above this segment for instant scrubbing orientation
+        let mut text_x = cur_x + 2.0 * scale_ui;
+        if is_active {
+            let dot_r = 3.0 * scale_ui;
+            let dot_cx = cur_x + dot_r + 1.0 * scale_ui;
+            if let Some(dot) = PathBuilder::from_circle(dot_cx, label_cy, dot_r) {
+                let mut dp = Paint::default();
+                dp.anti_alias = true;
+                dp.set_color_rgba8(ar, ag, ab, 250);
+                paint_on_image(img, |pm| {
+                    pm.fill_path(&dot, &dp, FillRule::Winding, Transform::identity(), None);
+                });
+            }
+            text_x = dot_cx + dot_r + 5.0 * scale_ui;
+        }
+        let max_label_w = (cur_x + seg_w - text_x - 2.0 * scale_ui).max(0.0);
+        if max_label_w >= 14.0 * scale_ui {
+            let fitted = fit_text_width(&ch.title, seg_font, max_label_w);
+            let (color, alpha) = if is_active {
+                ([255, 255, 255], 0.98)
+            } else if is_done {
+                ([214, 224, 236], 0.78)
+            } else {
+                ([164, 176, 192], 0.64)
+            };
+            draw_text_centered_y(img, &fitted, text_x, label_cy, seg_font, color, alpha);
+        }
+
+        // Segment track background
         if let Some(track) = rounded_rect_path(cur_x, bar_y, seg_w, bar_h, radius) {
             let mut tp = Paint::default();
             tp.anti_alias = true;
-            tp.set_color_rgba8(255, 255, 255, if idx == active_idx { 52 } else { 34 });
+            tp.set_color_rgba8(255, 255, 255, if is_active { 58 } else { 32 });
             paint_on_image(img, |pm| {
                 pm.fill_path(&track, &tp, FillRule::Winding, Transform::identity(), None);
             });
         }
 
-        // Fill progress
-        let frac = if story_ms >= ch.end_ms as f64 {
+        // Segment fill progress
+        let frac = if is_done {
             1.0_f32
         } else if story_ms <= ch.start_ms as f64 {
             0.0_f32
@@ -754,10 +784,24 @@ fn draw_chapter_bar(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64, s
             if let Some(fill) = rounded_rect_path(cur_x, bar_y, fill_w, bar_h, radius) {
                 let mut fp = Paint::default();
                 fp.anti_alias = true;
-                fp.set_color_rgba8(ar, ag, ab, if idx == active_idx { 245 } else { 175 });
+                fp.set_color_rgba8(ar, ag, ab, if is_active { 248 } else { 165 });
                 paint_on_image(img, |pm| {
                     pm.fill_path(&fill, &fp, FillRule::Winding, Transform::identity(), None);
                 });
+            }
+            // Bright playhead tip at the active segment's leading edge
+            if is_active && frac < 0.995 {
+                let tip_r = (bar_h * 0.52).clamp(2.5, 5.5);
+                let tip_cx = (cur_x + fill_w - tip_r * 0.6).clamp(cur_x + tip_r, cur_x + seg_w - tip_r);
+                let tip_cy = bar_y + bar_h * 0.5;
+                if let Some(tip) = PathBuilder::from_circle(tip_cx, tip_cy, tip_r) {
+                    let mut tip_p = Paint::default();
+                    tip_p.anti_alias = true;
+                    tip_p.set_color_rgba8(255, 255, 255, 235);
+                    paint_on_image(img, |pm| {
+                        pm.fill_path(&tip, &tip_p, FillRule::Winding, Transform::identity(), None);
+                    });
+                }
             }
         }
 
