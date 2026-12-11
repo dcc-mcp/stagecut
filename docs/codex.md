@@ -1,4 +1,4 @@
-# StageCut in Codex
+# StageCut in Codex and Claude Code
 
 ## Desktop and CLI
 
@@ -32,6 +32,21 @@ Settings are stored in `stagecut/pr-demo.json` under `%LOCALAPPDATA%` on Windows
 read or write an isolated store. A Capture-style connected app entry for
 ChatGPT Work needs its own
 registered MCP service and app ID. See [OpenAI plugin packaging](https://developers.openai.com/plugins/build/plugins).
+
+## Claude Code
+
+Add the StageCut marketplace and install the plugin. With `uv` available on
+PATH, Claude Code starts the same settings server from its installed plugin
+directory. It reads the same preference as Codex on the same OS account.
+
+```sh
+claude plugin marketplace add dcc-mcp/stagecut
+claude plugin install stagecut@stagecut
+```
+
+Open a new Claude Code session and invoke `/stagecut:stagecut-pr-demo-settings`
+to read the saved mode or `/stagecut:pr-demo-video` to assess a pull request.
+Use `claude mcp list` from a trusted project directory to check the connection.
 
 ## Codex Cloud and CI
 

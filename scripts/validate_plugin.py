@@ -106,7 +106,7 @@ def check_links(md_file: Path, skill_root: Path) -> None:
             raise ValueError(f"Broken relative link {target!r} in {md_file.relative_to(ROOT)}")
 
 
-def check_codex_components(root_plugin: dict, legacy_path: Path) -> None:
+def check_plugin_components(root_plugin: dict, legacy_path: Path) -> None:
     interface = root_plugin["extensions"]["com.openai"]["interface"]
     legacy = json.loads(legacy_path.read_text(encoding="utf-8"))
     if interface != legacy["interface"]:
@@ -128,6 +128,14 @@ def check_codex_components(root_plugin: dict, legacy_path: Path) -> None:
         key: value for key, value in server.items() if key != "type"
     }:
         raise ValueError("Portable and legacy StageCut Settings configurations must match")
+    claude = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
+    claude_server = claude["mcpServers"]["stagecut-settings"]
+    expected_claude = {
+        "command": server["command"],
+        "args": [arg.replace("${PLUGIN_ROOT}", "${CLAUDE_PLUGIN_ROOT}") for arg in server["args"]],
+    }
+    if claude_server != expected_claude:
+        raise ValueError("Claude Code must launch the same StageCut Settings script")
     script = server["args"][-1]
     prefix = "${PLUGIN_ROOT}/"
     script_path = (PLUGIN / script.removeprefix(prefix)).resolve()
@@ -162,7 +170,7 @@ def main() -> int:
     root_plugin = json.loads(plugin_manifests[0].read_text(encoding="utf-8"))
     if root_plugin.get("$schema") != AGENT_PLUGIN_SCHEMA:
         raise ValueError(f"plugins/stagecut/plugin.json $schema must be {AGENT_PLUGIN_SCHEMA}")
-    check_codex_components(root_plugin, plugin_manifests[-1])
+    check_plugin_components(root_plugin, plugin_manifests[-1])
 
     for manifest_path in plugin_manifests:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
