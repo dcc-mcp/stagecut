@@ -939,10 +939,17 @@ fn draw_watermark(
 
     let (bx, by) = match wm.position {
         WatermarkPosition::TopLeft => (margin, margin + extra_top),
-        WatermarkPosition::TopRight => (
-            (iw - margin - box_w).max(4.0),
-            margin + extra_top + extra_top_right,
-        ),
+        WatermarkPosition::TopRight => {
+            let desired_y = margin + extra_top + extra_top_right;
+            // Keep the watermark on-canvas when the fast-forward clearance alone
+            // would push it below the bottom edge (small canvases). When there
+            // is room, the full clearance is preserved.
+            let visible_y = (ih - box_h - margin).max(4.0);
+            (
+                (iw - margin - box_w).max(4.0),
+                desired_y.min(visible_y),
+            )
+        }
         WatermarkPosition::BottomLeft => (margin, (ih - margin - extra_bottom - box_h).max(4.0)),
         WatermarkPosition::BottomRight => (
             (iw - margin - box_w).max(4.0),
