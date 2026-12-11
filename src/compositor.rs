@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use anyhow::{bail, Result};
@@ -9,9 +10,9 @@ use tiny_skia::{
 
 use crate::graphics::Graphics;
 use crate::model::{CompiledStory, FastForwardInterval};
-use crate::motion::{evaluate_camera, smootherstep, CursorTrack};
+use crate::motion::{evaluate_camera, smootherstep, ClickRipple, CursorTrack, DragSegment};
 use crate::scaling::{resample_bicubic, View};
-use crate::screenplay::Rect;
+use crate::screenplay::{Button, Rect, RedactionStyle};
 
 static DEJAVU_BYTES: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
 static FONT: OnceLock<Font> = OnceLock::new();
@@ -72,12 +73,12 @@ impl Compositor {
     }
 
     fn compose_base(story: &CompiledStory, source_frame: &RgbaImage, story_ms: f64) -> (RgbaImage, View) {
-        // 1. Apply source-space opaque redactions before resampling so redacted pixels
+        // 1. Apply source-space redactions before resampling so redacted pixels
         //    never bleed through bicubic filter taps.
         let mut src_work = source_frame.clone();
         for red in &story.redactions {
             if is_interval_active(story_ms, red.start_ms, red.end_ms) {
-                fill_opaque_rect(&mut src_work, red.rect);
+                apply_redaction(&mut src_work, red.rect, story.redaction_style);
             }
         }
 
@@ -89,28 +90,62 @@ impl Compositor {
         if content.dimensions() == (story.output_width, story.output_height) {
             return (content, view);
         }
+        let bg_pixel = if story.chapters.is_empty() {
+            Rgba([0, 0, 0, 255])
+        } else {
+            Rgba([13, 16, 22, 255])
+        };
         let mut canvas = RgbaImage::from_pixel(
             story.output_width,
             story.output_height,
-            Rgba([0, 0, 0, 255]),
+            bg_pixel,
         );
         image::imageops::replace(&mut canvas, &content, region.x.into(), region.y.into());
         (canvas, view.positioned_in(region))
     }
 
     fn compose_annotations(&self, mut out: RgbaImage, view: View, story: &CompiledStory, story_ms: f64) -> RgbaImage {
-        // 3. Draw highlights (mapped through camera view).
+        let scale_ui = (story.output_height as f32 / 540.0).clamp(0.6, 2.0);
+
+        // 3. Draw highlights (mapped through camera view) with optional callout label,
+        //    clamped strictly inside `story.output_region` so badges never cross into the chapter strip.
+        let content_bounds = [
+            story.output_region.x as f32,
+            story.output_region.y as f32,
+            (story.output_region.x + story.output_region.width) as f32,
+            (story.output_region.y + story.output_region.height) as f32,
+        ];
         for hl in &story.highlights {
             if is_interval_active(story_ms, hl.start_ms, hl.end_ms) {
                 let opacity = interval_fade(story_ms, hl.start_ms as f64, hl.end_ms as f64);
                 let [rx, ry, rw, rh] =
                     view.map_rect(hl.rect.x, hl.rect.y, hl.rect.width, hl.rect.height);
-                draw_highlight(&mut out, rx, ry, rw, rh, story.accent_rgb, opacity);
+                draw_highlight(
+                    &mut out,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    story.accent_rgb,
+                    opacity,
+                    hl.label.as_deref(),
+                    scale_ui,
+                    content_bounds,
+                );
             }
         }
 
-        // 4. Draw animated cursor (if pointer events exist).
-        if let Some(sample) = self.cursor_track.sample_at(story_ms) {
+        // 4. Draw drag trail, click ripples, and animated cursor (if pointer events exist).
+        let cursor_sample = self.cursor_track.sample_at(story_ms);
+        if let Some(sample) = cursor_sample {
+            if let Some(drag) = self.cursor_track.active_drag_at(story_ms, sample.position) {
+                draw_drag_segment(&mut out, view, drag, story.accent_rgb, scale_ui);
+            }
+        }
+        for ripple in self.cursor_track.click_ripples_at(story_ms) {
+            draw_click_ripple(&mut out, view, ripple, story.accent_rgb, scale_ui);
+        }
+        if let Some(sample) = cursor_sample {
             let [cx, cy] = view.map_point(sample.position[0], sample.position[1]);
             let bounce = self.cursor_track.click_scale_at(story_ms);
             let scale = (story.cursor_size * bounce * (story.output_width as f64 / 960.0).clamp(0.65, 2.0))
@@ -127,22 +162,28 @@ impl Compositor {
             );
         }
 
-        // 5. Draw active caption pill (bottom centered) and input badge (stacked above caption).
+        // 5. Draw harmonized caption pill and optional segmented chapter bar (top by default).
+        let has_chapters = !story.chapters.is_empty();
+        let has_top_chapters =
+            has_chapters && story.chapter_bar_position == crate::screenplay::ChapterBarPosition::Top;
+        let has_bottom_chapters = has_chapters && !has_top_chapters;
         let active_caption = story
             .captions
             .iter()
             .rev()
             .find(|c| is_interval_active(story_ms, c.start_ms, c.end_ms));
 
-        let scale_ui = (story.output_height as f32 / 540.0).clamp(0.6, 2.0);
         let mut caption_active = false;
         if let Some(cap) = active_caption {
             caption_active = true;
             let opacity = interval_fade(story_ms, cap.start_ms as f64, cap.end_ms as f64);
-            let pill_h = 62.0 * scale_ui;
-            let font_sz = 29.0 * scale_ui;
-            let h_pad = 64.0 * scale_ui;
-            let bottom_offset = 94.0 * scale_ui;
+            let (pill_h, font_sz, h_pad, bottom_offset) = if has_bottom_chapters {
+                (36.0 * scale_ui, 17.5 * scale_ui, 36.0 * scale_ui, 82.0 * scale_ui)
+            } else if has_top_chapters {
+                (38.0 * scale_ui, 18.0 * scale_ui, 38.0 * scale_ui, 64.0 * scale_ui)
+            } else {
+                (62.0 * scale_ui, 29.0 * scale_ui, 64.0 * scale_ui, 94.0 * scale_ui)
+            };
             let y = (out.height() as f32 - bottom_offset).max(8.0);
             draw_pill(
                 &mut out,
@@ -163,10 +204,14 @@ impl Compositor {
         if let Some(ev) = active_input {
             let start = ev.at_ms as f64;
             let opacity = interval_fade(story_ms, start, start + INPUT_BADGE_DURATION_MS);
-            let pill_h = 48.0 * scale_ui;
-            let font_sz = 23.0 * scale_ui;
-            let h_pad = 46.0 * scale_ui;
-            let bottom_offset = if caption_active {
+            let pill_h = 44.0 * scale_ui;
+            let font_sz = 21.0 * scale_ui;
+            let h_pad = 42.0 * scale_ui;
+            let bottom_offset = if has_bottom_chapters {
+                if caption_active { 130.0 * scale_ui } else { 86.0 * scale_ui }
+            } else if has_top_chapters {
+                if caption_active { 114.0 * scale_ui } else { 68.0 * scale_ui }
+            } else if caption_active {
                 154.0 * scale_ui
             } else {
                 94.0 * scale_ui
@@ -184,12 +229,16 @@ impl Compositor {
             );
         }
 
+        if has_chapters {
+            draw_chapter_bar(&mut out, story, story_ms, scale_ui);
+        }
+
         // 6. Re-apply redactions after annotations so highlights/glows never leak private pixels.
         for red in &story.redactions {
             if is_interval_active(story_ms, red.start_ms, red.end_ms) {
                 let [rx, ry, rw, rh] =
                     view.map_rect(red.rect.x, red.rect.y, red.rect.width, red.rect.height);
-                fill_opaque_rect(
+                apply_redaction(
                     &mut out,
                     Rect {
                         x: rx,
@@ -197,13 +246,27 @@ impl Compositor {
                         width: rw,
                         height: rh,
                     },
+                    story.redaction_style,
                 );
             }
         }
 
         // 7. Draw top-right fast-forward indicator pill if active.
-        if let Some(ff) = story.active_fast_forward(story_ms) {
-            draw_fast_forward_pill(&mut out, story, ff, story_ms);
+        let active_ff = story.active_fast_forward(story_ms);
+        if let Some(ff) = active_ff {
+            draw_fast_forward_pill(&mut out, story, ff, story_ms, has_top_chapters, scale_ui);
+        }
+
+        // 8. Draw optional corner logo / text watermark with automatic HUD clearance.
+        if let Some(wm) = &story.watermark {
+            draw_watermark(
+                &mut out,
+                wm,
+                scale_ui,
+                has_top_chapters,
+                has_bottom_chapters,
+                active_ff.is_some(),
+            );
         }
 
         out
@@ -236,6 +299,64 @@ pub fn fill_opaque_rect(img: &mut RgbaImage, rect: Rect) {
         for x in x0..x1 {
             img.put_pixel(x as u32, y as u32, Rgba([0, 0, 0, 255]));
         }
+    }
+}
+
+pub fn apply_redaction(img: &mut RgbaImage, rect: Rect, style: RedactionStyle) {
+    match style {
+        RedactionStyle::SolidBlack => fill_opaque_rect(img, rect),
+        RedactionStyle::Frosted => apply_frosted_redaction(img, rect),
+    }
+}
+
+/// Source-independent opaque base for frosted redactions. Every pixel inside a
+/// redacted region is filled with this value, so no average color or shape from
+/// the private area can leak into the output.
+const FROSTED_REDACTION_BASE: [f32; 3] = [168.0, 176.0, 192.0];
+
+/// Apply a translucent frosted-glass privacy mask.
+///
+/// The region is filled with `FROSTED_REDACTION_BASE`, a source-independent
+/// opaque value, then a subtle glass veil and a translucent rim give it a
+/// frosted appearance. The output never depends on the source pixels inside
+/// the region.
+pub fn apply_frosted_redaction(img: &mut RgbaImage, rect: Rect) {
+    let iw = img.width() as i32;
+    let ih = img.height() as i32;
+    let x0 = (rect.x.floor() as i32).clamp(0, iw);
+    let y0 = (rect.y.floor() as i32).clamp(0, ih);
+    let x1 = ((rect.x + rect.width).ceil() as i32).clamp(0, iw);
+    let y1 = ((rect.y + rect.height).ceil() as i32).clamp(0, ih);
+    let rw = (x1 - x0) as usize;
+    let rh = (y1 - y0) as usize;
+    if rw == 0 || rh == 0 {
+        return;
+    }
+
+    // Blend a subtle frosted-glass veil over the source-independent base so the
+    // panel reads as light glass on dark toolbars and light UIs alike.
+    let veil_a = 0.05_f32;
+    let inv_a = 1.0 - veil_a;
+    let veil_rgb = [245.0_f32, 248.0_f32, 255.0_f32];
+    let base_r = (FROSTED_REDACTION_BASE[0] * inv_a + veil_rgb[0] * veil_a).round().clamp(0.0, 255.0) as u8;
+    let base_g = (FROSTED_REDACTION_BASE[1] * inv_a + veil_rgb[1] * veil_a).round().clamp(0.0, 255.0) as u8;
+    let base_b = (FROSTED_REDACTION_BASE[2] * inv_a + veil_rgb[2] * veil_a).round().clamp(0.0, 255.0) as u8;
+    for y in 0..rh {
+        for x in 0..rw {
+            img.put_pixel((x0 + x as i32) as u32, (y0 + y as i32) as u32, Rgba([base_r, base_g, base_b, 255]));
+        }
+    }
+
+    // Barely-there translucent glass rim around the blurred region
+    if let Some(path) = rounded_rect_path(x0 as f32 + 0.5, y0 as f32 + 0.5, (rw as f32 - 1.0).max(1.0), (rh as f32 - 1.0).max(1.0), 5.0) {
+        let mut border = Paint::default();
+        border.anti_alias = true;
+        border.set_color_rgba8(255, 255, 255, 18);
+        let mut stroke = Stroke::default();
+        stroke.width = 1.0;
+        paint_on_image(img, |pm| {
+            pm.stroke_path(&path, &border, &stroke, Transform::identity(), None);
+        });
     }
 }
 
@@ -283,6 +404,8 @@ fn polygon_path(points: &[(f32, f32)]) -> Option<Path> {
     pb.finish()
 }
 
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn draw_highlight(
     img: &mut RgbaImage,
     x: f64,
@@ -291,12 +414,15 @@ fn draw_highlight(
     h: f64,
     accent: [u8; 3],
     opacity: f64,
+    label: Option<&str>,
+    scale_ui: f32,
+    content_bounds: [f32; 4],
 ) {
     let Some(path) = rounded_rect_path(x as f32, y as f32, w as f32, h as f32, 12.0) else {
         return;
     };
-    let fill_alpha = (15.0 * opacity).round().clamp(0.0, 255.0) as u8;
-    let stroke_alpha = (190.0 * opacity).round().clamp(0.0, 255.0) as u8;
+    let fill_alpha = (18.0 * opacity).round().clamp(0.0, 255.0) as u8;
+    let stroke_alpha = (210.0 * opacity).round().clamp(0.0, 255.0) as u8;
 
     let mut fill_paint = Paint::default();
     fill_paint.anti_alias = true;
@@ -307,12 +433,198 @@ fn draw_highlight(
     stroke_paint.set_color_rgba8(accent[0], accent[1], accent[2], stroke_alpha);
 
     let mut stroke = Stroke::default();
-    stroke.width = 2.0;
+    stroke.width = 2.5;
     stroke.line_join = LineJoin::Round;
 
     paint_on_image(img, |pm| {
         pm.fill_path(&path, &fill_paint, FillRule::Winding, Transform::identity(), None);
         pm.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
+    });
+
+    if let Some(text) = label {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            draw_highlight_label(
+                img,
+                x as f32,
+                y as f32,
+                h as f32,
+                trimmed,
+                accent,
+                opacity,
+                scale_ui,
+                content_bounds,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_highlight_label(
+    img: &mut RgbaImage,
+    rx: f32,
+    ry: f32,
+    rh: f32,
+    text: &str,
+    accent: [u8; 3],
+    opacity: f64,
+    scale_ui: f32,
+    content_bounds: [f32; 4],
+) {
+    let [c_left, c_top, c_right, c_bottom] = content_bounds;
+    let font_size = (17.0 * scale_ui).clamp(12.0, 28.0);
+    let badge_h = (30.0 * scale_ui).clamp(22.0, 48.0);
+    let pad_x = (14.0 * scale_ui).clamp(10.0, 24.0);
+    let dot_r = (4.0 * scale_ui).clamp(3.0, 7.0);
+    let text_w = measure_text_width(text, font_size);
+    let avail_w = (c_right - c_left - 12.0).max(40.0);
+    let badge_w = (text_w + pad_x * 2.0 + dot_r * 3.0).min(avail_w);
+    let gap = 6.0 * scale_ui;
+
+    let min_x = c_left + 6.0;
+    let max_x = (c_right - badge_w - 6.0).max(min_x);
+    let bx = rx.clamp(min_x, max_x);
+    let min_y = c_top + 6.0;
+    let max_y = (c_bottom - badge_h - 6.0).max(min_y);
+    let above_y = ry - badge_h - gap;
+    let by = if above_y >= min_y {
+        above_y
+    } else {
+        (ry + rh + gap).clamp(min_y, max_y)
+    };
+
+    if let Some(path) = rounded_rect_path(bx, by, badge_w, badge_h, badge_h * 0.45) {
+        let bg_a = (224.0 * opacity).round().clamp(0.0, 255.0) as u8;
+        let border_a = (210.0 * opacity).round().clamp(0.0, 255.0) as u8;
+
+        let mut bg = Paint::default();
+        bg.anti_alias = true;
+        bg.set_color_rgba8(16, 19, 24, bg_a);
+
+        let mut border = Paint::default();
+        border.anti_alias = true;
+        border.set_color_rgba8(accent[0], accent[1], accent[2], border_a);
+
+        let mut stroke = Stroke::default();
+        stroke.width = 1.5;
+
+        let dot = PathBuilder::from_circle(bx + pad_x * 0.75 + dot_r, by + badge_h * 0.5, dot_r);
+        let mut dot_paint = Paint::default();
+        dot_paint.anti_alias = true;
+        dot_paint.set_color_rgba8(accent[0], accent[1], accent[2], (245.0 * opacity).round().clamp(0.0, 255.0) as u8);
+
+        paint_on_image(img, |pm| {
+            pm.fill_path(&path, &bg, FillRule::Winding, Transform::identity(), None);
+            pm.stroke_path(&path, &border, &stroke, Transform::identity(), None);
+            if let Some(d) = &dot {
+                pm.fill_path(d, &dot_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        });
+    }
+
+    let text_x = bx + pad_x * 0.75 + dot_r * 3.0;
+    // The badge is capped to the canvas width; fit the label to the remaining
+    // content width so a long label stays inside the pill instead of spilling
+    // past the image edge.
+    let content_w = (badge_w - (text_x - bx) - pad_x * 0.5).max(0.0);
+    let fitted = fit_text_width(text, font_size, content_w);
+    draw_text_centered_y(img, &fitted, text_x, by + badge_h * 0.5, font_size, [255, 255, 255], opacity);
+}
+
+fn button_tint(button: Button, accent: [u8; 3]) -> [u8; 3] {
+    match button {
+        Button::Left => accent,
+        Button::Right => [255, 168, 56],
+        Button::Middle => [64, 214, 168],
+        Button::Back | Button::Forward => [196, 140, 255],
+    }
+}
+
+fn draw_click_ripple(
+    img: &mut RgbaImage,
+    view: View,
+    ripple: ClickRipple,
+    accent: [u8; 3],
+    scale_ui: f32,
+) {
+    let [cx, cy] = view.map_point(ripple.position[0], ripple.position[1]);
+    let t = ripple.progress.clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - t).powi(3);
+    let fade = (1.0 - t).powf(1.4);
+    let color = button_tint(ripple.button, accent);
+
+    let min_r = 6.0 * scale_ui;
+    let max_r = (if ripple.secondary { 40.0 } else { 32.0 }) * scale_ui;
+    let radius = (min_r + (max_r - min_r) * eased as f32).max(1.0);
+    let ring_alpha = (230.0 * fade).round().clamp(0.0, 255.0) as u8;
+    let ring_width = ((3.4 - 2.0 * eased as f32) * scale_ui).max(1.2);
+
+    let ring = PathBuilder::from_circle(cx as f32, cy as f32, radius);
+    let pulse = if t < 0.45 {
+        let pf = 1.0 - (t / 0.45);
+        PathBuilder::from_circle(cx as f32, cy as f32, (9.5 * scale_ui * (0.5 + 0.5 * (t / 0.45) as f32)).max(1.0))
+            .map(|p| (p, (120.0 * pf).round().clamp(0.0, 255.0) as u8))
+    } else {
+        None
+    };
+
+    let mut ring_paint = Paint::default();
+    ring_paint.anti_alias = true;
+    ring_paint.set_color_rgba8(color[0], color[1], color[2], ring_alpha);
+
+    let mut stroke = Stroke::default();
+    stroke.width = ring_width;
+
+    paint_on_image(img, |pm| {
+        if let Some((dot_path, dot_a)) = &pulse {
+            let mut dot_paint = Paint::default();
+            dot_paint.anti_alias = true;
+            dot_paint.set_color_rgba8(color[0], color[1], color[2], *dot_a);
+            pm.fill_path(dot_path, &dot_paint, FillRule::Winding, Transform::identity(), None);
+        }
+        if let Some(r_path) = &ring {
+            pm.stroke_path(r_path, &ring_paint, &stroke, Transform::identity(), None);
+        }
+    });
+}
+
+fn draw_drag_segment(
+    img: &mut RgbaImage,
+    view: View,
+    drag: DragSegment,
+    accent: [u8; 3],
+    scale_ui: f32,
+) {
+    let [x0, y0] = view.map_point(drag.from[0], drag.from[1]);
+    let [x1, y1] = view.map_point(drag.to[0], drag.to[1]);
+    let color = button_tint(drag.button, accent);
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0 as f32, y0 as f32);
+    pb.line_to(x1 as f32, y1 as f32);
+    let line = pb.finish();
+    let origin = PathBuilder::from_circle(x0 as f32, y0 as f32, (6.5 * scale_ui).max(3.0));
+
+    let mut line_paint = Paint::default();
+    line_paint.anti_alias = true;
+    line_paint.set_color_rgba8(color[0], color[1], color[2], 195);
+
+    let mut origin_fill = Paint::default();
+    origin_fill.anti_alias = true;
+    origin_fill.set_color_rgba8(color[0], color[1], color[2], 130);
+
+    let mut stroke = Stroke::default();
+    stroke.width = (2.6 * scale_ui).max(1.5);
+    stroke.line_cap = LineCap::Round;
+
+    paint_on_image(img, |pm| {
+        if let Some(l) = &line {
+            pm.stroke_path(l, &line_paint, &stroke, Transform::identity(), None);
+        }
+        if let Some(o) = &origin {
+            pm.fill_path(o, &origin_fill, FillRule::Winding, Transform::identity(), None);
+            pm.stroke_path(o, &line_paint, &stroke, Transform::identity(), None);
+        }
     });
 }
 
@@ -374,11 +686,303 @@ fn draw_pill(
     draw_text_centered_y(img, text, text_x, center_y, font_size, [255, 255, 255], opacity);
 }
 
+fn draw_chapter_bar(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64, scale_ui: f32) {
+    let chapters = &story.chapters;
+    if chapters.is_empty() {
+        return;
+    }
+    let is_top = story.chapter_bar_position == crate::screenplay::ChapterBarPosition::Top;
+    let total_ms = story.story_duration_ms.max(1.0);
+    let iw = img.width();
+    let ih = img.height();
+    let band_h = crate::model::chapter_bar_band_height(ih).min(ih);
+
+    // Fill the dedicated reserved studio header/footer strip outside `story.output_region`
+    // so zero pixels of the software screen are ever covered, separated by a crisp 1px rule.
+    let (band_y0, sep_y) = if is_top {
+        (0u32, band_h.saturating_sub(1))
+    } else {
+        let y0 = ih.saturating_sub(band_h);
+        (y0, y0)
+    };
+    for y in band_y0..(band_y0 + band_h).min(ih) {
+        for x in 0..iw {
+            img.put_pixel(x, y, Rgba([13, 16, 22, 255]));
+        }
+    }
+    if sep_y < ih {
+        for x in 0..iw {
+            blend_pixel(img, x, sep_y, 255, 255, 255, 0.11);
+        }
+    }
+
+    // Align the chapter bar horizontally with the fitted software frame below/above it.
+    let region = story.output_region;
+    let left_edge = (region.x as f32).max(16.0 * scale_ui);
+    let right_edge = ((region.x + region.width) as f32).min(iw as f32 - 16.0 * scale_ui);
+    let [ar, ag, ab] = story.accent_rgb;
+
+    // Active chapter lookup (fall back to nearest prior chapter if in a gap)
+    let mut active_idx = 0usize;
+    for (idx, ch) in chapters.iter().enumerate() {
+        if story_ms >= ch.start_ms as f64 {
+            active_idx = idx;
+        }
+    }
+
+    // Quiet right-aligned micro timecode beside the segmented chapter labels
+    let micro_font = (10.5 * scale_ui).clamp(9.0, 16.0);
+    let cur_s = (story_ms.clamp(0.0, total_ms) / 1000.0).floor() as u64;
+    let tot_s = (total_ms / 1000.0).round() as u64;
+    let time_str = format!(
+        "{:02}:{:02} / {:02}:{:02}",
+        cur_s / 60,
+        cur_s % 60,
+        tot_s / 60,
+        tot_s % 60
+    );
+    let time_w = measure_text_width(&time_str, micro_font);
+    let time_x = (right_edge - time_w).max(left_edge + 80.0);
+
+    let bar_x = left_edge;
+    let bar_w = (time_x - 14.0 * scale_ui - bar_x).max(60.0);
+    let base_bar_h = (3.0 * scale_ui).clamp(2.5, 5.0);
+    let active_bar_h = (4.0 * scale_ui).clamp(3.2, 6.0);
+    let band_top = band_y0 as f32;
+    let band_hf = band_h as f32;
+    let (base_bar_y, label_cy) = if is_top {
+        let by = band_top + (band_hf * 0.22).max(4.0);
+        let ly = band_top + band_hf * 0.67;
+        (by, ly)
+    } else {
+        let ly = band_top + band_hf * 0.36;
+        let by = band_top + band_hf - base_bar_h - (band_hf * 0.16).max(4.0);
+        (by, ly)
+    };
+
+    draw_text_centered_y(img, &time_str, time_x, label_cy, micro_font, [186, 196, 210], 0.68);
+
+    let gap = (4.5 * scale_ui).min(bar_w / (chapters.len() as f32 * 4.0).max(1.0));
+    let total_gaps = gap * (chapters.len().saturating_sub(1) as f32);
+    let usable_w = (bar_w - total_gaps).max(24.0);
+    let sum_ch_ms: f64 = chapters
+        .iter()
+        .map(|c| (c.end_ms - c.start_ms).max(1) as f64)
+        .sum::<f64>()
+        .max(1.0);
+
+    let mut cur_x = bar_x;
+    for (idx, ch) in chapters.iter().enumerate() {
+        let dur = (ch.end_ms - ch.start_ms).max(1) as f64;
+        let seg_w = ((dur / sum_ch_ms) as f32 * usable_w).max(8.0);
+        let is_active = idx == active_idx;
+        let is_done = story_ms >= ch.end_ms as f64;
+
+        // Understated per-segment micro-label above each chapter segment
+        let mut text_x = cur_x + 1.0 * scale_ui;
+        if is_active {
+            let dot_r = (2.2 * scale_ui).clamp(1.8, 3.5);
+            let dot_cx = cur_x + dot_r + 1.0 * scale_ui;
+            if let Some(dot) = PathBuilder::from_circle(dot_cx, label_cy, dot_r) {
+                let mut dp = Paint::default();
+                dp.anti_alias = true;
+                dp.set_color_rgba8(ar, ag, ab, 235);
+                paint_on_image(img, |pm| {
+                    pm.fill_path(&dot, &dp, FillRule::Winding, Transform::identity(), None);
+                });
+            }
+            text_x = dot_cx + dot_r + 4.0 * scale_ui;
+        }
+        let max_label_w = (cur_x + seg_w - text_x - 2.0 * scale_ui).max(0.0);
+        if max_label_w >= 12.0 * scale_ui {
+            let fitted = fit_text_width(&ch.title, micro_font, max_label_w);
+            let (color, alpha) = if is_active {
+                ([248, 250, 255], 0.92)
+            } else if is_done {
+                ([206, 216, 228], 0.54)
+            } else {
+                ([180, 190, 204], 0.44)
+            };
+            draw_text_centered_y(img, &fitted, text_x, label_cy, micro_font, color, alpha);
+        }
+
+        // Ultra-slim hairline track (subtle 1px lift on active chapter)
+        let seg_h = if is_active { active_bar_h } else { base_bar_h };
+        let seg_y = base_bar_y - (seg_h - base_bar_h) * 0.5;
+        let radius = seg_h * 0.5;
+
+        if let Some(track) = rounded_rect_path(cur_x, seg_y, seg_w, seg_h, radius) {
+            let mut tp = Paint::default();
+            tp.anti_alias = true;
+            tp.set_color_rgba8(255, 255, 255, if is_active { 72 } else { 40 });
+            paint_on_image(img, |pm| {
+                pm.fill_path(&track, &tp, FillRule::Winding, Transform::identity(), None);
+            });
+        }
+
+        // Fill progress
+        let frac = if is_done {
+            1.0_f32
+        } else if story_ms <= ch.start_ms as f64 {
+            0.0_f32
+        } else {
+            ((story_ms - ch.start_ms as f64) / dur).clamp(0.0, 1.0) as f32
+        };
+
+        if frac > 0.005 {
+            let fill_w = (seg_w * frac).max(seg_h.min(seg_w));
+            if let Some(fill) = rounded_rect_path(cur_x, seg_y, fill_w, seg_h, radius) {
+                let mut fp = Paint::default();
+                fp.anti_alias = true;
+                fp.set_color_rgba8(ar, ag, ab, if is_active { 235 } else { 135 });
+                paint_on_image(img, |pm| {
+                    pm.fill_path(&fill, &fp, FillRule::Winding, Transform::identity(), None);
+                });
+            }
+            if is_active && frac < 0.995 {
+                let tip_r = (seg_h * 0.62).clamp(2.0, 4.0);
+                let tip_cx = (cur_x + fill_w).clamp(cur_x + tip_r, cur_x + seg_w - tip_r);
+                let tip_cy = seg_y + seg_h * 0.5;
+                if let Some(tip) = PathBuilder::from_circle(tip_cx, tip_cy, tip_r) {
+                    let mut tip_p = Paint::default();
+                    tip_p.anti_alias = true;
+                    tip_p.set_color_rgba8(255, 255, 255, 225);
+                    paint_on_image(img, |pm| {
+                        pm.fill_path(&tip, &tip_p, FillRule::Winding, Transform::identity(), None);
+                    });
+                }
+            }
+        }
+
+        cur_x += seg_w + gap;
+    }
+}
+
+fn draw_watermark(
+    img: &mut RgbaImage,
+    wm: &crate::model::CompiledWatermark,
+    scale_ui: f32,
+    has_top_chapters: bool,
+    has_bottom_chapters: bool,
+    has_fast_forward: bool,
+) {
+    use crate::screenplay::WatermarkPosition;
+
+    let iw = img.width() as f32;
+    let ih = img.height() as f32;
+    let margin = wm.margin as f32 * scale_ui;
+    let target_h = (wm.height as f32 * scale_ui).clamp(12.0, ih * 0.25);
+    let font_sz = (13.5 * scale_ui).clamp(10.0, 24.0);
+    let inner_gap = 8.0 * scale_ui;
+
+    let logo_dims = wm.image.as_ref().map(|logo| {
+        let aspect = logo.width() as f32 / (logo.height().max(1) as f32);
+        let h = target_h.round().max(1.0) as u32;
+        let w = (target_h * aspect).round().max(1.0) as u32;
+        (w, h)
+    });
+    let text_w = wm
+        .text
+        .as_deref()
+        .map(|t| measure_text_width(t, font_sz))
+        .unwrap_or(0.0);
+
+    let has_text = wm.text.is_some();
+    let pad_x = if has_text { 11.0 * scale_ui } else { 0.0 };
+    let pad_y = if has_text { 6.0 * scale_ui } else { 0.0 };
+    let content_w = logo_dims.map(|(w, _)| w as f32).unwrap_or(0.0)
+        + if logo_dims.is_some() && has_text {
+            inner_gap
+        } else {
+            0.0
+        }
+        + text_w;
+    let content_h = logo_dims
+        .map(|(_, h)| h as f32)
+        .unwrap_or(font_sz * 1.15)
+        .max(font_sz * 1.15);
+
+    let box_w = (content_w + pad_x * 2.0).min((iw - margin * 2.0).max(24.0));
+    let box_h = content_h + pad_y * 2.0;
+
+    let extra_top = if has_top_chapters { 38.0 * scale_ui } else { 0.0 };
+    let extra_bottom = if has_bottom_chapters { 38.0 * scale_ui } else { 0.0 };
+    let extra_top_right = if has_fast_forward { 48.0 * scale_ui } else { 0.0 };
+
+    let (bx, by) = match wm.position {
+        WatermarkPosition::TopLeft => (margin, margin + extra_top),
+        WatermarkPosition::TopRight => (
+            (iw - margin - box_w).max(4.0),
+            margin + extra_top + extra_top_right,
+        ),
+        WatermarkPosition::BottomLeft => (margin, (ih - margin - extra_bottom - box_h).max(4.0)),
+        WatermarkPosition::BottomRight => (
+            (iw - margin - box_w).max(4.0),
+            (ih - margin - extra_bottom - box_h).max(4.0),
+        ),
+    };
+
+    // Subtle dark-glass pill backing when text is present so text reads cleanly over light & dark UIs
+    if has_text {
+        let radius = (box_h * 0.5).min(12.0 * scale_ui);
+        if let Some(path) = rounded_rect_path(bx, by, box_w, box_h, radius) {
+            let fill_a = (150.0 * wm.opacity).round().clamp(0.0, 255.0) as u8;
+            let border_a = (38.0 * wm.opacity).round().clamp(0.0, 255.0) as u8;
+            let mut bg = Paint::default();
+            bg.anti_alias = true;
+            bg.set_color_rgba8(14, 17, 23, fill_a);
+            let mut border = Paint::default();
+            border.anti_alias = true;
+            border.set_color_rgba8(255, 255, 255, border_a);
+            let mut st = Stroke::default();
+            st.width = 1.0;
+            paint_on_image(img, |pm| {
+                pm.fill_path(&path, &bg, FillRule::Winding, Transform::identity(), None);
+                pm.stroke_path(&path, &border, &st, Transform::identity(), None);
+            });
+        }
+    }
+
+    let mut cur_x = bx + pad_x;
+    if let (Some(logo), Some((lw, lh))) = (&wm.image, logo_dims) {
+        let resized = image::imageops::resize(logo, lw, lh, image::imageops::FilterType::Lanczos3);
+        let ly0 = (by + (box_h - lh as f32) * 0.5).round() as i32;
+        let lx0 = cur_x.round() as i32;
+        for py in 0..lh {
+            let dy = ly0 + py as i32;
+            if dy < 0 || dy >= img.height() as i32 {
+                continue;
+            }
+            for px in 0..lw {
+                let dx = lx0 + px as i32;
+                if dx < 0 || dx >= img.width() as i32 {
+                    continue;
+                }
+                let p = resized.get_pixel(px, py).0;
+                let a = (p[3] as f64 / 255.0) * wm.opacity;
+                if a > 0.002 {
+                    blend_pixel(img, dx as u32, dy as u32, p[0], p[1], p[2], a);
+                }
+            }
+        }
+        cur_x += lw as f32 + inner_gap;
+    }
+
+    if let Some(text) = &wm.text {
+        let cy = by + box_h * 0.5;
+        let max_tw = (bx + box_w - pad_x - cur_x).max(16.0);
+        let fitted = fit_text_width(text, font_sz, max_tw);
+        draw_text_centered_y(img, &fitted, cur_x, cy, font_sz, [245, 248, 255], wm.opacity);
+    }
+}
+
 fn draw_fast_forward_pill(
     img: &mut RgbaImage,
     story: &CompiledStory,
     ff: &FastForwardInterval,
     story_ms: f64,
+    has_top_chapters: bool,
+    scale_ui: f32,
 ) {
     let source_span_ms = ff.source_to_ms - ff.source_from_ms;
     let show_elapsed = source_span_ms >= 10_000;
@@ -403,7 +1007,7 @@ fn draw_fast_forward_pill(
     };
     let margin = 22.0_f32;
     let px = (img.width() as f32 - pill_w - margin).max(4.0);
-    let py = margin;
+    let py = margin + if has_top_chapters { 38.0 * scale_ui } else { 0.0 };
 
     if let Some(path) = rounded_rect_path(px, py, pill_w, pill_h, 19.0) {
         let mut fill_paint = Paint::default();
@@ -640,6 +1244,35 @@ pub fn measure_text_width(text: &str, font_size: f32) -> f32 {
         prev = Some(ch);
     }
     width
+}
+
+/// Truncate `text` to `max_width` at `font_size`, appending an ellipsis when
+/// clipped. Returns the original text unchanged when it already fits.
+pub fn fit_text_width<'a>(text: &'a str, font_size: f32, max_width: f32) -> Cow<'a, str> {
+    if max_width <= 0.0 || measure_text_width(text, font_size) <= max_width {
+        return Cow::Borrowed(text);
+    }
+    let font = embedded_font();
+    let ellipsis = "…";
+    let budget = (max_width - measure_text_width(ellipsis, font_size)).max(0.0);
+    let mut fitted = String::new();
+    let mut width = 0.0_f32;
+    let mut prev: Option<char> = None;
+    for ch in text.chars() {
+        let mut advance = 0.0_f32;
+        if let Some(p) = prev {
+            advance += font.horizontal_kern(p, ch, font_size).unwrap_or(0.0);
+        }
+        advance += font.metrics(ch, font_size).advance_width;
+        if width + advance > budget {
+            break;
+        }
+        width += advance;
+        fitted.push(ch);
+        prev = Some(ch);
+    }
+    fitted.push_str(ellipsis);
+    Cow::Owned(fitted)
 }
 
 /// Draw `text` with left edge at `x` and vertical center at `center_y`.

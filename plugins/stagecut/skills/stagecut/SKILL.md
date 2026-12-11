@@ -40,7 +40,7 @@ compact H.264 MP4 for chat and social sharing, VP9 WebM for PR demos, and annota
 
 ## Plan the walkthrough
 
-Record the actual tool against a safe input. Show what it does, the named operation, and the verified result. Hold before the first action and after the result, use a gentle opening and closing fade, and caption visible control names. For teaching demos, include the prerequisites and a realistic recovery path. [Tool demo production](references/tool-demo-production.md)
+Record the actual tool against a safe input. Show what it does, the named operation, and the verified result. Keep the active tool and the affected subject clearly composed together, use real DCC-CUA mouse clicks and drags for interactive rig pulling or UI toggles (never fabricate clicks over blank or unrepainted panels; audit every click frame with `stagecut frame`), pair headless/typed steps with labeled `edit.highlights` or Agent Buddy cues, and for plugin demos show plugin loading, official-doc-aligned usage, and verified output. Hold before the first action and after the result, use a gentle opening and closing fade, and caption visible control names. [Tool demo production](references/tool-demo-production.md)
 
 Choose the story structure for a PR demo, showcase, demo reel, or how-to. [Demo formats](references/demo-formats.md)
 
@@ -72,9 +72,14 @@ stagecut doctor --json
 Use the project-owned DCC-CUA route. Start with `stagecut ensure-cua --status --json`
 and run `stagecut ensure-cua` to start the existing shared host. Use `--yes` when authorized to install or repair its component.
 Before the first observation or input, identify the exact target and report
-`provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`. Use scoped `dccmcp ui-control`
-for registered DCC apps and the official `dccmcp cua --` route for browser and non-DCC
-windows. Verify the actual post-action state. For a floating DCC tool, bind its panel for input and its owning host window for StageCut recording.
+`provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`. Use the canonical
+**`dccmcp cua --`** route as the primary UI-control surface for DCC, browser,
+and non-DCC windows (`dccmcp ui-control` is only a legacy adapter-sidecar
+fallback when explicitly advertised). Verify the actual post-action state. For
+a floating DCC tool, bind its panel for input and its owning host window for
+StageCut recording. On interactive desktops, keep `dcc-buddy` anchored to the
+bound target window by default (never drifting to the user's unrelated mouse
+position) unless the user explicitly opts out of companion display.
 See [DCC showcase workflow](references/dcc-showcase-workflow.md).
 
 ### Desktop, native app, or DCC window
@@ -125,6 +130,8 @@ stagecut annotate /abs/path/raw.png /abs/path/annotations.json -o /abs/path/anno
    - Trim idle setup with `edit.clips`. Speed up repeat waits while keeping causal state transitions visible.
    - Use `camera` zoom (`1.2`–`2.0`) only on dense panels, small buttons, or viewport details.
    - Use timed `edit.captions` and `edit.highlights` to identify the actual operation. Use verified `recording.events` for click or keyboard badges and `edit.redactions` for sensitive regions.
+   - Default to **30 fps** (`render.fps = 30`, `record --fps 30`, `encode-capture --fps 30`) for smooth real-time playback unless the user explicitly requests a different frame rate or slowdown.
+   - Keep burned-in segmented chapter bars **opt-in by default** (omit `edit.chapters` unless the user explicitly requests a chaptered progress bar). When requested, `edit.chapters` renders a subtle borderless per-segment progress bar along the **top edge by default** (`edit.style.chapter_bar_position: "top"` so native player bottom seek bars never cover it; `"bottom"` is also available for borderless/kiosk embeds). Use short 1–2 word titles per segment, and optionally configure `edit.watermark` (`image`, `text`, `position`: `top_left`/`top_right`/`bottom_left`/`bottom_right`, `opacity`, `height`, `margin`) for brand logos or watermarks.
    - Hold on the outcome before fading out. Use `edit.cover.at_ms = 0` for an opening fade, and export a separate thumbnail from the clearest outcome.
 3. Render and visually inspect 2–4 review PNG frames BEFORE full encoding:
 

@@ -7,9 +7,18 @@ use crate::graphics::GraphicLayer;
 use crate::media::VideoInfo;
 use crate::scaling::{fitted_region, Crop};
 use crate::screenplay::{
-    parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, Cover, Event, Overlay,
-    Platform, Point, Rect, Screenplay, TypingDisplay, MAX_ZOOM,
+    parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, Chapter,
+    ChapterBarPosition, Cover, Event, Overlay, Platform, Point, Rect, RedactionStyle, Screenplay,
+    TypingDisplay, Watermark, WatermarkPosition, MAX_ZOOM,
 };
+
+/// Dedicated non-overlapping strip height reserved for `edit.chapters` so the
+/// segmented chapter bar never covers the application's UI or viewport.
+pub fn chapter_bar_band_height(output_height: u32) -> u32 {
+    let scale_ui = (output_height as f32 / 540.0).clamp(0.6, 2.0);
+    let band = (29.0 * scale_ui).round() as u32;
+    band.min(output_height / 5).max(22)
+}
 
 #[derive(Debug, Clone)]
 pub struct ClipSegment {
@@ -102,8 +111,19 @@ pub struct CompiledCameraKeyframe {
 }
 
 #[derive(Debug, Clone)]
+pub struct CompiledWatermark {
+    pub image: Option<image::RgbaImage>,
+    pub text: Option<String>,
+    pub position: WatermarkPosition,
+    pub opacity: f64,
+    pub height: u32,
+    pub margin: u32,
+}
+
+#[derive(Debug, Clone)]
 pub struct CompiledStory {
     pub(crate) graphics: Vec<GraphicLayer>,
+    pub watermark: Option<CompiledWatermark>,
     pub source_path: PathBuf,
     pub source_width: u32,
     pub source_height: u32,
@@ -121,6 +141,7 @@ pub struct CompiledStory {
     pub audio_source_range_ms: Option<(i64, i64)>,
     pub camera: Vec<CompiledCameraKeyframe>,
     pub captions: Vec<Caption>,
+    pub chapters: Vec<Chapter>,
     pub highlights: Vec<Overlay>,
     pub redactions: Vec<Overlay>,
     pub pointer_events: Vec<MappedPointerEvent>,
@@ -130,6 +151,8 @@ pub struct CompiledStory {
     pub cursor_size: f64,
     pub camera_response_ms: f64,
     pub reduced_motion: bool,
+    pub redaction_style: RedactionStyle,
+    pub chapter_bar_position: ChapterBarPosition,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -196,14 +219,30 @@ impl CompiledStory {
             }
         };
 
-        // Render dimensions
+        // Render dimensions — when `edit.chapters` is requested, reserve a dedicated
+        // non-overlapping top or bottom strip so the chapter bar never covers the software UI.
         let (output_width, output_height) =
             resolve_render_dimensions(crop.width, crop.height, &screenplay.render)?;
-        let output_region = if screenplay.render.fit {
-            fitted_region(crop, output_width, output_height)
+        let has_chapters = !screenplay.edit.chapters.is_empty();
+        let chapter_band_h = if has_chapters {
+            chapter_bar_band_height(output_height)
         } else {
-            Crop { x: 0, y: 0, width: output_width, height: output_height }
+            0
         };
+        let avail_h = output_height.saturating_sub(chapter_band_h).max(2);
+        let y_offset = if has_chapters
+            && screenplay.edit.style.chapter_bar_position == ChapterBarPosition::Top
+        {
+            chapter_band_h
+        } else {
+            0
+        };
+        let mut output_region = if screenplay.render.fit || has_chapters {
+            fitted_region(crop, output_width, avail_h)
+        } else {
+            Crop { x: 0, y: 0, width: output_width, height: avail_h }
+        };
+        output_region.y = output_region.y.saturating_add(y_offset);
         let fps = screenplay.render.fps;
 
         // Style validation
@@ -341,6 +380,26 @@ impl CompiledStory {
             {
                 bail!("Captions must stay within actual duration");
             }
+        }
+
+        // Chapters (ordered, non-overlapping story-time segments)
+        let mut prev_ch_end: Option<i64> = None;
+        for ch in &screenplay.edit.chapters {
+            if ch.title.trim().is_empty() {
+                bail!("Chapter title is empty");
+            }
+            if ch.start_ms < 0
+                || ch.end_ms <= ch.start_ms
+                || (ch.end_ms as f64) > story_duration_ms + 1.0
+            {
+                bail!("Chapters must stay within actual duration");
+            }
+            if let Some(prev_end) = prev_ch_end {
+                if ch.start_ms < prev_end {
+                    bail!("Chapters must be ordered without overlap");
+                }
+            }
+            prev_ch_end = Some(ch.end_ms);
         }
 
         // Highlights & redactions
@@ -496,8 +555,14 @@ impl CompiledStory {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        let watermark = match &screenplay.edit.watermark {
+            Some(wm) => Some(compile_watermark(wm, root).context("edit.watermark")?),
+            None => None,
+        };
+
         Ok(Self {
             graphics,
+            watermark,
             source_path,
             source_width: src_w,
             source_height: src_h,
@@ -515,6 +580,7 @@ impl CompiledStory {
             audio_source_range_ms,
             camera,
             captions: screenplay.edit.captions.clone(),
+            chapters: screenplay.edit.chapters.clone(),
             highlights: screenplay.edit.highlights.clone(),
             redactions: screenplay.edit.redactions.clone(),
             pointer_events,
@@ -524,6 +590,8 @@ impl CompiledStory {
             cursor_size,
             camera_response_ms,
             reduced_motion: screenplay.edit.style.reduced_motion,
+            redaction_style: screenplay.edit.style.redaction_style,
+            chapter_bar_position: screenplay.edit.style.chapter_bar_position,
         })
     }
 
@@ -591,6 +659,11 @@ pub fn validate_rect(r: Rect, w: u32, h: u32) -> Result<()> {
 fn validate_overlay(ov: &Overlay, w: u32, h: u32, story_dur: f64) -> Result<()> {
     if ov.start_ms < 0 || ov.end_ms <= ov.start_ms || (ov.end_ms as f64) > story_dur {
         bail!("Invalid overlay range or region");
+    }
+    if let Some(label) = &ov.label {
+        if label.trim().is_empty() {
+            bail!("Overlay label must not be empty");
+        }
     }
     validate_rect(ov.rect, w, h)?;
     Ok(())
@@ -702,4 +775,51 @@ fn normalize_key(raw: &str) -> String {
         "arrowright" | "right" => "→".to_string(),
         _ => trimmed.to_string(),
     }
+}
+
+fn compile_watermark(wm: &Watermark, root: &Path) -> Result<CompiledWatermark> {
+    if !wm.opacity.is_finite() || !(0.05..=1.0).contains(&wm.opacity) {
+        bail!("opacity must be in 0.05..=1.0");
+    }
+    if !(12..=240).contains(&wm.height) {
+        bail!("height must be in 12..=240");
+    }
+    if wm.margin > 200 {
+        bail!("margin must be <= 200");
+    }
+    let text = wm
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let image = match wm.image.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_path) => {
+            let p = Path::new(raw_path);
+            let resolved = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                root.join(p)
+            };
+            let img = image::open(&resolved)
+                .with_context(|| format!("failed to load watermark image '{}'", resolved.display()))?
+                .into_rgba8();
+            if img.width() == 0 || img.height() == 0 {
+                bail!("watermark image has zero dimensions");
+            }
+            Some(img)
+        }
+        None => None,
+    };
+    if image.is_none() && text.is_none() {
+        bail!("watermark requires at least one of 'image' or non-empty 'text'");
+    }
+    Ok(CompiledWatermark {
+        image,
+        text,
+        position: wm.position,
+        opacity: wm.opacity,
+        height: wm.height,
+        margin: wm.margin,
+    })
 }

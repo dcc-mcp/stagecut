@@ -6,6 +6,45 @@
 
 **StageCut** (`stagecut`) is a cross-platform Rust CLI and multi-platform Agent Plugin for recording desktop, browser, and **DCC-MCP** workflows and rendering declarative JSON screenplays into verified **H.264 MP4** demos, **VP9 WebM** PR walkthroughs, and annotated PNG screenshots.
 
+## Tool Capability Showcase — Produced with StageCut
+
+Both showcase videos below were **recorded, annotated, and rendered end-to-end with StageCut (`stagecut`)** on a real multi-DCC character production pipeline:
+
+| Maya 8-Chapter Part-by-Part Rig Showcase | Blender 5.1 Rigify 6-Chapter Showcase |
+| :---: | :---: |
+| [![Voxy Maya Rig Showcase](assets/showcase/voxy-rig-capability-demo-thumb.png)](assets/showcase/voxy-rig-capability-demo.mp4) | [![Voxy Blender Rigify Showcase](assets/showcase/voxy-blender-capability-demo-thumb.png)](assets/showcase/voxy-blender-capability-demo.mp4) |
+| [**▶ Watch Maya Rig MP4 (1280×720, 30 fps, 24 s)**](assets/showcase/voxy-rig-capability-demo.mp4) | [**▶ Watch Blender Rigify MP4 (1280×720, 30 fps, 11 s)**](assets/showcase/voxy-blender-capability-demo.mp4) |
+
+Pipeline & StageCut features demonstrated:
+
+1. **Modeling (`dcc-mcp-blender` + `dcc-mcp/artwork`)**: **Voxy Classic** and **Voxy Fold** were modeled in Blender 5.1 using `dcc-mcp-blender` from [`dcc-mcp/artwork`](https://github.com/dcc-mcp/artwork) and exported as clean rig-free meshes (`Y=0` / `Z=0`, zero history).
+2. **Cross-DCC 5-Stage Rigging (`dcc-mcp-maya` & Blender Rigify)**: Rigged in Maya 2022 (`dcc-mcp-maya` 5-stage pipeline with zero `nonLinear` deformers, 6 Display Layers, and 5 Selection Sets) and Blender 5.1 (`rigify_generate()` modular metarig with 52 control bones and 11 zero-retargeting `DEF-*` deform bones).
+3. **Finishing with StageCut (`stagecut`)**: Rendered at **30 fps** (default) with StageCut's opt-in non-overlapping top segmented chapter header strip (`edit.chapters`, pixel-aligned outside the software frame so menus and player bottom seek bars are never occluded), auto-clamped labeled highlights, subtle frosted-glass privacy blur (`redaction_style: "frosted"`), optional corner logo/text watermarks (`edit.watermark`), and smooth camera moves.
+
+<details>
+<summary><strong>Prompt used to generate this showcase video</strong></summary>
+
+```text
+Using dcc-mcp-blender, model the two official DCC Buddy lead characters (Voxy Classic and Voxy Fold)
+from dcc-mcp/artwork, publish clean rig-free Maya .ma models (Y=0, +Z forward, frozen transforms,
+zero history), and rig both in Maya using dcc-mcp-maya following the canonical 5-stage production
+order (Archetype -> Model Gate -> Full Skeleton -> Skin + Joint-Only Deformation Test -> Controls
+with zero nonLinear deformers, 6 Display Layers, and 5 Selection Sets).
+
+Then record and render a part-by-part rig capability showcase with StageCut:
+1. Yield to Maya's idle loop between steps so the Outliner, Channel Box values, and 6 colored
+   Display Layers genuinely repaint (never fabricate clicks over empty panels).
+2. Isolate and demonstrate each controllable part in order: Global Master (turntable + scale),
+   Root/COG (planted feet), Spine + SquashStretch/Bend, Paws + FollowBody space switch,
+   Feet Roll/Bank, Eye Aim + front-of-chain facial blendShapes, Crown/Fold-Tab + FK cloth chain
+   + Display Layers, and close with physics-baked action clips.
+3. Render as 1280x720 30 fps H.264 MP4 with StageCut's non-overlapping top segmented chapter bar,
+   labeled highlights aligned to live Channel Box rows, subtle frosted-glass privacy blur over the
+   account toolbar, 0.5 s opening/closing fades, and visually inspect review frames before export.
+```
+
+</details>
+
 ## Highlights
 
 - **Declarative JSON Screenplays (`stagecut render`, `stagecut frame`, `stagecut schema`)**:
