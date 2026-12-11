@@ -1,6 +1,6 @@
 [package]
 name = "stagecut"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Declarative JSON screenplay demo video renderer, screenshot annotator, and screen capture CLI for PR demos and DCC showcases"
 license = "Apache-2.0"
