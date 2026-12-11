@@ -941,16 +941,51 @@ fn draw_watermark(
         WatermarkPosition::TopLeft => (margin, margin + extra_top),
         WatermarkPosition::TopRight => {
             let desired_y = margin + extra_top + extra_top_right;
-            // Keep the watermark on-canvas and clear of a bottom chapter bar
-            // when the fast-forward clearance alone would push it into the
-            // footer strip (small canvases). When there is room, the full
-            // clearance is preserved. Mirrors the bottom-corner branches,
-            // which already subtract `extra_bottom`.
-            let visible_y = (ih - margin - extra_bottom - box_h).max(4.0);
-            (
-                (iw - margin - box_w).max(4.0),
-                desired_y.min(visible_y),
-            )
+            let min_y = margin.max(4.0);
+            let plain_max_y = (ih - margin - extra_bottom - box_h).max(min_y);
+            let y = if has_fast_forward {
+                // The indicator owns a top-right band; place the watermark
+                // below it when possible, otherwise above it. A naive clamp
+                // into the visible range can slide an opaque logo onto the
+                // indicator, which is drawn earlier and would be covered.
+                let pill_top = FF_MARGIN + extra_top;
+                let pill_bottom = pill_top + FF_PILL_H;
+                let gap = 4.0;
+                // A bottom chapter strip occupies only its reserved band, so
+                // use that band (not the wider HUD pad) as the lower bound.
+                let max_y = if has_bottom_chapters {
+                    let band = crate::model::chapter_bar_band_height(img.height())
+                        .min(img.height()) as f32;
+                    (ih - band - box_h - gap).max(min_y)
+                } else {
+                    (ih - margin - box_h).max(min_y)
+                };
+                let below_y = desired_y.min(max_y);
+                let above_y = (pill_top - gap - box_h).clamp(min_y, max_y);
+                let overlap = |y: f32| -> f32 {
+                    let lo = y.max(min_y).max(pill_top);
+                    let hi = (y + box_h).min(max_y).min(pill_bottom);
+                    (hi - lo).max(0.0)
+                };
+                if below_y >= pill_bottom + gap || below_y + box_h <= pill_top - gap {
+                    below_y
+                } else if above_y + box_h <= pill_top - gap {
+                    above_y
+                } else if max_y >= pill_bottom + gap {
+                    // Room below the pill exists but `desired_y` was clamped
+                    // too high; sit as low as possible while clearing it.
+                    (pill_bottom + gap).min(max_y)
+                } else if overlap(below_y) <= overlap(above_y) {
+                    // Cramped canvas: neither side fully clears, so pick the
+                    // side with fewer overlapping rows.
+                    below_y
+                } else {
+                    above_y
+                }
+            } else {
+                desired_y.clamp(min_y, plain_max_y)
+            };
+            ((iw - margin - box_w).max(4.0), y)
         }
         WatermarkPosition::BottomLeft => (margin, (ih - margin - extra_bottom - box_h).max(4.0)),
         WatermarkPosition::BottomRight => (
