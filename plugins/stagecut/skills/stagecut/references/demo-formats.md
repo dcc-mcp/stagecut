@@ -16,6 +16,37 @@ When combining them into a single delivery, use an optional finishing compositor
 for the assembly. Use consistent dimensions and frame rates, then verify the
 finished export.
 
+## Frame the subject and the tool
+
+Choose the frame for the delivery aspect ratio. Check the actual camera gate
+or recorded window at the size viewers will see. Keep a little space around
+the silhouette and extra room in the direction of movement.
+For a single prop, try filling roughly three quarters of the limiting frame
+dimension, then preview its full motion. For a control close-up, leave at
+least enough surrounding space to see how the pointer gets there and where
+the changed value or connected node appears.
+
+| Subject | Establishing frame | Detail frame |
+| --- | --- | --- |
+| Authored 3D shot | Start with the camera assigned to this shot or camera cut. With several cameras, inspect their views at the relevant frames. Check that the subject stays readable at the beginning, middle and end. | Use an authored detail camera when it shows the feature. Preserve the shot's screen direction on the return. |
+| Single object without a usable shot camera | Frame the selected object's bounds in the viewport. Center its projected silhouette and choose a front three-quarter view or the angle that best explains its shape. Leave room for doors, moving parts and cast shadows. | Retain enough of the surrounding form to locate a joint, finish or fracture edge. Use a presentation view or a camera copy for adjustments that would change the artist's shot. |
+| Standalone or hosted tool | Show the full working panel, its input and its output. For a docked or floating tool, include the host viewport and the object it changes. Arrange panels on the real desktop before recording. | Keep the control label, value and resulting change together where possible. In a node editor, keep the affected object visible beside the graph. If a socket needs the full frame, establish both views first and return to the resulting object after the connection. |
+
+Start a push-in from a steady wide shot. Center the crop on the feature with
+room for its label, the pointer approach, the complete drag path and the
+response. Pan and zoom together over several frames, settle before input,
+hold through the operation, then ease back after the viewer can read the
+result. Match scale and position when cutting between shots. The smallest
+zoom that makes the detail readable usually leaves the best context.
+
+For `edit.camera`, place a key with the wide position at the start of the
+move, a detail key before the gesture, a matching detail key after the
+response, then a wide key at the end of the return. Use story time after
+trimming waits. Inspect the first, middle and last frames of each move at
+normal playback speed. Adjust the timing or padding if a label touches the
+edge, an endpoint leaves the crop or the camera jumps on a cut.
+[Screenplay camera keys](screenplay-contract.md)
+
 ## Technical showcase staging
 
 Choose the shot by the question it answers. For each production stage, write
@@ -45,12 +76,9 @@ coordinates and action timing. Confirm the changed scene state in the host.
 Identify scripted production steps and semantic invocations by their actual
 route. Build pointer badges and trails only from measured pointer events.
 
-Open wide enough to identify the host, asset and working agent. Push in
-before the edit so the control name, starting value and pointer are legible
-at the delivery size. Hold the camera through a drag or node connection,
-keeping its endpoints in frame. After the response, cut to the affected
-surface, fracture edge or camera composition, then pull back for the handoff.
-Recheck source bounds and DPI after moving or docking a window.
+Establish the host, asset and working agent in the same shot. Recheck source
+bounds and DPI after moving or docking a window. Carry the previous stage's
+result into the next host's opening frame so the handoff is recognizable.
 
 Review difficult lighting on the source render at the opening, transition
 and final pose. Inspect representative wood grain, metal highlights, flame
