@@ -1122,3 +1122,71 @@ fn watermark_stays_visible_on_small_canvas_with_fast_forward() {
     }
     assert!(logo_hits > 0, "watermark logo must remain visible on a small canvas");
 }
+
+#[test]
+fn top_right_watermark_clears_bottom_chapter_bar_on_small_canvas() {
+    use stagecut::compositor::Compositor;
+    use stagecut::media::VideoInfo;
+
+    let dir = tempfile::tempdir().unwrap();
+    let logo_path = dir.path().join("logo.png");
+    RgbaImage::from_pixel(32, 32, Rgba([0, 255, 0, 255]))
+        .save(&logo_path)
+        .unwrap();
+    let sp_path = dir.path().join("screenplay.json");
+    let sp: Screenplay = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "recording": {"path": "source.webm"},
+        "edit": {
+            "clips": [{"start_ms": 0, "end_ms": 12000, "speed": 6.0}],
+            "cover": {"at_ms": 0},
+            "chapters": [{"start_ms": 0, "end_ms": 2000, "title": "Fast"}],
+            "style": {"chapter_bar_position": "bottom"},
+            "watermark": {
+                "image": "logo.png",
+                "position": "top_right",
+                "opacity": 1.0,
+                "margin": 60
+            }
+        },
+        "render": {"width": 160, "height": 64, "fps": 24, "fit": true}
+    }))
+    .unwrap();
+    fs::write(&sp_path, serde_json::to_string_pretty(&sp).unwrap()).unwrap();
+    let info = VideoInfo {
+        width: 1280,
+        height: 720,
+        duration_ms: 12000.0,
+        codec: "h264".into(),
+        pixel_format: "yuv420p".into(),
+        fps: 30.0,
+        audio_streams: 0,
+    };
+    let story = CompiledStory::compile(&sp, &sp_path, &info).unwrap();
+    assert!(
+        !story.fast_forward.is_empty(),
+        "fast-forward interval expected"
+    );
+
+    let bg = RgbaImage::from_pixel(1280, 720, Rgba([20, 24, 30, 255]));
+    let frame = Compositor::new(&story).compose_frame(&story, &bg, 1000.0);
+
+    let band_h = stagecut::model::chapter_bar_band_height(frame.height());
+    let chapter_bar_top = frame.height().saturating_sub(band_h);
+    let mut logo_hits = 0usize;
+    let mut logo_max_y = 0u32;
+    for (_x, y, p) in frame.enumerate_pixels() {
+        if p[1] > 200 && p[0] < 60 && p[2] < 60 {
+            logo_hits += 1;
+            logo_max_y = logo_max_y.max(y);
+        }
+    }
+    assert!(
+        logo_hits > 0,
+        "watermark logo must remain visible on a small canvas"
+    );
+    assert!(
+        logo_max_y < chapter_bar_top,
+        "top-right watermark must clear the bottom chapter bar: logo bottom {logo_max_y}, chapter bar starts at {chapter_bar_top}"
+    );
+}

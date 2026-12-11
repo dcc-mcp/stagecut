@@ -941,10 +941,12 @@ fn draw_watermark(
         WatermarkPosition::TopLeft => (margin, margin + extra_top),
         WatermarkPosition::TopRight => {
             let desired_y = margin + extra_top + extra_top_right;
-            // Keep the watermark on-canvas when the fast-forward clearance alone
-            // would push it below the bottom edge (small canvases). When there
-            // is room, the full clearance is preserved.
-            let visible_y = (ih - box_h - margin).max(4.0);
+            // Keep the watermark on-canvas and clear of a bottom chapter bar
+            // when the fast-forward clearance alone would push it into the
+            // footer strip (small canvases). When there is room, the full
+            // clearance is preserved. Mirrors the bottom-corner branches,
+            // which already subtract `extra_bottom`.
+            let visible_y = (ih - margin - extra_bottom - box_h).max(4.0);
             (
                 (iw - margin - box_w).max(4.0),
                 desired_y.min(visible_y),
