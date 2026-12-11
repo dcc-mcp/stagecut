@@ -59,7 +59,18 @@ Use `claude mcp list` from a trusted project directory to check the connection.
 
 Install the CLI and verified FFmpeg release bundle during environment setup if
 the agent phase has restricted internet access. Run `stagecut doctor --json`
-there and confirm the needed codec. Provide the screenplay and source media in
+there and confirm the needed codec. The published v0.4.0 Linux archive
+renders VP9 WebM. Its doctor report predates `video_formats` and its bundled
+FFmpeg has no MP4 encoder. Use WebM with this archive, or use a newer runtime
+whose doctor report includes `mp4`. For an inline MP4 from legacy WebM, a
+separately installed FFmpeg with H.264 and AAC support can transcode the
+verified render:
+
+```sh
+ffmpeg -i demo.webm -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart pr-demo.mp4
+```
+
+Verify the exported MP4 before attaching it. Provide the screenplay and source media in
 the same artifact bundle, use relative paths inside the screenplay, and include
 the PR commit SHA in the handoff. The [reusable GitHub Actions workflow](../.github/workflows/pr-demo-video.yml)
 can render supplied media and return the video and cover as job artifacts.

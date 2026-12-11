@@ -22,8 +22,10 @@ metadata:
 # Check StageCut Setup
 
 Run `stagecut --version` and `stagecut doctor --json`. Check `video_formats` for
-the requested output. Use the published CLI and matching replaceable FFmpeg
-bundle for the current OS and architecture. Verify downloaded assets against
+the requested output. If `video_formats` is absent, verify the codec with a
+short test render. In particular, the published v0.4.0 Linux bundle renders
+WebM. Use the published CLI and matching replaceable FFmpeg bundle for the
+current OS and architecture. Verify downloaded assets against
 `SHA256SUMS.txt`. Use the StageCut skill's resolver if it already has a runtime.
 
 - **Live desktop.** Run `stagecut ensure-cua --status --json`. Bind the

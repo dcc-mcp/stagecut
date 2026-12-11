@@ -76,7 +76,8 @@ stagecut record --window WINDOW_ID --duration-ms 15000 -o /abs/path/raw.webm --j
 # Inspect and compile screenplay.json
 stagecut inspect /abs/path/raw.webm --json
 stagecut frame /abs/path/screenplay.json --at-ms 2500 -o /abs/path/cover.png
-stagecut render /abs/path/screenplay.json -o /abs/path/pr-demo.mp4 --json
+# When doctor advertises mp4, use pr-demo.mp4 for inline playback.
+stagecut render /abs/path/screenplay.json -o /abs/path/pr-demo.webm --json
 ```
 
 - Inspect the cover, mid-action review frames, and the rendered clip before publishing.

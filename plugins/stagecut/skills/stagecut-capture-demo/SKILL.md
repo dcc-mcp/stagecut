@@ -39,6 +39,7 @@ safe fixture data and hold on the outcome long enough for it to be read.
 Check codecs with `stagecut doctor --json` and use `stagecut schema --json` to
 author a screenplay with clips and a cover frame within the edit. Use actual
 source timings, redact sensitive regions, and inspect `stagecut frame` exports
-before encoding. Use `stagecut render` for
-H.264 MP4 or explicit VP9 WebM. Inspect the final output and report its path
-and revision.
+before encoding. Render H.264 MP4 when the runtime advertises `mp4`. With
+the published v0.4.0 Linux bundle, render VP9 WebM. If inline MP4 is needed,
+transcode the verified WebM with an available FFmpeg H.264 encoder. Inspect
+the final output and report its path and revision.

@@ -3,7 +3,10 @@
 ## Put a playable video in the PR
 
 Render and visually verify the demo with StageCut. Use H.264 MP4 for broad
-browser playback support. Keep the file under 10 MB for GitHub repositories
+browser playback support. With a WebM-only StageCut runtime such as the
+published v0.4.0 Linux bundle, render WebM and use a commit-pinned download,
+or transcode it to H.264 MP4 with an available FFmpeg and verify that export
+before upload. Keep the file under 10 MB for GitHub repositories
 on the free plan. [GitHub attachment requirements](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/attaching-files)
 
 Use GitHub CLI with push access to the repository. Check that
