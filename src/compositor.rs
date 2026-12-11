@@ -693,9 +693,6 @@ fn draw_chapter_bar(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64, s
     let idx_x = dot_cx + dot_r + 8.0 * scale_ui;
     draw_text_centered_y(img, &idx_str, idx_x, top_cy, badge_font, [ar, ag, ab], 0.96);
 
-    let title_x = idx_x + measure_text_width(&idx_str, badge_font) + 10.0 * scale_ui;
-    draw_text_centered_y(img, &active_ch.title, title_x, top_cy, badge_font, [245, 248, 255], 0.96);
-
     let cur_s = (story_ms.clamp(0.0, total_ms) / 1000.0).floor() as u64;
     let tot_s = (total_ms / 1000.0).round() as u64;
     let time_str = format!(
@@ -706,7 +703,11 @@ fn draw_chapter_bar(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64, s
         tot_s % 60
     );
     let time_w = measure_text_width(&time_str, badge_font);
+    let title_x = idx_x + measure_text_width(&idx_str, badge_font) + 10.0 * scale_ui;
     let time_x = (dock_x + dock_w - pad_x - time_w).max(title_x + 12.0);
+    let max_title_w = (time_x - title_x - 14.0 * scale_ui).max(24.0);
+    let fitted_title = fit_text_width(&active_ch.title, badge_font, max_title_w);
+    draw_text_centered_y(img, &fitted_title, title_x, top_cy, badge_font, [245, 248, 255], 0.96);
     draw_text_centered_y(img, &time_str, time_x, top_cy, badge_font, [190, 200, 214], 0.90);
 
     // Bottom row: proportional segmented timeline bar
