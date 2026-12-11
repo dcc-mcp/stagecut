@@ -23,6 +23,15 @@ down the incoming asset, the operation the artist performs, the control or
 viewport involved, the visible result and the native readback. Match the
 export to the next host's import using an asset identifier or file digest.
 
+In a Houdini walkthrough, frame the Network Editor before dispatching the MCP
+call that creates nodes. Hold until the new nodes appear. Leave the connection
+being demonstrated open, film CUA dragging the real output socket to the input
+socket, and verify both endpoints and the resulting geometry in Houdini.
+Keep the same Buddy visible when MCP starts the cache export. Show waiting
+while the host is busy and completion once the archive has been written and
+reopened. For asynchronous jobs, record the native job result separately
+from its submission acknowledgement. Keep a failed export visible as a failure.
+
 | Stage | Real mouse work to film | Detail to hold and verify |
 | --- | --- | --- |
 | Modeling | Select working geometry and drag a bevel or hinge control. | Edge profile, clearance and dimensions on the actual mesh. |
