@@ -7,9 +7,9 @@ use crate::graphics::GraphicLayer;
 use crate::media::VideoInfo;
 use crate::scaling::{fitted_region, Crop};
 use crate::screenplay::{
-    parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, Chapter, Cover, Event,
-    Overlay, Platform, Point, Rect, RedactionStyle, Screenplay, TypingDisplay, Watermark,
-    WatermarkPosition, MAX_ZOOM,
+    parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, Chapter,
+    ChapterBarPosition, Cover, Event, Overlay, Platform, Point, Rect, RedactionStyle, Screenplay,
+    TypingDisplay, Watermark, WatermarkPosition, MAX_ZOOM,
 };
 
 #[derive(Debug, Clone)]
@@ -144,6 +144,7 @@ pub struct CompiledStory {
     pub camera_response_ms: f64,
     pub reduced_motion: bool,
     pub redaction_style: RedactionStyle,
+    pub chapter_bar_position: ChapterBarPosition,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -566,6 +567,7 @@ impl CompiledStory {
             camera_response_ms,
             reduced_motion: screenplay.edit.style.reduced_motion,
             redaction_style: screenplay.edit.style.redaction_style,
+            chapter_bar_position: screenplay.edit.style.chapter_bar_position,
         })
     }
 

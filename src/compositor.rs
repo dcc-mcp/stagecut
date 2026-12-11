@@ -149,8 +149,11 @@ impl Compositor {
             );
         }
 
-        // 5. Draw harmonized caption pill and optional bottom segmented chapter bar.
+        // 5. Draw harmonized caption pill and optional segmented chapter bar (top by default).
         let has_chapters = !story.chapters.is_empty();
+        let has_top_chapters =
+            has_chapters && story.chapter_bar_position == crate::screenplay::ChapterBarPosition::Top;
+        let has_bottom_chapters = has_chapters && !has_top_chapters;
         let active_caption = story
             .captions
             .iter()
@@ -161,8 +164,10 @@ impl Compositor {
         if let Some(cap) = active_caption {
             caption_active = true;
             let opacity = interval_fade(story_ms, cap.start_ms as f64, cap.end_ms as f64);
-            let (pill_h, font_sz, h_pad, bottom_offset) = if has_chapters {
+            let (pill_h, font_sz, h_pad, bottom_offset) = if has_bottom_chapters {
                 (36.0 * scale_ui, 17.5 * scale_ui, 36.0 * scale_ui, 82.0 * scale_ui)
+            } else if has_top_chapters {
+                (38.0 * scale_ui, 18.0 * scale_ui, 38.0 * scale_ui, 64.0 * scale_ui)
             } else {
                 (62.0 * scale_ui, 29.0 * scale_ui, 64.0 * scale_ui, 94.0 * scale_ui)
             };
@@ -189,8 +194,10 @@ impl Compositor {
             let pill_h = 44.0 * scale_ui;
             let font_sz = 21.0 * scale_ui;
             let h_pad = 42.0 * scale_ui;
-            let bottom_offset = if has_chapters {
+            let bottom_offset = if has_bottom_chapters {
                 if caption_active { 130.0 * scale_ui } else { 86.0 * scale_ui }
+            } else if has_top_chapters {
+                if caption_active { 114.0 * scale_ui } else { 68.0 * scale_ui }
             } else if caption_active {
                 154.0 * scale_ui
             } else {
@@ -234,12 +241,19 @@ impl Compositor {
         // 7. Draw top-right fast-forward indicator pill if active.
         let active_ff = story.active_fast_forward(story_ms);
         if let Some(ff) = active_ff {
-            draw_fast_forward_pill(&mut out, story, ff, story_ms);
+            draw_fast_forward_pill(&mut out, story, ff, story_ms, has_top_chapters, scale_ui);
         }
 
         // 8. Draw optional corner logo / text watermark with automatic HUD clearance.
         if let Some(wm) = &story.watermark {
-            draw_watermark(&mut out, wm, scale_ui, has_chapters, active_ff.is_some());
+            draw_watermark(
+                &mut out,
+                wm,
+                scale_ui,
+                has_top_chapters,
+                has_bottom_chapters,
+                active_ff.is_some(),
+            );
         }
 
         out
@@ -645,26 +659,43 @@ fn draw_chapter_bar(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64, s
     if chapters.is_empty() {
         return;
     }
+    let is_top = story.chapter_bar_position == crate::screenplay::ChapterBarPosition::Top;
     let total_ms = story.story_duration_ms.max(1.0);
     let iw = img.width();
     let ih = img.height();
 
-    // Subtle borderless bottom edge gradient scrim (transparent -> soft dark fade)
-    // so the timeline stays readable without a heavy floating card box.
-    let scrim_h = (36.0 * scale_ui).round().clamp(24.0, ih as f32 * 0.25) as u32;
-    let scrim_y0 = ih.saturating_sub(scrim_h);
-    for y in scrim_y0..ih {
-        let t = (y - scrim_y0) as f64 / (scrim_h.max(1) as f64);
-        let alpha = 0.56 * t * t;
-        if alpha > 0.002 {
-            for x in 0..iw {
-                blend_pixel(img, x, y, 10, 12, 16, alpha);
+    // Subtle borderless edge scrim so chapter labels stay tack-sharp even over
+    // dense top application menus (e.g. Blender/Maya menu bars) without a boxed card.
+    let scrim_h = (38.0 * scale_ui).round().clamp(26.0, ih as f32 * 0.25) as u32;
+    if is_top {
+        let solid_h = (26.0 * scale_ui).round().min(scrim_h as f32) as u32;
+        for y in 0..scrim_h.min(ih) {
+            let alpha = if y < solid_h {
+                0.86
+            } else {
+                let t = 1.0 - ((y - solid_h) as f64 / (scrim_h.saturating_sub(solid_h).max(1) as f64));
+                0.86 * t * t
+            };
+            if alpha > 0.002 {
+                for x in 0..iw {
+                    blend_pixel(img, x, y, 11, 14, 19, alpha);
+                }
+            }
+        }
+    } else {
+        let scrim_y0 = ih.saturating_sub(scrim_h);
+        for y in scrim_y0..ih {
+            let t = (y - scrim_y0) as f64 / (scrim_h.max(1) as f64);
+            let alpha = 0.68 * t * t;
+            if alpha > 0.002 {
+                for x in 0..iw {
+                    blend_pixel(img, x, y, 11, 14, 19, alpha);
+                }
             }
         }
     }
 
     let margin_x = 18.0 * scale_ui;
-    let margin_b = 7.5 * scale_ui;
     let [ar, ag, ab] = story.accent_rgb;
 
     // Active chapter lookup (fall back to nearest prior chapter if in a gap)
@@ -693,10 +724,18 @@ fn draw_chapter_bar(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64, s
     let bar_w = (time_x - 12.0 * scale_ui - bar_x).max(60.0);
     let base_bar_h = (3.0 * scale_ui).clamp(2.5, 5.0);
     let active_bar_h = (4.2 * scale_ui).clamp(3.5, 6.5);
-    let base_bar_y = (ih as f32 - margin_b - base_bar_h).max(4.0);
-    let label_cy = (base_bar_y - 10.5 * scale_ui).max(8.0);
+    let (base_bar_y, label_cy) = if is_top {
+        let by = 6.5 * scale_ui;
+        let ly = by + active_bar_h + 9.5 * scale_ui;
+        (by, ly)
+    } else {
+        let margin_b = 7.5 * scale_ui;
+        let by = (ih as f32 - margin_b - base_bar_h).max(4.0);
+        let ly = (by - 10.5 * scale_ui).max(8.0);
+        (by, ly)
+    };
 
-    draw_text_centered_y(img, &time_str, time_x, label_cy, micro_font, [186, 196, 210], 0.62);
+    draw_text_centered_y(img, &time_str, time_x, label_cy, micro_font, [186, 196, 210], 0.68);
 
     let gap = (4.5 * scale_ui).min(bar_w / (chapters.len() as f32 * 4.0).max(1.0));
     let total_gaps = gap * (chapters.len().saturating_sub(1) as f32);
@@ -798,7 +837,8 @@ fn draw_watermark(
     img: &mut RgbaImage,
     wm: &crate::model::CompiledWatermark,
     scale_ui: f32,
-    has_chapters: bool,
+    has_top_chapters: bool,
+    has_bottom_chapters: bool,
     has_fast_forward: bool,
 ) {
     use crate::screenplay::WatermarkPosition;
@@ -840,12 +880,16 @@ fn draw_watermark(
     let box_w = (content_w + pad_x * 2.0).min((iw - margin * 2.0).max(24.0));
     let box_h = content_h + pad_y * 2.0;
 
-    let extra_bottom = if has_chapters { 38.0 * scale_ui } else { 0.0 };
+    let extra_top = if has_top_chapters { 38.0 * scale_ui } else { 0.0 };
+    let extra_bottom = if has_bottom_chapters { 38.0 * scale_ui } else { 0.0 };
     let extra_top_right = if has_fast_forward { 48.0 * scale_ui } else { 0.0 };
 
     let (bx, by) = match wm.position {
-        WatermarkPosition::TopLeft => (margin, margin),
-        WatermarkPosition::TopRight => ((iw - margin - box_w).max(4.0), margin + extra_top_right),
+        WatermarkPosition::TopLeft => (margin, margin + extra_top),
+        WatermarkPosition::TopRight => (
+            (iw - margin - box_w).max(4.0),
+            margin + extra_top + extra_top_right,
+        ),
         WatermarkPosition::BottomLeft => (margin, (ih - margin - extra_bottom - box_h).max(4.0)),
         WatermarkPosition::BottomRight => (
             (iw - margin - box_w).max(4.0),
@@ -912,6 +956,8 @@ fn draw_fast_forward_pill(
     story: &CompiledStory,
     ff: &FastForwardInterval,
     story_ms: f64,
+    has_top_chapters: bool,
+    scale_ui: f32,
 ) {
     let source_span_ms = ff.source_to_ms - ff.source_from_ms;
     let show_elapsed = source_span_ms >= 10_000;
@@ -936,7 +982,7 @@ fn draw_fast_forward_pill(
     };
     let margin = 22.0_f32;
     let px = (img.width() as f32 - pill_w - margin).max(4.0);
-    let py = margin;
+    let py = margin + if has_top_chapters { 38.0 * scale_ui } else { 0.0 };
 
     if let Some(path) = rounded_rect_path(px, py, pill_w, pill_h, 19.0) {
         let mut fill_paint = Paint::default();

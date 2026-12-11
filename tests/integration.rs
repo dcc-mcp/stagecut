@@ -785,15 +785,15 @@ fn segmented_chapter_bar_and_caption_hud_render() {
     let bg = RgbaImage::from_pixel(640, 360, Rgba([0, 0, 0, 255]));
     let frame = Compositor::new(&story).compose_frame(&story, &bg, 2250.0);
 
-    // Bottom chapter dock region must have visible accent/text pixels
-    let dock_lit = (40..600)
-        .flat_map(|x| (310..354).map(move |y| (x, y)))
+    // Default chapter bar placement is TOP (so native player bottom seek bars never cover it)
+    let top_lit = (20..620)
+        .flat_map(|x| (2..36).map(move |y| (x, y)))
         .filter(|&(x, y)| {
             let p = frame.get_pixel(x, y);
             p[0] > 30 || p[1] > 30 || p[2] > 30
         })
         .count();
-    assert!(dock_lit > 300, "expected visible chapter progress dock, got {dock_lit}");
+    assert!(top_lit > 180, "expected visible top chapter progress bar, got {top_lit}");
 }
 
 #[test]
@@ -816,6 +816,9 @@ fn watermark_logo_and_text_render_with_chapter_clearance() {
                 {"start_ms": 0, "end_ms": 1000, "title": "Intro"},
                 {"start_ms": 1000, "end_ms": 2000, "title": "Demo"}
             ],
+            "style": {
+                "chapter_bar_position": "bottom"
+            },
             "watermark": {
                 "image": "logo.png",
                 "text": "DCC-MCP",

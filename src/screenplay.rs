@@ -412,6 +412,20 @@ impl Default for RedactionStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChapterBarPosition {
+    /// Top edge of the canvas — never occluded by native video player bottom seek bars (default).
+    #[default]
+    Top,
+    /// Bottom edge of the canvas (for borderless/kiosk playback without native player controls).
+    Bottom,
+}
+
+fn is_default_chapter_bar_position(pos: &ChapterBarPosition) -> bool {
+    *pos == ChapterBarPosition::Top
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Style {
@@ -429,6 +443,9 @@ pub struct Style {
     /// Visual style for redaction masks: "frosted" (default translucent white blur) or "solid_black".
     #[serde(default)]
     pub redaction_style: RedactionStyle,
+    /// Placement of the optional `edit.chapters` segmented progress bar (default: "top" so native player seek bars never cover it).
+    #[serde(default, skip_serializing_if = "is_default_chapter_bar_position")]
+    pub chapter_bar_position: ChapterBarPosition,
 }
 
 impl Default for Style {
@@ -439,6 +456,7 @@ impl Default for Style {
             camera_response_ms: default_camera_response_ms(),
             reduced_motion: false,
             redaction_style: RedactionStyle::Frosted,
+            chapter_bar_position: ChapterBarPosition::Top,
         }
     }
 }
