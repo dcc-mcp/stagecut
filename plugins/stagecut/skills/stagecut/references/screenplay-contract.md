@@ -34,6 +34,11 @@ events with verified input from your own recording.
       { "start_ms": 5700, "end_ms": 7950, "text": "Select Validate to check the package." },
       { "start_ms": 8100, "end_ms": 12000, "text": "Validation passed. The package is ready." }
     ],
+    "chapters": [
+      { "start_ms": 0, "end_ms": 5500, "title": "Open Command Palette" },
+      { "start_ms": 5500, "end_ms": 8000, "title": "Validate Package" },
+      { "start_ms": 8000, "end_ms": 14000, "title": "Verified Result" }
+    ],
     "highlights": [
       { "start_ms": 5700, "end_ms": 7000, "rect": { "x": 740, "y": 315, "width": 145, "height": 60 }, "label": "Click Validate" }
     ],

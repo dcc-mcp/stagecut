@@ -149,7 +149,8 @@ impl Compositor {
             );
         }
 
-        // 5. Draw active caption pill (bottom centered) and input badge (stacked above caption).
+        // 5. Draw harmonized caption pill and optional bottom segmented chapter bar.
+        let has_chapters = !story.chapters.is_empty();
         let active_caption = story
             .captions
             .iter()
@@ -160,10 +161,11 @@ impl Compositor {
         if let Some(cap) = active_caption {
             caption_active = true;
             let opacity = interval_fade(story_ms, cap.start_ms as f64, cap.end_ms as f64);
-            let pill_h = 62.0 * scale_ui;
-            let font_sz = 29.0 * scale_ui;
-            let h_pad = 64.0 * scale_ui;
-            let bottom_offset = 94.0 * scale_ui;
+            let (pill_h, font_sz, h_pad, bottom_offset) = if has_chapters {
+                (42.0 * scale_ui, 20.5 * scale_ui, 44.0 * scale_ui, 114.0 * scale_ui)
+            } else {
+                (62.0 * scale_ui, 29.0 * scale_ui, 64.0 * scale_ui, 94.0 * scale_ui)
+            };
             let y = (out.height() as f32 - bottom_offset).max(8.0);
             draw_pill(
                 &mut out,
@@ -184,10 +186,12 @@ impl Compositor {
         if let Some(ev) = active_input {
             let start = ev.at_ms as f64;
             let opacity = interval_fade(story_ms, start, start + INPUT_BADGE_DURATION_MS);
-            let pill_h = 48.0 * scale_ui;
-            let font_sz = 23.0 * scale_ui;
-            let h_pad = 46.0 * scale_ui;
-            let bottom_offset = if caption_active {
+            let pill_h = 44.0 * scale_ui;
+            let font_sz = 21.0 * scale_ui;
+            let h_pad = 42.0 * scale_ui;
+            let bottom_offset = if has_chapters {
+                if caption_active { 164.0 * scale_ui } else { 114.0 * scale_ui }
+            } else if caption_active {
                 154.0 * scale_ui
             } else {
                 94.0 * scale_ui
@@ -203,6 +207,10 @@ impl Compositor {
                 false,
                 opacity,
             );
+        }
+
+        if has_chapters {
+            draw_chapter_bar(&mut out, story, story_ms, scale_ui);
         }
 
         // 6. Re-apply redactions after annotations so highlights/glows never leak private pixels.
@@ -624,6 +632,136 @@ fn draw_pill(
     let text_x = x + (pill_w - text_w) * 0.5;
     let center_y = y + height * 0.5;
     draw_text_centered_y(img, text, text_x, center_y, font_size, [255, 255, 255], opacity);
+}
+
+fn draw_chapter_bar(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64, scale_ui: f32) {
+    let chapters = &story.chapters;
+    if chapters.is_empty() {
+        return;
+    }
+    let total_ms = story.story_duration_ms.max(1.0);
+    let margin_x = 24.0 * scale_ui;
+    let margin_b = 14.0 * scale_ui;
+    let dock_h = 48.0 * scale_ui;
+    let dock_w = (img.width() as f32 - margin_x * 2.0).max(160.0);
+    let dock_x = margin_x;
+    let dock_y = (img.height() as f32 - dock_h - margin_b).max(4.0);
+    let pad_x = 16.0 * scale_ui;
+
+    let [ar, ag, ab] = story.accent_rgb;
+
+    // Translucent dark-glass dock background + subtle border
+    if let Some(dock_path) = rounded_rect_path(dock_x, dock_y, dock_w, dock_h, 12.0 * scale_ui) {
+        let mut bg = Paint::default();
+        bg.anti_alias = true;
+        bg.set_color_rgba8(14, 17, 23, 214);
+        let mut border = Paint::default();
+        border.anti_alias = true;
+        border.set_color_rgba8(255, 255, 255, 36);
+        let mut stroke = Stroke::default();
+        stroke.width = 1.0;
+        paint_on_image(img, |pm| {
+            pm.fill_path(&dock_path, &bg, FillRule::Winding, Transform::identity(), None);
+            pm.stroke_path(&dock_path, &border, &stroke, Transform::identity(), None);
+        });
+    }
+
+    // Active chapter lookup (fall back to nearest prior chapter if in a gap)
+    let mut active_idx = 0usize;
+    for (idx, ch) in chapters.iter().enumerate() {
+        if story_ms >= ch.start_ms as f64 {
+            active_idx = idx;
+        }
+    }
+    let active_ch = &chapters[active_idx];
+
+    // Top row: accent dot + "03/08  Chapter Title" on left, "00:09 / 00:24" on right
+    let top_cy = dock_y + 16.5 * scale_ui;
+    let dot_r = 3.8 * scale_ui;
+    let dot_cx = dock_x + pad_x + dot_r;
+    if let Some(dot) = PathBuilder::from_circle(dot_cx, top_cy, dot_r) {
+        let mut dp = Paint::default();
+        dp.anti_alias = true;
+        dp.set_color_rgba8(ar, ag, ab, 245);
+        paint_on_image(img, |pm| {
+            pm.fill_path(&dot, &dp, FillRule::Winding, Transform::identity(), None);
+        });
+    }
+
+    let badge_font = (14.5 * scale_ui).clamp(11.0, 24.0);
+    let idx_str = format!("{:02}/{:02}", active_idx + 1, chapters.len());
+    let idx_x = dot_cx + dot_r + 8.0 * scale_ui;
+    draw_text_centered_y(img, &idx_str, idx_x, top_cy, badge_font, [ar, ag, ab], 0.96);
+
+    let title_x = idx_x + measure_text_width(&idx_str, badge_font) + 10.0 * scale_ui;
+    draw_text_centered_y(img, &active_ch.title, title_x, top_cy, badge_font, [245, 248, 255], 0.96);
+
+    let cur_s = (story_ms.clamp(0.0, total_ms) / 1000.0).floor() as u64;
+    let tot_s = (total_ms / 1000.0).round() as u64;
+    let time_str = format!(
+        "{:02}:{:02} / {:02}:{:02}",
+        cur_s / 60,
+        cur_s % 60,
+        tot_s / 60,
+        tot_s % 60
+    );
+    let time_w = measure_text_width(&time_str, badge_font);
+    let time_x = (dock_x + dock_w - pad_x - time_w).max(title_x + 12.0);
+    draw_text_centered_y(img, &time_str, time_x, top_cy, badge_font, [190, 200, 214], 0.90);
+
+    // Bottom row: proportional segmented timeline bar
+    let bar_x = dock_x + pad_x;
+    let bar_w = (dock_w - pad_x * 2.0).max(40.0);
+    let bar_h = (6.0 * scale_ui).clamp(4.0, 10.0);
+    let bar_y = dock_y + dock_h - bar_h - 10.0 * scale_ui;
+    let gap = (4.5 * scale_ui).min(bar_w / (chapters.len() as f32 * 3.0).max(1.0));
+    let total_gaps = gap * (chapters.len().saturating_sub(1) as f32);
+    let usable_w = (bar_w - total_gaps).max(16.0);
+    let sum_ch_ms: f64 = chapters
+        .iter()
+        .map(|c| (c.end_ms - c.start_ms).max(1) as f64)
+        .sum::<f64>()
+        .max(1.0);
+
+    let mut cur_x = bar_x;
+    for (idx, ch) in chapters.iter().enumerate() {
+        let dur = (ch.end_ms - ch.start_ms).max(1) as f64;
+        let seg_w = ((dur / sum_ch_ms) as f32 * usable_w).max(6.0);
+        let radius = bar_h * 0.5;
+
+        // Track background
+        if let Some(track) = rounded_rect_path(cur_x, bar_y, seg_w, bar_h, radius) {
+            let mut tp = Paint::default();
+            tp.anti_alias = true;
+            tp.set_color_rgba8(255, 255, 255, if idx == active_idx { 52 } else { 34 });
+            paint_on_image(img, |pm| {
+                pm.fill_path(&track, &tp, FillRule::Winding, Transform::identity(), None);
+            });
+        }
+
+        // Fill progress
+        let frac = if story_ms >= ch.end_ms as f64 {
+            1.0_f32
+        } else if story_ms <= ch.start_ms as f64 {
+            0.0_f32
+        } else {
+            ((story_ms - ch.start_ms as f64) / dur).clamp(0.0, 1.0) as f32
+        };
+
+        if frac > 0.005 {
+            let fill_w = (seg_w * frac).max(bar_h.min(seg_w));
+            if let Some(fill) = rounded_rect_path(cur_x, bar_y, fill_w, bar_h, radius) {
+                let mut fp = Paint::default();
+                fp.anti_alias = true;
+                fp.set_color_rgba8(ar, ag, ab, if idx == active_idx { 245 } else { 175 });
+                paint_on_image(img, |pm| {
+                    pm.fill_path(&fill, &fp, FillRule::Winding, Transform::identity(), None);
+                });
+            }
+        }
+
+        cur_x += seg_w + gap;
+    }
 }
 
 fn draw_fast_forward_pill(

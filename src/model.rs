@@ -7,8 +7,8 @@ use crate::graphics::GraphicLayer;
 use crate::media::VideoInfo;
 use crate::scaling::{fitted_region, Crop};
 use crate::screenplay::{
-    parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, Cover, Event, Overlay,
-    Platform, Point, Rect, RedactionStyle, Screenplay, TypingDisplay, MAX_ZOOM,
+    parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, Chapter, Cover, Event,
+    Overlay, Platform, Point, Rect, RedactionStyle, Screenplay, TypingDisplay, MAX_ZOOM,
 };
 
 #[derive(Debug, Clone)]
@@ -121,6 +121,7 @@ pub struct CompiledStory {
     pub audio_source_range_ms: Option<(i64, i64)>,
     pub camera: Vec<CompiledCameraKeyframe>,
     pub captions: Vec<Caption>,
+    pub chapters: Vec<Chapter>,
     pub highlights: Vec<Overlay>,
     pub redactions: Vec<Overlay>,
     pub pointer_events: Vec<MappedPointerEvent>,
@@ -344,6 +345,26 @@ impl CompiledStory {
             }
         }
 
+        // Chapters (ordered, non-overlapping story-time segments)
+        let mut prev_ch_end: Option<i64> = None;
+        for ch in &screenplay.edit.chapters {
+            if ch.title.trim().is_empty() {
+                bail!("Chapter title is empty");
+            }
+            if ch.start_ms < 0
+                || ch.end_ms <= ch.start_ms
+                || (ch.end_ms as f64) > story_duration_ms + 1.0
+            {
+                bail!("Chapters must stay within actual duration");
+            }
+            if let Some(prev_end) = prev_ch_end {
+                if ch.start_ms < prev_end {
+                    bail!("Chapters must be ordered without overlap");
+                }
+            }
+            prev_ch_end = Some(ch.end_ms);
+        }
+
         // Highlights & redactions
         for ov in screenplay
             .edit
@@ -516,6 +537,7 @@ impl CompiledStory {
             audio_source_range_ms,
             camera,
             captions: screenplay.edit.captions.clone(),
+            chapters: screenplay.edit.chapters.clone(),
             highlights: screenplay.edit.highlights.clone(),
             redactions: screenplay.edit.redactions.clone(),
             pointer_events,

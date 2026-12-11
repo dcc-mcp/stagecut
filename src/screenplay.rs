@@ -225,6 +225,9 @@ pub struct Edit {
     pub camera: Vec<Camera>,
     #[serde(default)]
     pub captions: Vec<Caption>,
+    /// Optional ordered story-time chapters rendered as a bottom segmented progress bar.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chapters: Vec<Chapter>,
     #[serde(default)]
     pub highlights: Vec<Overlay>,
     /// Opaque masks applied to every intersecting story frame, before resampling and after annotations.
@@ -312,6 +315,19 @@ pub struct Caption {
     pub end_ms: i64,
     #[schemars(length(min = 1))]
     pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Chapter {
+    /// Inclusive story time.
+    #[schemars(range(min = 0))]
+    pub start_ms: i64,
+    /// Exclusive story time, within story duration.
+    #[schemars(range(min = 1))]
+    pub end_ms: i64,
+    #[schemars(length(min = 1))]
+    pub title: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

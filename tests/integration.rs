@@ -732,3 +732,66 @@ fn long_highlight_label_is_fit_to_badge() {
     assert!(fitted.ends_with('…'), "clipped label must end with an ellipsis");
     assert_eq!(fit_text_width("Short", 17.0, 120.0), "Short", "fitting labels stay unchanged");
 }
+
+#[test]
+fn segmented_chapter_bar_and_caption_hud_render() {
+    use stagecut::compositor::Compositor;
+    use stagecut::media::VideoInfo;
+
+    let info = VideoInfo {
+        width: 640,
+        height: 360,
+        duration_ms: 4000.0,
+        codec: "vp9".into(),
+        pixel_format: "yuv420p".into(),
+        fps: 24.0,
+        audio_streams: 0,
+    };
+
+    // Overlapping chapters must be rejected
+    let bad: Screenplay = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "recording": { "path": "source.webm" },
+        "edit": {
+            "clips": [{ "start_ms": 0, "end_ms": 4000 }],
+            "cover": { "at_ms": 0 },
+            "chapters": [
+                { "start_ms": 0, "end_ms": 2200, "title": "Intro" },
+                { "start_ms": 2000, "end_ms": 4000, "title": "Demo" }
+            ]
+        }
+    }))
+    .unwrap();
+    assert!(CompiledStory::compile(&bad, Path::new("sp.json"), &info).is_err());
+
+    let sp: Screenplay = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "recording": { "path": "source.webm" },
+        "edit": {
+            "clips": [{ "start_ms": 0, "end_ms": 4000 }],
+            "cover": { "at_ms": 0 },
+            "captions": [{ "start_ms": 500, "end_ms": 3500, "text": "Checking segmented progress HUD" }],
+            "chapters": [
+                { "start_ms": 0, "end_ms": 1500, "title": "Model Gate" },
+                { "start_ms": 1500, "end_ms": 3000, "title": "Skeleton & Skin" },
+                { "start_ms": 3000, "end_ms": 4000, "title": "Control Rig" }
+            ]
+        },
+        "render": { "width": 640, "height": 360, "fps": 24 }
+    }))
+    .unwrap();
+
+    let story = CompiledStory::compile(&sp, Path::new("sp.json"), &info).unwrap();
+    let bg = RgbaImage::from_pixel(640, 360, Rgba([0, 0, 0, 255]));
+    let frame = Compositor::new(&story).compose_frame(&story, &bg, 2250.0);
+
+    // Bottom chapter dock region must have visible accent/text pixels
+    let dock_lit = (40..600)
+        .flat_map(|x| (310..354).map(move |y| (x, y)))
+        .filter(|&(x, y)| {
+            let p = frame.get_pixel(x, y);
+            p[0] > 30 || p[1] > 30 || p[2] > 30
+        })
+        .count();
+    assert!(dock_lit > 300, "expected visible chapter progress dock, got {dock_lit}");
+}
