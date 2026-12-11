@@ -69,7 +69,7 @@ StageCut ships a canonical multi-platform Agent Plugin under [`plugins/stagecut/
 
 | Platform | Install Command |
 | --- | --- |
-| **skills.sh** (Cursor, Windsurf, Gemini CLI, Copilot, OpenCode, Cline, Roo, Kiro, Amp) | `npx --yes skills@1.5.22 add dcc-mcp/stagecut --skill stagecut pr-demo-video dcc-demo-video --copy --yes` |
+| **skills.sh** (Cursor, Windsurf, Gemini CLI, Copilot, OpenCode, Cline, Roo, Kiro, Amp) | `npx --yes skills@1.5.22 add dcc-mcp/stagecut --skill '*' --copy --yes` |
 | **DCC-MCP Unified Agent Plugin** | `npx --yes skills@1.5.22 add dcc-mcp/dcc-mcp-agent-plugins --skill stagecut --copy --yes` |
 | **Claude Code** | `/plugin marketplace add dcc-mcp/stagecut` → `/plugin install stagecut@stagecut` |
 | **Codex** | `codex plugin marketplace add dcc-mcp/stagecut` → `codex plugin add stagecut@stagecut` |
@@ -77,10 +77,18 @@ StageCut ships a canonical multi-platform Agent Plugin under [`plugins/stagecut/
 | **ClawHub / OpenClaw** | `npx --yes clawhub@0.24.1 install @loonghao/stagecut` |
 | **npm** | `npm install @dcc-mcp/stagecut-skills` |
 
-Included Skills:
+## Included skills
+
 - **`stagecut`**: Unified CLI & demo workflow router (setup, capture, screenplay render, screenshot annotate, PR demos, DCC-MCP showcases).
-- **`pr-demo-video`**: Turn branch diffs into 10–30 s verified PR demo videos and embed them into GitHub PRs / GitLab MRs.
+- **`pr-demo-video`**: Assess a PR, apply the saved preference, and prepare or offer reviewer evidence.
 - **`dcc-demo-video`**: Pair `dccmcp` + optional `dcc-buddy` + `stagecut` for crisp DCC-MCP viewport demos and before/after comparisons.
+- **`stagecut-plan-demo`**: Turn a PR diff into a short shot list or a desktop capture handoff.
+- **`stagecut-capture-demo`** and **`stagecut-capture-screenshot`**: Record a walkthrough or annotate a still.
+- **`stagecut-share-demo`**: Attach verified media to a GitHub PR or GitLab MR.
+- **`stagecut-pr-demo-settings`** and **`stagecut-setup`**: Manage auto-capture preferences and verify runtime readiness.
+
+See [StageCut in Codex](docs/codex.md) for plugin setup, preference modes,
+headless rendering, and workflow evaluation prompts.
 
 ## Share a demo
 

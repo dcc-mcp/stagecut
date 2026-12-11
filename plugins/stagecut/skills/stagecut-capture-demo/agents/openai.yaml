@@ -1,0 +1,4 @@
+interface:
+  display_name: "Record a Demo"
+  short_description: "Record and verify a product walkthrough"
+  default_prompt: "Use $stagecut-capture-demo to record and verify a short demo of this change."

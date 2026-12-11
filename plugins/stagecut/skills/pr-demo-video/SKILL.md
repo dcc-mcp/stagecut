@@ -1,9 +1,9 @@
 ---
 name: pr-demo-video
 description: >-
-  Attach a verified H.264 MP4, VP9 WebM, or annotated before/after screenshot when creating
-  or updating a pull request. Use whenever submitting a PR with UI,
-  CLI, web, or DCC-MCP visual changes so reviewers see real behavior directly in the PR.
+  Assess a newly opened PR or MR for StageCut evidence and use the saved preference to offer
+  or prepare a video or screenshot. Use for explicit evidence requests and after submitting
+  a PR with a visible UI, CLI, web, or DCC-MCP change.
 license: MIT-0
 allowed-tools: Bash Read Write Edit
 metadata:
@@ -21,13 +21,25 @@ metadata:
     homepage: https://github.com/dcc-mcp/stagecut/blob/main/plugins/stagecut/skills/pr-demo-video/SKILL.md
 ---
 
-# PR Demo Video — Automated Walkthroughs for Pull Requests
+# PR Demo Evidence
 
-Attach concrete visual proof to every UI, CLI, or DCC-MCP pull request using StageCut (`stagecut`).
+## 1. Assess the change and read the preference
 
-## 1. Decide whether the PR needs a video or screenshot
+Inspect the PR diff, base and head revisions, and any evidence already attached.
+Handle an explicit evidence request as directed. After a PR or MR is opened,
+assess it once per submission and stop when there is no demonstrable result.
 
-Inspect `git diff --stat` and the user-visible impact:
+Read `stagecut_get_pr_demo_preference`. If the MCP tool is unavailable and the
+PR Demo Settings skill is installed, use its bundled Python script to read the
+setting. Use Ask each time if no value can be read.
+
+- **Ask each time.** Offer the format and name what the reviewer would see.
+  Wait for the user's choice before capture.
+- **Always prepare.** Prepare the appropriate evidence for review when the
+  runtime and inputs are available.
+- **Never offer.** Skip unsolicited evidence work.
+
+Choose the evidence from the user-visible impact:
 
 - **Static change** (styling, spacing, layout, icon, single render frame) → capture matched Before / After PNGs with `stagecut screenshot` and highlight/caption with `stagecut annotate`.
 - **Interactive, animated, or multi-step flow**. Record a short real-tool walkthrough with StageCut. Use H.264 MP4 for a GitHub inline player or export VP9 WebM when the PR evidence calls for it.
@@ -43,7 +55,14 @@ For the full checklist, load the StageCut skill and read its Tool Demo Productio
 
 ## 3. Capture, compose, and visually verify
 
-For an interactive application demo, operate the exact target through the project DCC-CUA route. Before observing or acting, report `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`. Use scoped `dccmcp ui-control` for registered DCC instances and the official DCC-CUA route for other apps. Verify the visible result before rendering.
+Use supplied footage for headless rendering or supplied images for annotation.
+If the executor lacks both the input and an authorized desktop, give the
+revision, fixture, expected result, and required files for a capture handoff.
+
+For live capture, bind the exact target through project-owned DCC-CUA. Before
+observing or acting, report `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`.
+Use `dccmcp cua --` or the advertised DCC `ui-control` route. Verify the visible
+result before rendering.
 
 ```bash
 # Check CLI readiness
@@ -57,7 +76,8 @@ stagecut record --window WINDOW_ID --duration-ms 15000 -o /abs/path/raw.webm --j
 # Inspect and compile screenplay.json
 stagecut inspect /abs/path/raw.webm --json
 stagecut frame /abs/path/screenplay.json --at-ms 2500 -o /abs/path/cover.png
-stagecut render /abs/path/screenplay.json -o /abs/path/pr-demo.mp4 --json
+# When doctor advertises mp4, use pr-demo.mp4 for inline playback.
+stagecut render /abs/path/screenplay.json -o /abs/path/pr-demo.webm --json
 ```
 
 - Inspect the cover, mid-action review frames, and the rendered clip before publishing.
@@ -65,7 +85,9 @@ stagecut render /abs/path/screenplay.json -o /abs/path/pr-demo.mp4 --json
 
 ## 4. Publish to the Pull Request
 
-Read the host guide matching your git forge:
+Publish only when the user authorized the destination and approved the evidence
+or explicitly requested attachment. Otherwise return the artifact paths for
+review. Read the host guide matching the git forge:
 
 - **GitHub Pull Requests** (inline H.264 MP4 with `gh pr edit --attach`, or downloadable evidence): [GitHub PR video guide](references/github-pr-video.md)
 - **GitLab Merge Requests**: [GitLab MR video guide](references/gitlab-mr-video.md)

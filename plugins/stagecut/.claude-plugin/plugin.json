@@ -20,5 +20,15 @@
     "screenshot-annotation",
     "vp9",
     "webm"
-  ]
+  ],
+  "mcpServers": {
+    "stagecut-settings": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--script",
+        "${CLAUDE_PLUGIN_ROOT}/skills/stagecut-pr-demo-settings/scripts/server.py"
+      ]
+    }
+  }
 }

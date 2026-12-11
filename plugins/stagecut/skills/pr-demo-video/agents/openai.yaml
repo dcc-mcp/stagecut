@@ -1,4 +1,4 @@
 interface:
-  display_name: "PR Demo Video"
-  short_description: "Generate and attach verified VP9 demo videos to pull requests"
-  default_prompt: "Use $pr-demo-video to inspect the changes in this branch, record a concise 10-30s walkthrough with StageCut, visually verify the keyframes, and prepare the PR demo video preview."
+  display_name: "PR Demo Evidence"
+  short_description: "Offer or prepare evidence for a pull request"
+  default_prompt: "Use $pr-demo-video to assess this pull request and prepare the right evidence."

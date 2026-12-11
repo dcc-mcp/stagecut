@@ -58,11 +58,14 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install YAML validator dependency
-        run: python -m pip install --no-cache-dir PyYAML==6.0.3
+      - name: Install plugin validation dependencies
+        run: python -m pip install --no-cache-dir PyYAML==6.0.3 uv==0.11.19
 
       - name: Validate plugin manifests and canonical skills
         run: python scripts/validate_plugin.py
+
+      - name: Verify StageCut settings MCP and CLI
+        run: python tests/check_settings_mcp.py
 
       - name: Package portable plugin and per-skill archives
         run: python scripts/package_skills.py

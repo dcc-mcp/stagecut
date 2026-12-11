@@ -17,6 +17,42 @@
       "slug": "dcc-demo-video",
       "owner": "loonghao",
       "version": "0.4.0"
+    },
+    {
+      "path": "plugins/stagecut/skills/stagecut-capture-demo",
+      "slug": "stagecut-capture-demo",
+      "owner": "loonghao",
+      "version": "0.4.0"
+    },
+    {
+      "path": "plugins/stagecut/skills/stagecut-capture-screenshot",
+      "slug": "stagecut-capture-screenshot",
+      "owner": "loonghao",
+      "version": "0.4.0"
+    },
+    {
+      "path": "plugins/stagecut/skills/stagecut-plan-demo",
+      "slug": "stagecut-plan-demo",
+      "owner": "loonghao",
+      "version": "0.4.0"
+    },
+    {
+      "path": "plugins/stagecut/skills/stagecut-pr-demo-settings",
+      "slug": "stagecut-pr-demo-settings",
+      "owner": "loonghao",
+      "version": "0.4.0"
+    },
+    {
+      "path": "plugins/stagecut/skills/stagecut-setup",
+      "slug": "stagecut-setup",
+      "owner": "loonghao",
+      "version": "0.4.0"
+    },
+    {
+      "path": "plugins/stagecut/skills/stagecut-share-demo",
+      "slug": "stagecut-share-demo",
+      "owner": "loonghao",
+      "version": "0.4.0"
     }
   ]
 }

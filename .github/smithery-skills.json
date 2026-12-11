@@ -15,6 +15,36 @@
       "slug": "dcc-demo-video",
       "path": "plugins/stagecut/skills/dcc-demo-video",
       "git_url": "https://github.com/dcc-mcp/stagecut/tree/main/plugins/stagecut/skills/dcc-demo-video"
+    },
+    {
+      "slug": "stagecut-capture-demo",
+      "path": "plugins/stagecut/skills/stagecut-capture-demo",
+      "git_url": "https://github.com/dcc-mcp/stagecut/tree/main/plugins/stagecut/skills/stagecut-capture-demo"
+    },
+    {
+      "slug": "stagecut-capture-screenshot",
+      "path": "plugins/stagecut/skills/stagecut-capture-screenshot",
+      "git_url": "https://github.com/dcc-mcp/stagecut/tree/main/plugins/stagecut/skills/stagecut-capture-screenshot"
+    },
+    {
+      "slug": "stagecut-plan-demo",
+      "path": "plugins/stagecut/skills/stagecut-plan-demo",
+      "git_url": "https://github.com/dcc-mcp/stagecut/tree/main/plugins/stagecut/skills/stagecut-plan-demo"
+    },
+    {
+      "slug": "stagecut-pr-demo-settings",
+      "path": "plugins/stagecut/skills/stagecut-pr-demo-settings",
+      "git_url": "https://github.com/dcc-mcp/stagecut/tree/main/plugins/stagecut/skills/stagecut-pr-demo-settings"
+    },
+    {
+      "slug": "stagecut-setup",
+      "path": "plugins/stagecut/skills/stagecut-setup",
+      "git_url": "https://github.com/dcc-mcp/stagecut/tree/main/plugins/stagecut/skills/stagecut-setup"
+    },
+    {
+      "slug": "stagecut-share-demo",
+      "path": "plugins/stagecut/skills/stagecut-share-demo",
+      "git_url": "https://github.com/dcc-mcp/stagecut/tree/main/plugins/stagecut/skills/stagecut-share-demo"
     }
   ]
 }

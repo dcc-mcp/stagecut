@@ -73,7 +73,13 @@
         },
         "plugins/stagecut/skills/stagecut/SKILL.md",
         "plugins/stagecut/skills/pr-demo-video/SKILL.md",
-        "plugins/stagecut/skills/dcc-demo-video/SKILL.md"
+        "plugins/stagecut/skills/dcc-demo-video/SKILL.md",
+        "plugins/stagecut/skills/stagecut-capture-demo/SKILL.md",
+        "plugins/stagecut/skills/stagecut-capture-screenshot/SKILL.md",
+        "plugins/stagecut/skills/stagecut-plan-demo/SKILL.md",
+        "plugins/stagecut/skills/stagecut-pr-demo-settings/SKILL.md",
+        "plugins/stagecut/skills/stagecut-setup/SKILL.md",
+        "plugins/stagecut/skills/stagecut-share-demo/SKILL.md"
       ]
     }
   }

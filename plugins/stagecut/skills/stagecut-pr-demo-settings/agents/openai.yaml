@@ -1,0 +1,4 @@
+interface:
+  display_name: "PR Demo Settings"
+  short_description: "Read or save the PR demo preference"
+  default_prompt: "Use $stagecut-pr-demo-settings to check my saved PR demo preference."

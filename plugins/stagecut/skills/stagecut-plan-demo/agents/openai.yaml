@@ -1,0 +1,4 @@
+interface:
+  display_name: "Plan a Demo"
+  short_description: "Outline a walkthrough of a visible change"
+  default_prompt: "Use $stagecut-plan-demo to plan a short walkthrough of this PR."

@@ -24,23 +24,24 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "StageCut",
-    "shortDescription": "Record PR demo videos, DCC-MCP showcases, and annotated screenshots",
-    "longDescription": "Capture desktop, browser, or DCC application walkthroughs (Maya, Blender, Houdini, 3ds Max, Unreal, Photoshop), compile declarative JSON screenplays into verified VP9 WebM demo videos with camera zoom, captions, shortcut badges, highlights, and privacy masks, or produce annotated before/after PNG screenshots for pull requests.",
+    "shortDescription": "Record and share PR demos and annotated screenshots",
+    "longDescription": "Plan and record desktop, browser, and DCC walkthroughs. Add captions, highlights, and privacy masks before sharing a video or a before and after comparison. Choose when StageCut offers or prepares evidence for pull requests with the local PR demo settings.",
     "developerName": "DCC-MCP",
     "category": "Productivity",
     "capabilities": [
-      "Screen and window capture",
-      "Declarative JSON screenplay VP9 WebM rendering",
-      "Pull request demo videos and DCC-MCP showcases"
+      "Read",
+      "Write"
     ],
     "websiteURL": "https://github.com/dcc-mcp/stagecut",
     "defaultPrompt": [
-      "Record a PR demo video for the UI or DCC changes in this branch",
-      "Render a DCC-MCP showcase demo video with captions, zoom, and shortcut badges",
-      "Capture and annotate before/after screenshots for this pull request"
+      "Record a short demo of the change in this pull request",
+      "Capture and annotate before and after screenshots",
+      "What is my saved StageCut setting for PR demos?"
     ],
     "brandColor": "#38BDF8",
     "composerIcon": "./assets/icon.svg",
-    "logo": "./assets/icon.svg"
-  }
+    "logo": "./assets/icon.svg",
+    "supportURL": "https://github.com/dcc-mcp/stagecut/issues"
+  },
+  "mcpServers": "./.mcp.json"
 }
