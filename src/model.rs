@@ -8,7 +8,8 @@ use crate::media::VideoInfo;
 use crate::scaling::{fitted_region, Crop};
 use crate::screenplay::{
     parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, Chapter, Cover, Event,
-    Overlay, Platform, Point, Rect, RedactionStyle, Screenplay, TypingDisplay, MAX_ZOOM,
+    Overlay, Platform, Point, Rect, RedactionStyle, Screenplay, TypingDisplay, Watermark,
+    WatermarkPosition, MAX_ZOOM,
 };
 
 #[derive(Debug, Clone)]
@@ -102,8 +103,19 @@ pub struct CompiledCameraKeyframe {
 }
 
 #[derive(Debug, Clone)]
+pub struct CompiledWatermark {
+    pub image: Option<image::RgbaImage>,
+    pub text: Option<String>,
+    pub position: WatermarkPosition,
+    pub opacity: f64,
+    pub height: u32,
+    pub margin: u32,
+}
+
+#[derive(Debug, Clone)]
 pub struct CompiledStory {
     pub(crate) graphics: Vec<GraphicLayer>,
+    pub watermark: Option<CompiledWatermark>,
     pub source_path: PathBuf,
     pub source_width: u32,
     pub source_height: u32,
@@ -518,8 +530,14 @@ impl CompiledStory {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        let watermark = match &screenplay.edit.watermark {
+            Some(wm) => Some(compile_watermark(wm, root).context("edit.watermark")?),
+            None => None,
+        };
+
         Ok(Self {
             graphics,
+            watermark,
             source_path,
             source_width: src_w,
             source_height: src_h,
@@ -731,4 +749,51 @@ fn normalize_key(raw: &str) -> String {
         "arrowright" | "right" => "→".to_string(),
         _ => trimmed.to_string(),
     }
+}
+
+fn compile_watermark(wm: &Watermark, root: &Path) -> Result<CompiledWatermark> {
+    if !wm.opacity.is_finite() || !(0.05..=1.0).contains(&wm.opacity) {
+        bail!("opacity must be in 0.05..=1.0");
+    }
+    if !(12..=240).contains(&wm.height) {
+        bail!("height must be in 12..=240");
+    }
+    if wm.margin > 200 {
+        bail!("margin must be <= 200");
+    }
+    let text = wm
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let image = match wm.image.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_path) => {
+            let p = Path::new(raw_path);
+            let resolved = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                root.join(p)
+            };
+            let img = image::open(&resolved)
+                .with_context(|| format!("failed to load watermark image '{}'", resolved.display()))?
+                .into_rgba8();
+            if img.width() == 0 || img.height() == 0 {
+                bail!("watermark image has zero dimensions");
+            }
+            Some(img)
+        }
+        None => None,
+    };
+    if image.is_none() && text.is_none() {
+        bail!("watermark requires at least one of 'image' or non-empty 'text'");
+    }
+    Ok(CompiledWatermark {
+        image,
+        text,
+        position: wm.position,
+        opacity: wm.opacity,
+        height: wm.height,
+        margin: wm.margin,
+    })
 }

@@ -128,6 +128,8 @@ stagecut annotate /abs/path/raw.png /abs/path/annotations.json -o /abs/path/anno
    - Trim idle setup with `edit.clips`. Speed up repeat waits while keeping causal state transitions visible.
    - Use `camera` zoom (`1.2`–`2.0`) only on dense panels, small buttons, or viewport details.
    - Use timed `edit.captions` and `edit.highlights` to identify the actual operation. Use verified `recording.events` for click or keyboard badges and `edit.redactions` for sensitive regions.
+   - Default to **30 fps** (`render.fps = 30`, `record --fps 30`, `encode-capture --fps 30`) for smooth real-time playback unless the user explicitly requests a different frame rate or slowdown.
+   - For multi-step showcases and tool demos, include `edit.chapters` (subtle borderless per-segment progress bar with short 1–2 word titles) and optionally `edit.watermark` (`image`, `text`, `position`: `top_left`/`top_right`/`bottom_left`/`bottom_right`, `opacity`, `height`, `margin`) for brand logos or watermarks.
    - Hold on the outcome before fading out. Use `edit.cover.at_ms = 0` for an opening fade, and export a separate thumbnail from the clearest outcome.
 3. Render and visually inspect 2–4 review PNG frames BEFORE full encoding:
 

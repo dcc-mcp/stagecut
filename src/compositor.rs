@@ -232,8 +232,14 @@ impl Compositor {
         }
 
         // 7. Draw top-right fast-forward indicator pill if active.
-        if let Some(ff) = story.active_fast_forward(story_ms) {
+        let active_ff = story.active_fast_forward(story_ms);
+        if let Some(ff) = active_ff {
             draw_fast_forward_pill(&mut out, story, ff, story_ms);
+        }
+
+        // 8. Draw optional corner logo / text watermark with automatic HUD clearance.
+        if let Some(wm) = &story.watermark {
+            draw_watermark(&mut out, wm, scale_ui, has_chapters, active_ff.is_some());
         }
 
         out
@@ -785,6 +791,119 @@ fn draw_chapter_bar(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64, s
         }
 
         cur_x += seg_w + gap;
+    }
+}
+
+fn draw_watermark(
+    img: &mut RgbaImage,
+    wm: &crate::model::CompiledWatermark,
+    scale_ui: f32,
+    has_chapters: bool,
+    has_fast_forward: bool,
+) {
+    use crate::screenplay::WatermarkPosition;
+
+    let iw = img.width() as f32;
+    let ih = img.height() as f32;
+    let margin = wm.margin as f32 * scale_ui;
+    let target_h = (wm.height as f32 * scale_ui).clamp(12.0, ih * 0.25);
+    let font_sz = (13.5 * scale_ui).clamp(10.0, 24.0);
+    let inner_gap = 8.0 * scale_ui;
+
+    let logo_dims = wm.image.as_ref().map(|logo| {
+        let aspect = logo.width() as f32 / (logo.height().max(1) as f32);
+        let h = target_h.round().max(1.0) as u32;
+        let w = (target_h * aspect).round().max(1.0) as u32;
+        (w, h)
+    });
+    let text_w = wm
+        .text
+        .as_deref()
+        .map(|t| measure_text_width(t, font_sz))
+        .unwrap_or(0.0);
+
+    let has_text = wm.text.is_some();
+    let pad_x = if has_text { 11.0 * scale_ui } else { 0.0 };
+    let pad_y = if has_text { 6.0 * scale_ui } else { 0.0 };
+    let content_w = logo_dims.map(|(w, _)| w as f32).unwrap_or(0.0)
+        + if logo_dims.is_some() && has_text {
+            inner_gap
+        } else {
+            0.0
+        }
+        + text_w;
+    let content_h = logo_dims
+        .map(|(_, h)| h as f32)
+        .unwrap_or(font_sz * 1.15)
+        .max(font_sz * 1.15);
+
+    let box_w = (content_w + pad_x * 2.0).min((iw - margin * 2.0).max(24.0));
+    let box_h = content_h + pad_y * 2.0;
+
+    let extra_bottom = if has_chapters { 38.0 * scale_ui } else { 0.0 };
+    let extra_top_right = if has_fast_forward { 48.0 * scale_ui } else { 0.0 };
+
+    let (bx, by) = match wm.position {
+        WatermarkPosition::TopLeft => (margin, margin),
+        WatermarkPosition::TopRight => ((iw - margin - box_w).max(4.0), margin + extra_top_right),
+        WatermarkPosition::BottomLeft => (margin, (ih - margin - extra_bottom - box_h).max(4.0)),
+        WatermarkPosition::BottomRight => (
+            (iw - margin - box_w).max(4.0),
+            (ih - margin - extra_bottom - box_h).max(4.0),
+        ),
+    };
+
+    // Subtle dark-glass pill backing when text is present so text reads cleanly over light & dark UIs
+    if has_text {
+        let radius = (box_h * 0.5).min(12.0 * scale_ui);
+        if let Some(path) = rounded_rect_path(bx, by, box_w, box_h, radius) {
+            let fill_a = (150.0 * wm.opacity).round().clamp(0.0, 255.0) as u8;
+            let border_a = (38.0 * wm.opacity).round().clamp(0.0, 255.0) as u8;
+            let mut bg = Paint::default();
+            bg.anti_alias = true;
+            bg.set_color_rgba8(14, 17, 23, fill_a);
+            let mut border = Paint::default();
+            border.anti_alias = true;
+            border.set_color_rgba8(255, 255, 255, border_a);
+            let mut st = Stroke::default();
+            st.width = 1.0;
+            paint_on_image(img, |pm| {
+                pm.fill_path(&path, &bg, FillRule::Winding, Transform::identity(), None);
+                pm.stroke_path(&path, &border, &st, Transform::identity(), None);
+            });
+        }
+    }
+
+    let mut cur_x = bx + pad_x;
+    if let (Some(logo), Some((lw, lh))) = (&wm.image, logo_dims) {
+        let resized = image::imageops::resize(logo, lw, lh, image::imageops::FilterType::Lanczos3);
+        let ly0 = (by + (box_h - lh as f32) * 0.5).round() as i32;
+        let lx0 = cur_x.round() as i32;
+        for py in 0..lh {
+            let dy = ly0 + py as i32;
+            if dy < 0 || dy >= img.height() as i32 {
+                continue;
+            }
+            for px in 0..lw {
+                let dx = lx0 + px as i32;
+                if dx < 0 || dx >= img.width() as i32 {
+                    continue;
+                }
+                let p = resized.get_pixel(px, py).0;
+                let a = (p[3] as f64 / 255.0) * wm.opacity;
+                if a > 0.002 {
+                    blend_pixel(img, dx as u32, dy as u32, p[0], p[1], p[2], a);
+                }
+            }
+        }
+        cur_x += lw as f32 + inner_gap;
+    }
+
+    if let Some(text) = &wm.text {
+        let cy = by + box_h * 0.5;
+        let max_tw = (bx + box_w - pad_x - cur_x).max(16.0);
+        let fitted = fit_text_width(text, font_sz, max_tw);
+        draw_text_centered_y(img, &fitted, cur_x, cy, font_sz, [245, 248, 255], wm.opacity);
     }
 }
 

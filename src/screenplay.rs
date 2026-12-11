@@ -12,7 +12,7 @@ pub const DEFAULT_CURSOR_SIZE: f64 = 1.0;
 pub const DEFAULT_CAMERA_RESPONSE_MS: f64 = 520.0;
 pub const MAX_DIMENSION: u32 = 16_384;
 pub const MAX_FPS: u32 = 240;
-pub const DEFAULT_FPS: u32 = 24;
+pub const DEFAULT_FPS: u32 = 30;
 pub const MAX_ZOOM: f64 = 1000.0;
 
 fn default_speed() -> f64 {
@@ -236,8 +236,59 @@ pub struct Edit {
     /// Story-time image layers in output canvas pixels, drawn in list order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub graphics: Vec<Graphic>,
+    /// Optional corner logo and/or text watermark rendered across all story frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark: Option<Watermark>,
     #[serde(default)]
     pub style: Style,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WatermarkPosition {
+    TopLeft,
+    #[default]
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+fn default_watermark_opacity() -> f64 {
+    0.72
+}
+
+fn default_watermark_height() -> u32 {
+    28
+}
+
+fn default_watermark_margin() -> u32 {
+    18
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Watermark {
+    /// Optional PNG/JPEG logo image path (relative to screenplay or absolute).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Optional short text label (shown alone or beside the logo image).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Corner anchor in output canvas pixels (default: top_right).
+    #[serde(default)]
+    pub position: WatermarkPosition,
+    /// Opacity in 0.05..=1.0 (default: 0.72).
+    #[serde(default = "default_watermark_opacity")]
+    #[schemars(range(min = 0.05, max = 1.0))]
+    pub opacity: f64,
+    /// Target logo height in 720p reference pixels (scaled by output resolution, default: 28).
+    #[serde(default = "default_watermark_height")]
+    #[schemars(range(min = 12, max = 240))]
+    pub height: u32,
+    /// Inset from canvas edges in 720p reference pixels (scaled by output resolution, default: 18).
+    #[serde(default = "default_watermark_margin")]
+    #[schemars(range(min = 0, max = 200))]
+    pub margin: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

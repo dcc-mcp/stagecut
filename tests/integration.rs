@@ -461,7 +461,7 @@ fn e2e_share_with_graphics_recorded_dialogue_and_subtitles() {
 }
 
 #[test]
-fn omitted_render_uses_720p_24fps_and_preserves_source_aspect_ratio() {
+fn omitted_render_uses_720p_30fps_and_preserves_source_aspect_ratio() {
     use stagecut::compositor::Compositor;
     use stagecut::media::VideoInfo;
 
@@ -475,12 +475,12 @@ fn omitted_render_uses_720p_24fps_and_preserves_source_aspect_ratio() {
     })).unwrap();
     let info = VideoInfo {
         width: 240, height: 240, duration_ms: 1000.0, codec: "vp9".into(),
-        pixel_format: "yuv420p".into(), fps: 24.0, audio_streams: 0,
+        pixel_format: "yuv420p".into(), fps: 30.0, audio_streams: 0,
     };
     let story = CompiledStory::compile(&settings, Path::new("screenplay.json"), &info).unwrap();
     assert_eq!(story.output_width, 1280);
     assert_eq!(story.output_height, 720);
-    assert_eq!(story.fps, 24);
+    assert_eq!(story.fps, 30);
 
     let red = Rgba([255, 0, 0, 255]);
     let frame = Compositor::new(&story).compose_frame(&story, &RgbaImage::from_pixel(240, 240, red), 0.0);
@@ -794,4 +794,63 @@ fn segmented_chapter_bar_and_caption_hud_render() {
         })
         .count();
     assert!(dock_lit > 300, "expected visible chapter progress dock, got {dock_lit}");
+}
+
+#[test]
+fn watermark_logo_and_text_render_with_chapter_clearance() {
+    use stagecut::compositor::Compositor;
+    use stagecut::media::VideoInfo;
+
+    let dir = tempfile::tempdir().unwrap();
+    let logo_path = dir.path().join("logo.png");
+    let logo = RgbaImage::from_pixel(32, 32, Rgba([255, 80, 20, 255]));
+    logo.save(&logo_path).unwrap();
+
+    let sp: Screenplay = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "recording": {"path": "source.webm"},
+        "edit": {
+            "clips": [{"start_ms": 0, "end_ms": 2000}],
+            "cover": {"at_ms": 0},
+            "chapters": [
+                {"start_ms": 0, "end_ms": 1000, "title": "Intro"},
+                {"start_ms": 1000, "end_ms": 2000, "title": "Demo"}
+            ],
+            "watermark": {
+                "image": "logo.png",
+                "text": "DCC-MCP",
+                "position": "bottom_right",
+                "opacity": 0.85,
+                "height": 28,
+                "margin": 16
+            }
+        }
+    }))
+    .unwrap();
+    let info = VideoInfo {
+        width: 1280,
+        height: 720,
+        duration_ms: 2000.0,
+        codec: "h264".into(),
+        pixel_format: "yuv420p".into(),
+        fps: 30.0,
+        audio_streams: 0,
+    };
+    let story = CompiledStory::compile(&sp, &dir.path().join("screenplay.json"), &info).unwrap();
+    assert_eq!(story.fps, 30);
+
+    let bg = RgbaImage::from_pixel(1280, 720, Rgba([20, 24, 30, 255]));
+    let frame = Compositor::new(&story).compose_frame(&story, &bg, 500.0);
+
+    // Logo pixels (bright orange) must appear in bottom-right region ABOVE the 36px chapter scrim
+    let mut orange_hits = 0usize;
+    for y in 610..678 {
+        for x in 1050..1270 {
+            let p = frame.get_pixel(x, y).0;
+            if p[0] > 180 && p[1] < 120 && p[2] < 60 {
+                orange_hits += 1;
+            }
+        }
+    }
+    assert!(orange_hits > 100, "expected watermark logo pixels above chapter bar, got {orange_hits}");
 }
