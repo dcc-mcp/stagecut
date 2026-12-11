@@ -12,7 +12,7 @@ metadata:
     layer: infrastructure
     compatibility: Cross-platform Windows/macOS/Linux. Requires the StageCut CLI (stagecut) and optional GitHub CLI (gh) or GitLab CLI (glab) for PR comments.
     # x-release-please-start-version
-    version: "0.4.0"
+    version: "0.5.0"
     # x-release-please-end
     search-hint: "PR demo video pull request video preview gif webm before after screenshot PR comment github gitlab stagecut PR演示视频 提交PR录制"
     tags: "pr-demo, pull-request, demo-video, github, gitlab, stagecut, webm, screenshot, dcc-mcp"
