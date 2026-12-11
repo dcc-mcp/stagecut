@@ -858,3 +858,399 @@ fn watermark_logo_and_text_render_with_chapter_clearance() {
     }
     assert!(orange_hits > 100, "expected watermark logo pixels above chapter bar, got {orange_hits}");
 }
+
+#[test]
+fn text_only_watermark_renders_on_tiny_canvas() {
+    use stagecut::compositor::Compositor;
+    use stagecut::media::VideoInfo;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sp_path = dir.path().join("screenplay.json");
+    let sp: Screenplay = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "recording": {"path": "source.webm"},
+        "edit": {
+            "clips": [{"start_ms": 0, "end_ms": 1000}],
+            "cover": {"at_ms": 0},
+            "watermark": {"text": "Brand"}
+        },
+        "render": {"width": 64, "height": 36, "fps": 24}
+    }))
+    .unwrap();
+    fs::write(&sp_path, serde_json::to_string_pretty(&sp).unwrap()).unwrap();
+    let info = VideoInfo {
+        width: 64,
+        height: 36,
+        duration_ms: 1000.0,
+        codec: "h264".into(),
+        pixel_format: "yuv420p".into(),
+        fps: 24.0,
+        audio_streams: 0,
+    };
+    let story = CompiledStory::compile(&sp, &sp_path, &info).unwrap();
+
+    // Previously clamp(12.0, 9.0) panicked here for a text-only watermark.
+    let bg = RgbaImage::from_pixel(64, 36, Rgba([20, 24, 30, 255]));
+    let frame = Compositor::new(&story).compose_frame(&story, &bg, 500.0);
+    assert_eq!(frame.dimensions(), (64, 36));
+}
+
+#[test]
+fn watermark_uses_720p_reference_scale() {
+    use stagecut::compositor::Compositor;
+    use stagecut::media::VideoInfo;
+
+    let dir = tempfile::tempdir().unwrap();
+    let logo_path = dir.path().join("logo.png");
+    RgbaImage::from_pixel(32, 32, Rgba([255, 0, 0, 255]))
+        .save(&logo_path)
+        .unwrap();
+    let sp_path = dir.path().join("screenplay.json");
+    let sp: Screenplay = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "recording": {"path": "source.webm"},
+        "edit": {
+            "clips": [{"start_ms": 0, "end_ms": 1000}],
+            "cover": {"at_ms": 0},
+            "watermark": {
+                "image": "logo.png",
+                "position": "top_left",
+                "opacity": 1.0
+            }
+        }
+    }))
+    .unwrap();
+    fs::write(&sp_path, serde_json::to_string_pretty(&sp).unwrap()).unwrap();
+    let info = VideoInfo {
+        width: 1280,
+        height: 720,
+        duration_ms: 1000.0,
+        codec: "h264".into(),
+        pixel_format: "yuv420p".into(),
+        fps: 30.0,
+        audio_streams: 0,
+    };
+    let story = CompiledStory::compile(&sp, &sp_path, &info).unwrap();
+
+    let bg = RgbaImage::from_pixel(1280, 720, Rgba([20, 24, 30, 255]));
+    let frame = Compositor::new(&story).compose_frame(&story, &bg, 500.0);
+
+    // Default height 28 and margin 18 are 720p reference pixels; at 720p the
+    // logo must be 28px tall and inset 18px from the left/top edges.
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_y = 0u32;
+    for (x, y, p) in frame.enumerate_pixels() {
+        if p[0] > 200 && p[1] < 60 && p[2] < 60 {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    }
+    assert_eq!(min_x, 18, "logo left inset must use 720p scale");
+    assert_eq!(min_y, 18, "logo top inset must use 720p scale");
+    assert_eq!(max_y - min_y + 1, 28, "logo height must use 720p scale");
+}
+
+#[test]
+fn wide_watermark_logo_leaves_room_for_text() {
+    use stagecut::compositor::Compositor;
+    use stagecut::media::VideoInfo;
+
+    let dir = tempfile::tempdir().unwrap();
+    let logo_path = dir.path().join("logo.png");
+    RgbaImage::from_pixel(1000, 100, Rgba([200, 60, 20, 255]))
+        .save(&logo_path)
+        .unwrap();
+    let sp_path = dir.path().join("screenplay.json");
+    let sp: Screenplay = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "recording": {"path": "source.webm"},
+        "edit": {
+            "clips": [{"start_ms": 0, "end_ms": 1000}],
+            "cover": {"at_ms": 0},
+            "watermark": {
+                "image": "logo.png",
+                "text": "BRAND",
+                "position": "bottom_right",
+                "opacity": 1.0,
+                "height": 120
+            }
+        },
+        "render": {"width": 320, "height": 180, "fps": 24}
+    }))
+    .unwrap();
+    fs::write(&sp_path, serde_json::to_string_pretty(&sp).unwrap()).unwrap();
+    let info = VideoInfo {
+        width: 1280,
+        height: 720,
+        duration_ms: 1000.0,
+        codec: "h264".into(),
+        pixel_format: "yuv420p".into(),
+        fps: 30.0,
+        audio_streams: 0,
+    };
+    let story = CompiledStory::compile(&sp, &sp_path, &info).unwrap();
+
+    // compose_frame takes a source-resolution frame and resamples to render size.
+    let bg = RgbaImage::from_pixel(1280, 720, Rgba([20, 24, 30, 255]));
+    let frame = Compositor::new(&story).compose_frame(&story, &bg, 500.0);
+
+    // Near-white pixels mean the label survived; an oversized logo used to
+    // push it off-canvas entirely.
+    let mut text_hits = 0usize;
+    let mut logo_max_x = 0u32;
+    for (x, y, p) in frame.enumerate_pixels() {
+        if p[0] > 180 && p[1] > 180 && p[2] > 180 {
+            text_hits += 1;
+        }
+        if p[0] > 150 && p[1] < 100 && p[2] < 80 && y > 100 {
+            logo_max_x = logo_max_x.max(x);
+        }
+    }
+    assert!(text_hits > 0, "watermark text must stay inside the canvas");
+    assert!(logo_max_x < 320, "logo must not extend past the canvas");
+}
+
+#[test]
+fn watermark_clears_fast_forward_indicator() {
+    use stagecut::compositor::Compositor;
+    use stagecut::media::VideoInfo;
+
+    let dir = tempfile::tempdir().unwrap();
+    let logo_path = dir.path().join("logo.png");
+    RgbaImage::from_pixel(32, 32, Rgba([0, 255, 0, 255]))
+        .save(&logo_path)
+        .unwrap();
+    let sp_path = dir.path().join("screenplay.json");
+    let sp: Screenplay = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "recording": {"path": "source.webm"},
+        "edit": {
+            "clips": [{"start_ms": 0, "end_ms": 12000, "speed": 6.0}],
+            "cover": {"at_ms": 0},
+            "chapters": [{"start_ms": 0, "end_ms": 2000, "title": "Fast"}],
+            "style": {"chapter_bar_position": "top"},
+            "watermark": {
+                "image": "logo.png",
+                "position": "top_right",
+                "opacity": 1.0
+            }
+        },
+        "render": {"width": 320, "height": 180, "fps": 24}
+    }))
+    .unwrap();
+    fs::write(&sp_path, serde_json::to_string_pretty(&sp).unwrap()).unwrap();
+    let info = VideoInfo {
+        width: 1280,
+        height: 720,
+        duration_ms: 12000.0,
+        codec: "h264".into(),
+        pixel_format: "yuv420p".into(),
+        fps: 30.0,
+        audio_streams: 0,
+    };
+    let story = CompiledStory::compile(&sp, &sp_path, &info).unwrap();
+    assert!(!story.fast_forward.is_empty(), "fast-forward interval expected");
+
+    let bg = RgbaImage::from_pixel(1280, 720, Rgba([20, 24, 30, 255]));
+    let frame = Compositor::new(&story).compose_frame(&story, &bg, 1000.0);
+
+    // The fast-forward pill bottom is 22 (margin) + 37 (pill) + chapter
+    // clearance (~23) ~= 82. The watermark must start below it.
+    let mut logo_min_y = u32::MAX;
+    for (_x, y, p) in frame.enumerate_pixels() {
+        if p[1] > 200 && p[0] < 60 && p[2] < 60 {
+            logo_min_y = logo_min_y.min(y);
+        }
+    }
+    assert!(logo_min_y < u32::MAX, "watermark logo must render");
+    assert!(logo_min_y > 82, "watermark must not overlap the fast-forward pill");
+}
+
+#[test]
+fn watermark_stays_visible_on_small_canvas_with_fast_forward() {
+    use stagecut::compositor::Compositor;
+    use stagecut::media::VideoInfo;
+
+    let dir = tempfile::tempdir().unwrap();
+    let logo_path = dir.path().join("logo.png");
+    RgbaImage::from_pixel(32, 32, Rgba([0, 255, 0, 255]))
+        .save(&logo_path)
+        .unwrap();
+    let sp_path = dir.path().join("screenplay.json");
+    let sp: Screenplay = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "recording": {"path": "source.webm"},
+        "edit": {
+            "clips": [{"start_ms": 0, "end_ms": 12000, "speed": 6.0}],
+            "cover": {"at_ms": 0},
+            "chapters": [{"start_ms": 0, "end_ms": 2000, "title": "Fast"}],
+            "style": {"chapter_bar_position": "top"},
+            "watermark": {
+                "image": "logo.png",
+                "position": "top_right",
+                "opacity": 1.0
+            }
+        },
+        "render": {"width": 160, "height": 64, "fps": 24, "fit": true}
+    }))
+    .unwrap();
+    fs::write(&sp_path, serde_json::to_string_pretty(&sp).unwrap()).unwrap();
+    let info = VideoInfo {
+        width: 1280,
+        height: 720,
+        duration_ms: 12000.0,
+        codec: "h264".into(),
+        pixel_format: "yuv420p".into(),
+        fps: 30.0,
+        audio_streams: 0,
+    };
+    let story = CompiledStory::compile(&sp, &sp_path, &info).unwrap();
+    assert!(!story.fast_forward.is_empty(), "fast-forward interval expected");
+
+    let bg = RgbaImage::from_pixel(1280, 720, Rgba([20, 24, 30, 255]));
+    let frame = Compositor::new(&story).compose_frame(&story, &bg, 1000.0);
+
+    // The fast-forward clearance alone would push the logo start below y=64,
+    // clipping every row. The watermark must fall back to a visible position.
+    let mut logo_hits = 0usize;
+    for (_x, _y, p) in frame.enumerate_pixels() {
+        if p[1] > 200 && p[0] < 60 && p[2] < 60 {
+            logo_hits += 1;
+        }
+    }
+    assert!(logo_hits > 0, "watermark logo must remain visible on a small canvas");
+}
+
+#[test]
+fn top_right_watermark_clears_bottom_chapter_bar_on_small_canvas() {
+    use stagecut::compositor::Compositor;
+    use stagecut::media::VideoInfo;
+
+    let dir = tempfile::tempdir().unwrap();
+    let logo_path = dir.path().join("logo.png");
+    RgbaImage::from_pixel(32, 32, Rgba([0, 255, 0, 255]))
+        .save(&logo_path)
+        .unwrap();
+    let sp_path = dir.path().join("screenplay.json");
+    let sp: Screenplay = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "recording": {"path": "source.webm"},
+        "edit": {
+            "clips": [{"start_ms": 0, "end_ms": 12000, "speed": 6.0}],
+            "cover": {"at_ms": 0},
+            "chapters": [{"start_ms": 0, "end_ms": 2000, "title": "Fast"}],
+            "style": {"chapter_bar_position": "bottom"},
+            "watermark": {
+                "image": "logo.png",
+                "position": "top_right",
+                "opacity": 1.0,
+                "margin": 60
+            }
+        },
+        "render": {"width": 160, "height": 64, "fps": 24, "fit": true}
+    }))
+    .unwrap();
+    fs::write(&sp_path, serde_json::to_string_pretty(&sp).unwrap()).unwrap();
+    let info = VideoInfo {
+        width: 1280,
+        height: 720,
+        duration_ms: 12000.0,
+        codec: "h264".into(),
+        pixel_format: "yuv420p".into(),
+        fps: 30.0,
+        audio_streams: 0,
+    };
+    let story = CompiledStory::compile(&sp, &sp_path, &info).unwrap();
+    assert!(
+        !story.fast_forward.is_empty(),
+        "fast-forward interval expected"
+    );
+
+    let bg = RgbaImage::from_pixel(1280, 720, Rgba([20, 24, 30, 255]));
+    let frame = Compositor::new(&story).compose_frame(&story, &bg, 1000.0);
+
+    let band_h = stagecut::model::chapter_bar_band_height(frame.height());
+    let chapter_bar_top = frame.height().saturating_sub(band_h);
+    let mut logo_hits = 0usize;
+    let mut logo_max_y = 0u32;
+    for (_x, y, p) in frame.enumerate_pixels() {
+        if p[1] > 200 && p[0] < 60 && p[2] < 60 {
+            logo_hits += 1;
+            logo_max_y = logo_max_y.max(y);
+        }
+    }
+    assert!(
+        logo_hits > 0,
+        "watermark logo must remain visible on a small canvas"
+    );
+    assert!(
+        logo_max_y < chapter_bar_top,
+        "top-right watermark must clear the bottom chapter bar: logo bottom {logo_max_y}, chapter bar starts at {chapter_bar_top}"
+    );
+}
+
+#[test]
+fn top_right_watermark_clears_fast_forward_pill_with_bottom_chapters() {
+    use stagecut::compositor::Compositor;
+    use stagecut::media::VideoInfo;
+
+    let dir = tempfile::tempdir().unwrap();
+    let logo_path = dir.path().join("logo.png");
+    // Opaque green logo so any overlap with the dark fast-forward pill is obvious.
+    RgbaImage::from_pixel(32, 32, Rgba([0, 255, 0, 255]))
+        .save(&logo_path)
+        .unwrap();
+    let sp_path = dir.path().join("screenplay.json");
+    let sp: Screenplay = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "recording": {"path": "source.webm"},
+        "edit": {
+            "clips": [{"start_ms": 0, "end_ms": 12000, "speed": 6.0}],
+            "cover": {"at_ms": 0},
+            "chapters": [{"start_ms": 0, "end_ms": 2000, "title": "Fast"}],
+            "style": {"chapter_bar_position": "bottom"},
+            "watermark": {
+                "image": "logo.png",
+                "position": "top_right",
+                "opacity": 1.0,
+                "margin": 60
+            }
+        },
+        "render": {"width": 160, "height": 100, "fps": 24, "fit": true}
+    }))
+    .unwrap();
+    fs::write(&sp_path, serde_json::to_string_pretty(&sp).unwrap()).unwrap();
+    let info = VideoInfo {
+        width: 1280,
+        height: 720,
+        duration_ms: 12000.0,
+        codec: "h264".into(),
+        pixel_format: "yuv420p".into(),
+        fps: 30.0,
+        audio_streams: 0,
+    };
+    let story = CompiledStory::compile(&sp, &sp_path, &info).unwrap();
+    assert!(!story.fast_forward.is_empty(), "fast-forward interval expected");
+
+    let bg = RgbaImage::from_pixel(1280, 720, Rgba([20, 24, 30, 255]));
+    let frame = Compositor::new(&story).compose_frame(&story, &bg, 1000.0);
+
+    // A fast-forward pill is drawn near (120, 52). The watermark is opaque and
+    // painted last, so a collision replaces the dark pill pixels with green.
+    // Assert the pill's right half stays dark and that the logo remains visible.
+    let mut logo_hits = 0usize;
+    for (x, y, p) in frame.enumerate_pixels() {
+        if p[1] > 200 && p[0] < 60 && p[2] < 60 {
+            logo_hits += 1;
+        }
+        if (120..160).contains(&x) && (48..58).contains(&y) {
+            assert!(
+                !(p[1] > 200 && p[0] < 60 && p[2] < 60),
+                "watermark logo must not cover the fast-forward pill at ({x}, {y})"
+            );
+        }
+    }
+    assert!(logo_hits > 0, "watermark logo must remain visible");
+}
