@@ -153,9 +153,26 @@ impl CursorTrack {
                                 button: *button,
                             });
                         } else {
-                            let last_mut = waypoints.last_mut().unwrap();
-                            last_mut.is_drag = true;
-                            last_mut.button = *button;
+                            let last = waypoints.last().unwrap();
+                            if last.is_click {
+                                // The preceding click keeps its own button for the
+                                // ripple tint. Starting the drag on a separate
+                                // waypoint lets both annotations retain the button
+                                // that was actually recorded for each.
+                                let mid_t = (last.at_ms + (*at_ms - last.at_ms) * 0.5).min(*at_ms);
+                                waypoints.push(Waypoint {
+                                    at_ms: mid_t,
+                                    pos: [from.x, from.y],
+                                    is_click: false,
+                                    is_double_click: false,
+                                    is_drag: true,
+                                    button: *button,
+                                });
+                            } else {
+                                let last_mut = waypoints.last_mut().unwrap();
+                                last_mut.is_drag = true;
+                                last_mut.button = *button;
+                            }
                         }
                     } else {
                         waypoints.push(Waypoint {

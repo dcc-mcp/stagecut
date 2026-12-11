@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use anyhow::{bail, Result};
@@ -267,8 +268,17 @@ pub fn apply_redaction(img: &mut RgbaImage, rect: Rect, style: RedactionStyle) {
     }
 }
 
-/// Apply a translucent frosted-white blur privacy mask:
-/// 3-pass separable box blur destroys text legibility, then blends a frosted white glass veil + soft border.
+/// Source-independent opaque base for frosted redactions. Every pixel inside a
+/// redacted region is filled with this value, so no average color or shape from
+/// the private area can leak into the output.
+const FROSTED_REDACTION_BASE: [f32; 3] = [168.0, 176.0, 192.0];
+
+/// Apply a translucent frosted-glass privacy mask.
+///
+/// The region is filled with `FROSTED_REDACTION_BASE`, a source-independent
+/// opaque value, then a subtle glass veil and a translucent rim give it a
+/// frosted appearance. The output never depends on the source pixels inside
+/// the region.
 pub fn apply_frosted_redaction(img: &mut RgbaImage, rect: Rect) {
     let iw = img.width() as i32;
     let ih = img.height() as i32;
@@ -282,64 +292,17 @@ pub fn apply_frosted_redaction(img: &mut RgbaImage, rect: Rect) {
         return;
     }
 
-    let mut buf: Vec<[f32; 3]> = Vec::with_capacity(rw * rh);
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let p = img.get_pixel(x as u32, y as u32);
-            buf.push([p[0] as f32, p[1] as f32, p[2] as f32]);
-        }
-    }
-
-    let rad = ((rw.min(rh) as i32 / 2).clamp(6, 16)) as usize;
-    let mut tmp = vec![[0.0_f32; 3]; rw * rh];
-    for _pass in 0..3 {
-        // Horizontal blur pass
-        for y in 0..rh {
-            let row = y * rw;
-            for x in 0..rw {
-                let lo = x.saturating_sub(rad);
-                let hi = (x + rad).min(rw - 1);
-                let cnt = (hi - lo + 1) as f32;
-                let mut sum = [0.0_f32; 3];
-                for sx in lo..=hi {
-                    let c = buf[row + sx];
-                    sum[0] += c[0];
-                    sum[1] += c[1];
-                    sum[2] += c[2];
-                }
-                tmp[row + x] = [sum[0] / cnt, sum[1] / cnt, sum[2] / cnt];
-            }
-        }
-        // Vertical blur pass
-        for y in 0..rh {
-            let lo = y.saturating_sub(rad);
-            let hi = (y + rad).min(rh - 1);
-            let cnt = (hi - lo + 1) as f32;
-            for x in 0..rw {
-                let mut sum = [0.0_f32; 3];
-                for sy in lo..=hi {
-                    let c = tmp[sy * rw + x];
-                    sum[0] += c[0];
-                    sum[1] += c[1];
-                    sum[2] += c[2];
-                }
-                buf[y * rw + x] = [sum[0] / cnt, sum[1] / cnt, sum[2] / cnt];
-            }
-        }
-    }
-
-    // Blend a very subtle frosted-glass veil (alpha ~0.05 per pass, ~0.10 across pre+post passes)
-    // over the strongly blurred region so it blends naturally into dark DCC toolbars and light UIs.
+    // Blend a subtle frosted-glass veil over the source-independent base so the
+    // panel reads as light glass on dark toolbars and light UIs alike.
     let veil_a = 0.05_f32;
     let inv_a = 1.0 - veil_a;
     let veil_rgb = [245.0_f32, 248.0_f32, 255.0_f32];
+    let base_r = (FROSTED_REDACTION_BASE[0] * inv_a + veil_rgb[0] * veil_a).round().clamp(0.0, 255.0) as u8;
+    let base_g = (FROSTED_REDACTION_BASE[1] * inv_a + veil_rgb[1] * veil_a).round().clamp(0.0, 255.0) as u8;
+    let base_b = (FROSTED_REDACTION_BASE[2] * inv_a + veil_rgb[2] * veil_a).round().clamp(0.0, 255.0) as u8;
     for y in 0..rh {
         for x in 0..rw {
-            let c = buf[y * rw + x];
-            let r = (c[0] * inv_a + veil_rgb[0] * veil_a).round().clamp(0.0, 255.0) as u8;
-            let g = (c[1] * inv_a + veil_rgb[1] * veil_a).round().clamp(0.0, 255.0) as u8;
-            let b = (c[2] * inv_a + veil_rgb[2] * veil_a).round().clamp(0.0, 255.0) as u8;
-            img.put_pixel((x0 + x as i32) as u32, (y0 + y as i32) as u32, Rgba([r, g, b, 255]));
+            img.put_pixel((x0 + x as i32) as u32, (y0 + y as i32) as u32, Rgba([base_r, base_g, base_b, 255]));
         }
     }
 
@@ -500,7 +463,12 @@ fn draw_highlight_label(
     }
 
     let text_x = bx + pad_x * 0.75 + dot_r * 3.0;
-    draw_text_centered_y(img, text, text_x, by + badge_h * 0.5, font_size, [255, 255, 255], opacity);
+    // The badge is capped to the canvas width; fit the label to the remaining
+    // content width so a long label stays inside the pill instead of spilling
+    // past the image edge.
+    let content_w = (badge_w - (text_x - bx) - pad_x * 0.5).max(0.0);
+    let fitted = fit_text_width(text, font_size, content_w);
+    draw_text_centered_y(img, &fitted, text_x, by + badge_h * 0.5, font_size, [255, 255, 255], opacity);
 }
 
 fn button_tint(button: Button, accent: [u8; 3]) -> [u8; 3] {
@@ -924,6 +892,35 @@ pub fn measure_text_width(text: &str, font_size: f32) -> f32 {
         prev = Some(ch);
     }
     width
+}
+
+/// Truncate `text` to `max_width` at `font_size`, appending an ellipsis when
+/// clipped. Returns the original text unchanged when it already fits.
+pub fn fit_text_width<'a>(text: &'a str, font_size: f32, max_width: f32) -> Cow<'a, str> {
+    if max_width <= 0.0 || measure_text_width(text, font_size) <= max_width {
+        return Cow::Borrowed(text);
+    }
+    let font = embedded_font();
+    let ellipsis = "…";
+    let budget = (max_width - measure_text_width(ellipsis, font_size)).max(0.0);
+    let mut fitted = String::new();
+    let mut width = 0.0_f32;
+    let mut prev: Option<char> = None;
+    for ch in text.chars() {
+        let mut advance = 0.0_f32;
+        if let Some(p) = prev {
+            advance += font.horizontal_kern(p, ch, font_size).unwrap_or(0.0);
+        }
+        advance += font.metrics(ch, font_size).advance_width;
+        if width + advance > budget {
+            break;
+        }
+        width += advance;
+        fitted.push(ch);
+        prev = Some(ch);
+    }
+    fitted.push_str(ellipsis);
+    Cow::Owned(fitted)
 }
 
 /// Draw `text` with left edge at `x` and vertical center at `center_y`.

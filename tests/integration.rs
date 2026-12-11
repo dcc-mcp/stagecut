@@ -635,6 +635,33 @@ fn frosted_and_solid_black_redaction_styles_work() {
     let p_adj = f_frosted.get_pixel(102, 60);
     assert!((p_mid[0] as i32 - p_adj[0] as i32).abs() < 12, "expected blurred smoothness");
 
+    // Privacy: the frosted output must not depend on the source pixels inside the
+    // redacted region. The same geometry over a bright red vs. dark green region
+    // must produce byte-identical pixels — no average color or shape leaks.
+    let mut red_region = RgbaImage::from_pixel(320, 180, Rgba([0, 0, 0, 255]));
+    let mut green_region = RgbaImage::from_pixel(320, 180, Rgba([0, 0, 0, 255]));
+    for y in 0..180 {
+        for x in 0..320 {
+            let inside = (40..160).contains(&x) && (40..80).contains(&y);
+            if inside {
+                red_region.put_pixel(x, y, Rgba([240, 20, 20, 255]));
+                green_region.put_pixel(x, y, Rgba([20, 200, 40, 255]));
+            }
+        }
+    }
+    let comp_frosted = Compositor::new(&frosted_story);
+    let f_red = comp_frosted.compose_frame(&frosted_story, &red_region, 200.0);
+    let f_green = comp_frosted.compose_frame(&frosted_story, &green_region, 200.0);
+    for y in 40..80 {
+        for x in 40..160 {
+            assert_eq!(
+                f_red.get_pixel(x, y),
+                f_green.get_pixel(x, y),
+                "frosted redaction leaked source color at ({x},{y})"
+            );
+        }
+    }
+
     // Explicit solid_black remains pure opaque black
     let black_sp: Screenplay = serde_json::from_value(serde_json::json!({
         "version": 1,
@@ -651,4 +678,57 @@ fn frosted_and_solid_black_redaction_styles_work() {
     let black_story = CompiledStory::compile(&black_sp, Path::new("sp.json"), &info).unwrap();
     let f_black = Compositor::new(&black_story).compose_frame(&black_story, &striped, 200.0);
     assert_eq!(*f_black.get_pixel(100, 60), Rgba([0, 0, 0, 255]));
+}
+
+#[test]
+fn drag_start_does_not_overwrite_preceding_click_button() {
+    use stagecut::model::CompiledStory;
+    use stagecut::screenplay::{Button, Screenplay};
+
+    let info = stagecut::media::VideoInfo {
+        width: 640,
+        height: 360,
+        duration_ms: 3000.0,
+        codec: "vp9".into(),
+        pixel_format: "yuv420p".into(),
+        fps: 24.0,
+        audio_streams: 0,
+    };
+    let sp: Screenplay = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "recording": {
+            "path": "source.webm",
+            "events": [
+                { "type": "click", "source_ms": 500, "position": { "x": 200, "y": 120 }, "button": "right" },
+                { "type": "drag", "source_ms": 700, "from": { "x": 200, "y": 120 }, "to": { "x": 440, "y": 240 }, "button": "left" }
+            ]
+        },
+        "edit": {
+            "clips": [{ "start_ms": 0, "end_ms": 2600 }],
+            "cover": { "at_ms": 0 }
+        }
+    }))
+    .unwrap();
+    let story = CompiledStory::compile(&sp, Path::new("screenplay.json"), &info).unwrap();
+    let track = CursorTrack::build(&story);
+
+    // The click ripple at 550ms must still be tinted Right even though a left
+    // drag starts from the same position shortly afterward.
+    let ripples = track.click_ripples_at(550.0);
+    assert_eq!(ripples.len(), 1, "expected the preceding click's ripple");
+    assert!(
+        matches!(ripples[0].button, Button::Right),
+        "drag must not overwrite the click's recorded button"
+    );
+}
+
+#[test]
+fn long_highlight_label_is_fit_to_badge() {
+    use stagecut::compositor::{fit_text_width, measure_text_width};
+
+    let long = "This is an extremely long highlight label that will not fit inside the badge";
+    let fitted = fit_text_width(long, 17.0, 120.0);
+    assert!(measure_text_width(&fitted, 17.0) <= 120.0, "fitted label must respect the badge width");
+    assert!(fitted.ends_with('…'), "clipped label must end with an ellipsis");
+    assert_eq!(fit_text_width("Short", 17.0, 120.0), "Short", "fitting labels stay unchanged");
 }
