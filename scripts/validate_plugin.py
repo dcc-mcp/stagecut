@@ -32,6 +32,29 @@ def cargo_version() -> str:
     raise ValueError("Missing [package] version in Cargo.toml")
 
 
+def check_release_please_extra_files() -> None:
+    """Ensure release-please never tries to bump a workflow file.
+
+    Release Please commits version changes through the Git Data API with the
+    job's GITHUB_TOKEN. That token can never write files under
+    ``.github/workflows/`` (there is no permission scope that allows it), so a
+    workflow path in ``extra-files`` makes every release PR fail with
+    "Error adding to tree" and a merge to main produces no version PR.
+    """
+    config = json.loads((ROOT / "release-please-config.json").read_text(encoding="utf-8"))
+    extra_files = config["packages"]["."].get("extra-files", [])
+    workflow_paths = []
+    for entry in extra_files:
+        path = entry.get("path", "") if isinstance(entry, dict) else entry
+        if isinstance(path, str) and path.startswith(".github/workflows/"):
+            workflow_paths.append(path)
+    if workflow_paths:
+        raise ValueError(
+            "release-please-config.json must not list .github/workflows/ files in "
+            "extra-files; GITHUB_TOKEN cannot write them: " + ", ".join(workflow_paths)
+        )
+
+
 def parse_frontmatter(skill_md: Path) -> tuple[dict, str]:
     raw = skill_md.read_text(encoding="utf-8")
     parts = re.split(r"(?m)^---[ \t]*$", raw, maxsplit=2)
@@ -91,6 +114,7 @@ def main() -> int:
     release_manifest = json.loads((ROOT / ".release-please-manifest.json").read_text(encoding="utf-8"))
     if release_manifest.get(".") != version:
         raise ValueError("Release Please manifest version must match Cargo.toml")
+    check_release_please_extra_files()
 
     # 1. Verify zero stray binary artifacts in repo
     for path in ROOT.rglob("*"):

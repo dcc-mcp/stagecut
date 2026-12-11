@@ -73,8 +73,7 @@
         },
         "plugins/stagecut/skills/stagecut/SKILL.md",
         "plugins/stagecut/skills/pr-demo-video/SKILL.md",
-        "plugins/stagecut/skills/dcc-demo-video/SKILL.md",
-        ".github/workflows/pr-demo-video.yml"
+        "plugins/stagecut/skills/dcc-demo-video/SKILL.md"
       ]
     }
   }
