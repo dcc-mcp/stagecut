@@ -26,6 +26,9 @@ pub fn embedded_font() -> &'static Font {
 
 const INPUT_BADGE_DURATION_MS: f64 = 1100.0;
 const FADE_MS: f64 = 140.0;
+// Shared fast-forward indicator geometry so HUD clearance stays in sync.
+const FF_MARGIN: f32 = 22.0;
+const FF_PILL_H: f32 = 37.0;
 
 // Original 256x256 geometric dart cursor contour anchored near tip (32, 28).
 const CURSOR_DART: &[(f32, f32)] = &[
@@ -870,26 +873,44 @@ fn draw_watermark(
 
     let iw = img.width() as f32;
     let ih = img.height() as f32;
-    let margin = wm.margin as f32 * scale_ui;
-    let target_h = (wm.height as f32 * scale_ui).clamp(12.0, ih * 0.25);
+    // Watermark height/margin are authored in 720p reference pixels, so they
+    // scale against a 720p baseline rather than the 540p UI scale used for HUDs.
+    let scale_720 = (ih / 720.0).clamp(0.25, 2.0);
+    let margin = wm.margin as f32 * scale_720;
+    // Bound the minimum by the available height so clamp bounds stay ordered
+    // on tiny canvases (a 64x36 frame must not panic on a text-only watermark).
+    let max_h = (ih * 0.25).max(1.0);
+    let target_h = (wm.height as f32 * scale_720).clamp(max_h.min(12.0), max_h);
     let font_sz = (13.5 * scale_ui).clamp(10.0, 24.0);
     let inner_gap = 8.0 * scale_ui;
 
-    let logo_dims = wm.image.as_ref().map(|logo| {
-        let aspect = logo.width() as f32 / (logo.height().max(1) as f32);
-        let h = target_h.round().max(1.0) as u32;
-        let w = (target_h * aspect).round().max(1.0) as u32;
-        (w, h)
-    });
-    let text_w = wm
+    let has_text = wm.text.is_some();
+    let pad_x = if has_text { 11.0 * scale_ui } else { 0.0 };
+    let pad_y = if has_text { 6.0 * scale_ui } else { 0.0 };
+    // Content area is the box minus horizontal padding; a logo must fit here
+    // and leave room for text when both are present.
+    let box_w_limit = (iw - margin * 2.0).max(24.0);
+    let mut text_w = wm
         .text
         .as_deref()
         .map(|t| measure_text_width(t, font_sz))
         .unwrap_or(0.0);
 
-    let has_text = wm.text.is_some();
-    let pad_x = if has_text { 11.0 * scale_ui } else { 0.0 };
-    let pad_y = if has_text { 6.0 * scale_ui } else { 0.0 };
+    let logo_dims = wm.image.as_ref().map(|logo| {
+        let aspect = logo.width() as f32 / (logo.height().max(1) as f32);
+        let gap = if has_text { inner_gap } else { 0.0 };
+        let text_need = if has_text { (text_w + pad_x * 0.5).min(box_w_limit) } else { 0.0 };
+        let logo_budget = (box_w_limit - pad_x * 2.0 - gap - text_need).max(1.0);
+        // Never let an extreme aspect ratio produce a zero/oversized logo.
+        let w = (target_h * aspect).round().max(1.0).min(logo_budget).max(1.0);
+        let h = (w / aspect).round().max(1.0).min(target_h.round().max(1.0));
+        // Shrinking the width may shrink text width too; keep content within box.
+        if has_text {
+            let used_logo = w;
+            text_w = text_w.min((box_w_limit - pad_x * 2.0 - used_logo - gap).max(0.0));
+        }
+        (w.max(1.0).round() as u32, h.max(1.0).round() as u32)
+    });
     let content_w = logo_dims.map(|(w, _)| w as f32).unwrap_or(0.0)
         + if logo_dims.is_some() && has_text {
             inner_gap
@@ -907,7 +928,14 @@ fn draw_watermark(
 
     let extra_top = if has_top_chapters { 38.0 * scale_ui } else { 0.0 };
     let extra_bottom = if has_bottom_chapters { 38.0 * scale_ui } else { 0.0 };
-    let extra_top_right = if has_fast_forward { 48.0 * scale_ui } else { 0.0 };
+    // The top-right watermark's y is `margin + extra_top + extra_top_right`.
+    // The fast-forward pill occupies y = FF_MARGIN + extra_top .. + FF_PILL_H,
+    // so add just enough clearance to start below its bottom edge plus a gap.
+    let extra_top_right = if has_fast_forward {
+        (FF_MARGIN + FF_PILL_H + 6.0 - margin).max(0.0)
+    } else {
+        0.0
+    };
 
     let (bx, by) = match wm.position {
         WatermarkPosition::TopLeft => (margin, margin + extra_top),
@@ -999,13 +1027,13 @@ fn draw_fast_forward_pill(
     };
 
     let font_size = 17.0_f32;
-    let pill_h = 37.0_f32;
+    let pill_h = FF_PILL_H;
     let pill_w = if show_elapsed {
         (measure_text_width(&elapsed_label, font_size) + 54.0).ceil()
     } else {
         48.0
     };
-    let margin = 22.0_f32;
+    let margin = FF_MARGIN;
     let px = (img.width() as f32 - pill_w - margin).max(4.0);
     let py = margin + if has_top_chapters { 38.0 * scale_ui } else { 0.0 };
 
