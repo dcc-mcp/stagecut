@@ -489,3 +489,166 @@ fn omitted_render_uses_720p_24fps_and_preserves_source_aspect_ratio() {
     assert_eq!(*frame.get_pixel(999, 360), red);
     assert_eq!(*frame.get_pixel(1000, 360), Rgba([0, 0, 0, 255]));
 }
+
+#[test]
+fn click_ripples_drag_trail_and_labeled_highlight_render() {
+    use stagecut::compositor::Compositor;
+    use stagecut::media::VideoInfo;
+
+    let info = VideoInfo {
+        width: 640,
+        height: 360,
+        duration_ms: 3000.0,
+        codec: "vp9".into(),
+        pixel_format: "yuv420p".into(),
+        fps: 24.0,
+        audio_streams: 0,
+    };
+
+    // Empty highlight label must be rejected
+    let bad: Screenplay = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "recording": { "path": "source.webm" },
+        "edit": {
+            "clips": [{ "start_ms": 0, "end_ms": 2000 }],
+            "cover": { "at_ms": 0 },
+            "highlights": [
+                { "start_ms": 100, "end_ms": 900, "rect": { "x": 40, "y": 40, "width": 80, "height": 40 }, "label": "   " }
+            ]
+        }
+    }))
+    .unwrap();
+    assert!(CompiledStory::compile(&bad, Path::new("screenplay.json"), &info).is_err());
+
+    let settings: Screenplay = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "recording": {
+            "path": "source.webm",
+            "events": [
+                { "type": "click", "source_ms": 500, "position": { "x": 160, "y": 180 }, "button": "left" },
+                { "type": "double_click", "source_ms": 1200, "position": { "x": 320, "y": 180 }, "button": "right" },
+                { "type": "drag", "source_ms": 2200, "from": { "x": 200, "y": 120 }, "to": { "x": 440, "y": 240 }, "button": "left" }
+            ]
+        },
+        "edit": {
+            "clips": [{ "start_ms": 0, "end_ms": 2600 }],
+            "cover": { "at_ms": 0 },
+            "highlights": [
+                {
+                    "start_ms": 200,
+                    "end_ms": 1000,
+                    "rect": { "x": 420, "y": 140, "width": 140, "height": 60 },
+                    "label": "Toggle CrownVis"
+                }
+            ]
+        },
+        "render": { "width": 640, "height": 360, "fps": 24 }
+    }))
+    .unwrap();
+
+    let story = CompiledStory::compile(&settings, Path::new("screenplay.json"), &info).unwrap();
+    let track = CursorTrack::build(&story);
+
+    // Single click emits 1 ripple; double-click emits 2 staggered ripples
+    assert_eq!(track.click_ripples_at(580.0).len(), 1);
+    assert_eq!(track.click_ripples_at(1360.0).len(), 2);
+
+    let bg = RgbaImage::from_pixel(640, 360, Rgba([0, 0, 0, 255]));
+    let comp = Compositor::new(&story);
+
+    // At 580ms: click ripple around (160, 180) and labeled highlight above (420, 140) must paint non-black pixels
+    let f_click = comp.compose_frame(&story, &bg, 580.0);
+    let ripple_lit = (130..190)
+        .flat_map(|x| (150..210).map(move |y| (x, y)))
+        .filter(|&(x, y)| {
+            let p = f_click.get_pixel(x, y);
+            p[0] > 10 || p[1] > 10 || p[2] > 10
+        })
+        .count();
+    assert!(ripple_lit > 40, "expected visible click ripple pixels, got {ripple_lit}");
+
+    // Label callout pill renders just above y=140 around x=420..560
+    let label_lit = (420..560)
+        .flat_map(|x| (105..138).map(move |y| (x, y)))
+        .filter(|&(x, y)| {
+            let p = f_click.get_pixel(x, y);
+            p[0] > 20 || p[1] > 20 || p[2] > 20
+        })
+        .count();
+    assert!(label_lit > 80, "expected visible highlight label badge pixels, got {label_lit}");
+
+    // Mid-drag (~2120ms, after approach waypoint) must render active drag segment
+    let sample = track.sample_at(2120.0).unwrap();
+    assert!(track.active_drag_at(2120.0, sample.position).is_some());
+    let f_drag = comp.compose_frame(&story, &bg, 2120.0);
+    let drag_lit = (190..450)
+        .flat_map(|x| (110..250).map(move |y| (x, y)))
+        .filter(|&(x, y)| {
+            let p = f_drag.get_pixel(x, y);
+            p[0] > 10 || p[1] > 10 || p[2] > 10
+        })
+        .count();
+    assert!(drag_lit > 30, "expected visible drag trail pixels, got {drag_lit}");
+}
+
+#[test]
+fn frosted_and_solid_black_redaction_styles_work() {
+    use stagecut::compositor::Compositor;
+    use stagecut::media::VideoInfo;
+
+    let info = VideoInfo {
+        width: 320,
+        height: 180,
+        duration_ms: 1000.0,
+        codec: "vp9".into(),
+        pixel_format: "yuv420p".into(),
+        fps: 24.0,
+        audio_streams: 0,
+    };
+
+    // High-contrast striped text-like image
+    let mut striped = RgbaImage::new(320, 180);
+    for y in 0..180 {
+        for x in 0..320 {
+            let v = if (x / 2) % 2 == 0 { 20 } else { 230 };
+            striped.put_pixel(x, y, Rgba([v, v, v, 255]));
+        }
+    }
+
+    // Default redaction_style is "frosted" (translucent frosted-white blur)
+    let frosted_sp: Screenplay = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "recording": { "path": "source.webm" },
+        "edit": {
+            "clips": [{ "start_ms": 0, "end_ms": 1000 }],
+            "cover": { "at_ms": 0 },
+            "redactions": [{ "start_ms": 0, "end_ms": 1000, "rect": { "x": 40, "y": 40, "width": 120, "height": 40 } }]
+        },
+        "render": { "width": 320, "height": 180, "fps": 24 }
+    }))
+    .unwrap();
+    let frosted_story = CompiledStory::compile(&frosted_sp, Path::new("sp.json"), &info).unwrap();
+    let f_frosted = Compositor::new(&frosted_story).compose_frame(&frosted_story, &striped, 200.0);
+    let p_mid = f_frosted.get_pixel(100, 60);
+    // Subtle frosted blur must be brighter than black, smooth (no harsh stripes), and not blown-out white
+    assert!(p_mid[0] > 120 && p_mid[0] < 210, "expected subtle frosted blur, got {p_mid:?}");
+    let p_adj = f_frosted.get_pixel(102, 60);
+    assert!((p_mid[0] as i32 - p_adj[0] as i32).abs() < 12, "expected blurred smoothness");
+
+    // Explicit solid_black remains pure opaque black
+    let black_sp: Screenplay = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "recording": { "path": "source.webm" },
+        "edit": {
+            "clips": [{ "start_ms": 0, "end_ms": 1000 }],
+            "cover": { "at_ms": 0 },
+            "redactions": [{ "start_ms": 0, "end_ms": 1000, "rect": { "x": 40, "y": 40, "width": 120, "height": 40 } }],
+            "style": { "redaction_style": "solid_black" }
+        },
+        "render": { "width": 320, "height": 180, "fps": 24 }
+    }))
+    .unwrap();
+    let black_story = CompiledStory::compile(&black_sp, Path::new("sp.json"), &info).unwrap();
+    let f_black = Compositor::new(&black_story).compose_frame(&black_story, &striped, 200.0);
+    assert_eq!(*f_black.get_pixel(100, 60), Rgba([0, 0, 0, 255]));
+}

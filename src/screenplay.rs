@@ -314,7 +314,7 @@ pub struct Caption {
     pub text: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Overlay {
     /// Inclusive story time.
@@ -324,6 +324,25 @@ pub struct Overlay {
     #[schemars(range(min = 1))]
     pub end_ms: i64,
     pub rect: Rect,
+    /// Optional concise callout label rendered beside a highlight box (ignored on redactions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RedactionStyle {
+    /// Translucent frosted-white blur mask (strong blur + white glass veil).
+    Frosted,
+    /// Solid opaque black rectangle.
+    SolidBlack,
+}
+
+impl Default for RedactionStyle {
+    fn default() -> Self {
+        RedactionStyle::Frosted
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -340,6 +359,9 @@ pub struct Style {
     /// Keep the selected region centered and disable cursor flourishes and click bounce.
     #[serde(default)]
     pub reduced_motion: bool,
+    /// Visual style for redaction masks: "frosted" (default translucent white blur) or "solid_black".
+    #[serde(default)]
+    pub redaction_style: RedactionStyle,
 }
 
 impl Default for Style {
@@ -349,6 +371,7 @@ impl Default for Style {
             cursor_size: default_cursor_size(),
             camera_response_ms: default_camera_response_ms(),
             reduced_motion: false,
+            redaction_style: RedactionStyle::Frosted,
         }
     }
 }

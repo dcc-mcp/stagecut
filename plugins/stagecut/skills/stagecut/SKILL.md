@@ -40,7 +40,7 @@ compact H.264 MP4 for chat and social sharing, VP9 WebM for PR demos, and annota
 
 ## Plan the walkthrough
 
-Record the actual tool against a safe input. Show what it does, the named operation, and the verified result. Hold before the first action and after the result, use a gentle opening and closing fade, and caption visible control names. For teaching demos, include the prerequisites and a realistic recovery path. [Tool demo production](references/tool-demo-production.md)
+Record the actual tool against a safe input. Show what it does, the named operation, and the verified result. Keep the active tool and the affected subject clearly composed together, use real DCC-CUA mouse clicks and drags for interactive rig pulling or UI toggles (never fabricate clicks over blank or unrepainted panels; audit every click frame with `stagecut frame`), pair headless/typed steps with labeled `edit.highlights` or Agent Buddy cues, and for plugin demos show plugin loading, official-doc-aligned usage, and verified output. Hold before the first action and after the result, use a gentle opening and closing fade, and caption visible control names. [Tool demo production](references/tool-demo-production.md)
 
 Choose the story structure for a PR demo, showcase, demo reel, or how-to. [Demo formats](references/demo-formats.md)
 
@@ -70,9 +70,12 @@ stagecut doctor --json
 Use the project-owned DCC-CUA route. Start with `stagecut ensure-cua --status --json`
 and run `stagecut ensure-cua` to start the existing shared host. Use `--yes` when authorized to install or repair its component.
 Before the first observation or input, identify the exact target and report
-`provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`. Use scoped `dccmcp ui-control`
-for registered DCC apps and the official `dccmcp cua --` route for browser and non-DCC
-windows. Verify the actual post-action state. For a floating DCC tool, bind its panel for input and its owning host window for StageCut recording.
+`provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`. Use the canonical
+**`dccmcp cua --`** route as the primary UI-control surface for DCC, browser,
+and non-DCC windows (`dccmcp ui-control` is only a legacy adapter-sidecar
+fallback when explicitly advertised). Verify the actual post-action state. For
+a floating DCC tool, bind its panel for input and its owning host window for
+StageCut recording.
 See [DCC showcase workflow](references/dcc-showcase-workflow.md).
 
 ### Desktop, native app, or DCC window

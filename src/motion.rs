@@ -1,6 +1,7 @@
 use serde::Serialize;
 
 use crate::model::{CompiledCameraKeyframe, CompiledStory, MappedPointerEvent};
+use crate::screenplay::Button;
 
 const REST_ANGLE_DEG: f64 = 134.0;
 const REST_DIR: [f64; 2] = [-0.694_658_370_458_997_3, 0.719_339_800_338_651_2];
@@ -29,6 +30,21 @@ pub struct MotionPoint {
     pub rotation: f64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ClickRipple {
+    pub position: [f64; 2],
+    pub progress: f64,
+    pub button: Button,
+    pub secondary: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DragSegment {
+    pub from: [f64; 2],
+    pub to: [f64; 2],
+    pub button: Button,
+}
+
 #[derive(Debug, Clone)]
 struct Waypoint {
     at_ms: f64,
@@ -36,6 +52,7 @@ struct Waypoint {
     is_click: bool,
     is_double_click: bool,
     is_drag: bool,
+    button: Button,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -78,10 +95,14 @@ impl CursorTrack {
                         is_click: false,
                         is_double_click: false,
                         is_drag: false,
+                        button: Button::Left,
                     });
                 }
                 MappedPointerEvent::Click {
-                    at_ms, position, ..
+                    at_ms,
+                    position,
+                    button,
+                    ..
                 } => {
                     // Add an approach dwell waypoint before clicks if there is a preceding pause.
                     insert_approach_waypoint(&mut waypoints, *at_ms, [position.x, position.y]);
@@ -91,10 +112,14 @@ impl CursorTrack {
                         is_click: true,
                         is_double_click: false,
                         is_drag: false,
+                        button: *button,
                     });
                 }
                 MappedPointerEvent::DoubleClick {
-                    at_ms, position, ..
+                    at_ms,
+                    position,
+                    button,
+                    ..
                 } => {
                     insert_approach_waypoint(&mut waypoints, *at_ms, [position.x, position.y]);
                     waypoints.push(Waypoint {
@@ -103,10 +128,15 @@ impl CursorTrack {
                         is_click: true,
                         is_double_click: true,
                         is_drag: false,
+                        button: *button,
                     });
                 }
                 MappedPointerEvent::Drag {
-                    at_ms, from, to, ..
+                    at_ms,
+                    from,
+                    to,
+                    button,
+                    ..
                 } => {
                     insert_approach_waypoint(&mut waypoints, *at_ms, [from.x, from.y]);
                     // If cursor isn't already at `from`, arrive at `from` slightly before drag.
@@ -120,9 +150,12 @@ impl CursorTrack {
                                 is_click: false,
                                 is_double_click: false,
                                 is_drag: true,
+                                button: *button,
                             });
                         } else {
-                            waypoints.last_mut().unwrap().is_drag = true;
+                            let last_mut = waypoints.last_mut().unwrap();
+                            last_mut.is_drag = true;
+                            last_mut.button = *button;
                         }
                     } else {
                         waypoints.push(Waypoint {
@@ -131,6 +164,7 @@ impl CursorTrack {
                             is_click: false,
                             is_double_click: false,
                             is_drag: true,
+                            button: *button,
                         });
                     }
                     waypoints.push(Waypoint {
@@ -139,6 +173,7 @@ impl CursorTrack {
                         is_click: false,
                         is_double_click: false,
                         is_drag: false,
+                        button: *button,
                     });
                 }
             }
@@ -266,6 +301,59 @@ impl CursorTrack {
         }
         1.0
     }
+
+    /// Expanding visual ripple rings for clicks and double-clicks at `at_ms`.
+    pub fn click_ripples_at(&self, at_ms: f64) -> Vec<ClickRipple> {
+        const RIPPLE_MS: f64 = 420.0;
+        const DOUBLE_OFFSET_MS: f64 = 120.0;
+        if self.reduced_motion {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for wp in &self.waypoints {
+            if !wp.is_click {
+                continue;
+            }
+            let dt = at_ms - wp.at_ms;
+            if (0.0..RIPPLE_MS).contains(&dt) {
+                out.push(ClickRipple {
+                    position: wp.pos,
+                    progress: (dt / RIPPLE_MS).clamp(0.0, 1.0),
+                    button: wp.button,
+                    secondary: false,
+                });
+            }
+            if wp.is_double_click {
+                let dt2 = dt - DOUBLE_OFFSET_MS;
+                if (0.0..RIPPLE_MS).contains(&dt2) {
+                    out.push(ClickRipple {
+                        position: wp.pos,
+                        progress: (dt2 / RIPPLE_MS).clamp(0.0, 1.0),
+                        button: wp.button,
+                        secondary: true,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Active drag origin-to-cursor segment when a drag gesture is in progress.
+    pub fn active_drag_at(&self, at_ms: f64, current_pos: [f64; 2]) -> Option<DragSegment> {
+        if self.reduced_motion {
+            return None;
+        }
+        for pair in self.waypoints.windows(2) {
+            if pair[0].is_drag && at_ms >= pair[0].at_ms && at_ms < pair[1].at_ms {
+                return Some(DragSegment {
+                    from: pair[0].pos,
+                    to: current_pos,
+                    button: pair[0].button,
+                });
+            }
+        }
+        None
+    }
 }
 
 fn insert_approach_waypoint(waypoints: &mut Vec<Waypoint>, target_ms: f64, target_pos: [f64; 2]) {
@@ -287,6 +375,7 @@ fn insert_approach_waypoint(waypoints: &mut Vec<Waypoint>, target_ms: f64, targe
             is_click: false,
             is_double_click: false,
             is_drag: false,
+            button: Button::Left,
         });
     }
 }

@@ -9,9 +9,9 @@ use tiny_skia::{
 
 use crate::graphics::Graphics;
 use crate::model::{CompiledStory, FastForwardInterval};
-use crate::motion::{evaluate_camera, smootherstep, CursorTrack};
+use crate::motion::{evaluate_camera, smootherstep, ClickRipple, CursorTrack, DragSegment};
 use crate::scaling::{resample_bicubic, View};
-use crate::screenplay::Rect;
+use crate::screenplay::{Button, Rect, RedactionStyle};
 
 static DEJAVU_BYTES: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
 static FONT: OnceLock<Font> = OnceLock::new();
@@ -72,12 +72,12 @@ impl Compositor {
     }
 
     fn compose_base(story: &CompiledStory, source_frame: &RgbaImage, story_ms: f64) -> (RgbaImage, View) {
-        // 1. Apply source-space opaque redactions before resampling so redacted pixels
+        // 1. Apply source-space redactions before resampling so redacted pixels
         //    never bleed through bicubic filter taps.
         let mut src_work = source_frame.clone();
         for red in &story.redactions {
             if is_interval_active(story_ms, red.start_ms, red.end_ms) {
-                fill_opaque_rect(&mut src_work, red.rect);
+                apply_redaction(&mut src_work, red.rect, story.redaction_style);
             }
         }
 
@@ -99,18 +99,39 @@ impl Compositor {
     }
 
     fn compose_annotations(&self, mut out: RgbaImage, view: View, story: &CompiledStory, story_ms: f64) -> RgbaImage {
-        // 3. Draw highlights (mapped through camera view).
+        let scale_ui = (story.output_height as f32 / 540.0).clamp(0.6, 2.0);
+
+        // 3. Draw highlights (mapped through camera view) with optional callout label.
         for hl in &story.highlights {
             if is_interval_active(story_ms, hl.start_ms, hl.end_ms) {
                 let opacity = interval_fade(story_ms, hl.start_ms as f64, hl.end_ms as f64);
                 let [rx, ry, rw, rh] =
                     view.map_rect(hl.rect.x, hl.rect.y, hl.rect.width, hl.rect.height);
-                draw_highlight(&mut out, rx, ry, rw, rh, story.accent_rgb, opacity);
+                draw_highlight(
+                    &mut out,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    story.accent_rgb,
+                    opacity,
+                    hl.label.as_deref(),
+                    scale_ui,
+                );
             }
         }
 
-        // 4. Draw animated cursor (if pointer events exist).
-        if let Some(sample) = self.cursor_track.sample_at(story_ms) {
+        // 4. Draw drag trail, click ripples, and animated cursor (if pointer events exist).
+        let cursor_sample = self.cursor_track.sample_at(story_ms);
+        if let Some(sample) = cursor_sample {
+            if let Some(drag) = self.cursor_track.active_drag_at(story_ms, sample.position) {
+                draw_drag_segment(&mut out, view, drag, story.accent_rgb, scale_ui);
+            }
+        }
+        for ripple in self.cursor_track.click_ripples_at(story_ms) {
+            draw_click_ripple(&mut out, view, ripple, story.accent_rgb, scale_ui);
+        }
+        if let Some(sample) = cursor_sample {
             let [cx, cy] = view.map_point(sample.position[0], sample.position[1]);
             let bounce = self.cursor_track.click_scale_at(story_ms);
             let scale = (story.cursor_size * bounce * (story.output_width as f64 / 960.0).clamp(0.65, 2.0))
@@ -134,7 +155,6 @@ impl Compositor {
             .rev()
             .find(|c| is_interval_active(story_ms, c.start_ms, c.end_ms));
 
-        let scale_ui = (story.output_height as f32 / 540.0).clamp(0.6, 2.0);
         let mut caption_active = false;
         if let Some(cap) = active_caption {
             caption_active = true;
@@ -189,7 +209,7 @@ impl Compositor {
             if is_interval_active(story_ms, red.start_ms, red.end_ms) {
                 let [rx, ry, rw, rh] =
                     view.map_rect(red.rect.x, red.rect.y, red.rect.width, red.rect.height);
-                fill_opaque_rect(
+                apply_redaction(
                     &mut out,
                     Rect {
                         x: rx,
@@ -197,6 +217,7 @@ impl Compositor {
                         width: rw,
                         height: rh,
                     },
+                    story.redaction_style,
                 );
             }
         }
@@ -236,6 +257,102 @@ pub fn fill_opaque_rect(img: &mut RgbaImage, rect: Rect) {
         for x in x0..x1 {
             img.put_pixel(x as u32, y as u32, Rgba([0, 0, 0, 255]));
         }
+    }
+}
+
+pub fn apply_redaction(img: &mut RgbaImage, rect: Rect, style: RedactionStyle) {
+    match style {
+        RedactionStyle::SolidBlack => fill_opaque_rect(img, rect),
+        RedactionStyle::Frosted => apply_frosted_redaction(img, rect),
+    }
+}
+
+/// Apply a translucent frosted-white blur privacy mask:
+/// 3-pass separable box blur destroys text legibility, then blends a frosted white glass veil + soft border.
+pub fn apply_frosted_redaction(img: &mut RgbaImage, rect: Rect) {
+    let iw = img.width() as i32;
+    let ih = img.height() as i32;
+    let x0 = (rect.x.floor() as i32).clamp(0, iw);
+    let y0 = (rect.y.floor() as i32).clamp(0, ih);
+    let x1 = ((rect.x + rect.width).ceil() as i32).clamp(0, iw);
+    let y1 = ((rect.y + rect.height).ceil() as i32).clamp(0, ih);
+    let rw = (x1 - x0) as usize;
+    let rh = (y1 - y0) as usize;
+    if rw == 0 || rh == 0 {
+        return;
+    }
+
+    let mut buf: Vec<[f32; 3]> = Vec::with_capacity(rw * rh);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = img.get_pixel(x as u32, y as u32);
+            buf.push([p[0] as f32, p[1] as f32, p[2] as f32]);
+        }
+    }
+
+    let rad = ((rw.min(rh) as i32 / 2).clamp(6, 16)) as usize;
+    let mut tmp = vec![[0.0_f32; 3]; rw * rh];
+    for _pass in 0..3 {
+        // Horizontal blur pass
+        for y in 0..rh {
+            let row = y * rw;
+            for x in 0..rw {
+                let lo = x.saturating_sub(rad);
+                let hi = (x + rad).min(rw - 1);
+                let cnt = (hi - lo + 1) as f32;
+                let mut sum = [0.0_f32; 3];
+                for sx in lo..=hi {
+                    let c = buf[row + sx];
+                    sum[0] += c[0];
+                    sum[1] += c[1];
+                    sum[2] += c[2];
+                }
+                tmp[row + x] = [sum[0] / cnt, sum[1] / cnt, sum[2] / cnt];
+            }
+        }
+        // Vertical blur pass
+        for y in 0..rh {
+            let lo = y.saturating_sub(rad);
+            let hi = (y + rad).min(rh - 1);
+            let cnt = (hi - lo + 1) as f32;
+            for x in 0..rw {
+                let mut sum = [0.0_f32; 3];
+                for sy in lo..=hi {
+                    let c = tmp[sy * rw + x];
+                    sum[0] += c[0];
+                    sum[1] += c[1];
+                    sum[2] += c[2];
+                }
+                buf[y * rw + x] = [sum[0] / cnt, sum[1] / cnt, sum[2] / cnt];
+            }
+        }
+    }
+
+    // Blend a very subtle frosted-glass veil (alpha ~0.05 per pass, ~0.10 across pre+post passes)
+    // over the strongly blurred region so it blends naturally into dark DCC toolbars and light UIs.
+    let veil_a = 0.05_f32;
+    let inv_a = 1.0 - veil_a;
+    let veil_rgb = [245.0_f32, 248.0_f32, 255.0_f32];
+    for y in 0..rh {
+        for x in 0..rw {
+            let c = buf[y * rw + x];
+            let r = (c[0] * inv_a + veil_rgb[0] * veil_a).round().clamp(0.0, 255.0) as u8;
+            let g = (c[1] * inv_a + veil_rgb[1] * veil_a).round().clamp(0.0, 255.0) as u8;
+            let b = (c[2] * inv_a + veil_rgb[2] * veil_a).round().clamp(0.0, 255.0) as u8;
+            img.put_pixel((x0 + x as i32) as u32, (y0 + y as i32) as u32, Rgba([r, g, b, 255]));
+        }
+    }
+
+    // Barely-there translucent glass rim around the blurred region
+    if let Some(path) = rounded_rect_path(x0 as f32 + 0.5, y0 as f32 + 0.5, (rw as f32 - 1.0).max(1.0), (rh as f32 - 1.0).max(1.0), 5.0) {
+        let mut border = Paint::default();
+        border.anti_alias = true;
+        border.set_color_rgba8(255, 255, 255, 18);
+        let mut stroke = Stroke::default();
+        stroke.width = 1.0;
+        paint_on_image(img, |pm| {
+            pm.stroke_path(&path, &border, &stroke, Transform::identity(), None);
+        });
     }
 }
 
@@ -283,6 +400,7 @@ fn polygon_path(points: &[(f32, f32)]) -> Option<Path> {
     pb.finish()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_highlight(
     img: &mut RgbaImage,
     x: f64,
@@ -291,12 +409,14 @@ fn draw_highlight(
     h: f64,
     accent: [u8; 3],
     opacity: f64,
+    label: Option<&str>,
+    scale_ui: f32,
 ) {
     let Some(path) = rounded_rect_path(x as f32, y as f32, w as f32, h as f32, 12.0) else {
         return;
     };
-    let fill_alpha = (15.0 * opacity).round().clamp(0.0, 255.0) as u8;
-    let stroke_alpha = (190.0 * opacity).round().clamp(0.0, 255.0) as u8;
+    let fill_alpha = (18.0 * opacity).round().clamp(0.0, 255.0) as u8;
+    let stroke_alpha = (210.0 * opacity).round().clamp(0.0, 255.0) as u8;
 
     let mut fill_paint = Paint::default();
     fill_paint.anti_alias = true;
@@ -307,12 +427,176 @@ fn draw_highlight(
     stroke_paint.set_color_rgba8(accent[0], accent[1], accent[2], stroke_alpha);
 
     let mut stroke = Stroke::default();
-    stroke.width = 2.0;
+    stroke.width = 2.5;
     stroke.line_join = LineJoin::Round;
 
     paint_on_image(img, |pm| {
         pm.fill_path(&path, &fill_paint, FillRule::Winding, Transform::identity(), None);
         pm.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
+    });
+
+    if let Some(text) = label {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            draw_highlight_label(img, x as f32, y as f32, h as f32, trimmed, accent, opacity, scale_ui);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_highlight_label(
+    img: &mut RgbaImage,
+    rx: f32,
+    ry: f32,
+    rh: f32,
+    text: &str,
+    accent: [u8; 3],
+    opacity: f64,
+    scale_ui: f32,
+) {
+    let font_size = (17.0 * scale_ui).clamp(12.0, 28.0);
+    let badge_h = (30.0 * scale_ui).clamp(22.0, 48.0);
+    let pad_x = (14.0 * scale_ui).clamp(10.0, 24.0);
+    let dot_r = (4.0 * scale_ui).clamp(3.0, 7.0);
+    let text_w = measure_text_width(text, font_size);
+    let badge_w = (text_w + pad_x * 2.0 + dot_r * 3.0).min((img.width() as f32 - 12.0).max(40.0));
+    let gap = 6.0 * scale_ui;
+
+    let bx = rx.clamp(6.0, (img.width() as f32 - badge_w - 6.0).max(6.0));
+    let above_y = ry - badge_h - gap;
+    let by = if above_y >= 6.0 {
+        above_y
+    } else {
+        (ry + rh + gap).min((img.height() as f32 - badge_h - 6.0).max(6.0))
+    };
+
+    if let Some(path) = rounded_rect_path(bx, by, badge_w, badge_h, badge_h * 0.45) {
+        let bg_a = (224.0 * opacity).round().clamp(0.0, 255.0) as u8;
+        let border_a = (210.0 * opacity).round().clamp(0.0, 255.0) as u8;
+
+        let mut bg = Paint::default();
+        bg.anti_alias = true;
+        bg.set_color_rgba8(16, 19, 24, bg_a);
+
+        let mut border = Paint::default();
+        border.anti_alias = true;
+        border.set_color_rgba8(accent[0], accent[1], accent[2], border_a);
+
+        let mut stroke = Stroke::default();
+        stroke.width = 1.5;
+
+        let dot = PathBuilder::from_circle(bx + pad_x * 0.75 + dot_r, by + badge_h * 0.5, dot_r);
+        let mut dot_paint = Paint::default();
+        dot_paint.anti_alias = true;
+        dot_paint.set_color_rgba8(accent[0], accent[1], accent[2], (245.0 * opacity).round().clamp(0.0, 255.0) as u8);
+
+        paint_on_image(img, |pm| {
+            pm.fill_path(&path, &bg, FillRule::Winding, Transform::identity(), None);
+            pm.stroke_path(&path, &border, &stroke, Transform::identity(), None);
+            if let Some(d) = &dot {
+                pm.fill_path(d, &dot_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        });
+    }
+
+    let text_x = bx + pad_x * 0.75 + dot_r * 3.0;
+    draw_text_centered_y(img, text, text_x, by + badge_h * 0.5, font_size, [255, 255, 255], opacity);
+}
+
+fn button_tint(button: Button, accent: [u8; 3]) -> [u8; 3] {
+    match button {
+        Button::Left => accent,
+        Button::Right => [255, 168, 56],
+        Button::Middle => [64, 214, 168],
+        Button::Back | Button::Forward => [196, 140, 255],
+    }
+}
+
+fn draw_click_ripple(
+    img: &mut RgbaImage,
+    view: View,
+    ripple: ClickRipple,
+    accent: [u8; 3],
+    scale_ui: f32,
+) {
+    let [cx, cy] = view.map_point(ripple.position[0], ripple.position[1]);
+    let t = ripple.progress.clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - t).powi(3);
+    let fade = (1.0 - t).powf(1.4);
+    let color = button_tint(ripple.button, accent);
+
+    let min_r = 6.0 * scale_ui;
+    let max_r = (if ripple.secondary { 40.0 } else { 32.0 }) * scale_ui;
+    let radius = (min_r + (max_r - min_r) * eased as f32).max(1.0);
+    let ring_alpha = (230.0 * fade).round().clamp(0.0, 255.0) as u8;
+    let ring_width = ((3.4 - 2.0 * eased as f32) * scale_ui).max(1.2);
+
+    let ring = PathBuilder::from_circle(cx as f32, cy as f32, radius);
+    let pulse = if t < 0.45 {
+        let pf = 1.0 - (t / 0.45);
+        PathBuilder::from_circle(cx as f32, cy as f32, (9.5 * scale_ui * (0.5 + 0.5 * (t / 0.45) as f32)).max(1.0))
+            .map(|p| (p, (120.0 * pf).round().clamp(0.0, 255.0) as u8))
+    } else {
+        None
+    };
+
+    let mut ring_paint = Paint::default();
+    ring_paint.anti_alias = true;
+    ring_paint.set_color_rgba8(color[0], color[1], color[2], ring_alpha);
+
+    let mut stroke = Stroke::default();
+    stroke.width = ring_width;
+
+    paint_on_image(img, |pm| {
+        if let Some((dot_path, dot_a)) = &pulse {
+            let mut dot_paint = Paint::default();
+            dot_paint.anti_alias = true;
+            dot_paint.set_color_rgba8(color[0], color[1], color[2], *dot_a);
+            pm.fill_path(dot_path, &dot_paint, FillRule::Winding, Transform::identity(), None);
+        }
+        if let Some(r_path) = &ring {
+            pm.stroke_path(r_path, &ring_paint, &stroke, Transform::identity(), None);
+        }
+    });
+}
+
+fn draw_drag_segment(
+    img: &mut RgbaImage,
+    view: View,
+    drag: DragSegment,
+    accent: [u8; 3],
+    scale_ui: f32,
+) {
+    let [x0, y0] = view.map_point(drag.from[0], drag.from[1]);
+    let [x1, y1] = view.map_point(drag.to[0], drag.to[1]);
+    let color = button_tint(drag.button, accent);
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0 as f32, y0 as f32);
+    pb.line_to(x1 as f32, y1 as f32);
+    let line = pb.finish();
+    let origin = PathBuilder::from_circle(x0 as f32, y0 as f32, (6.5 * scale_ui).max(3.0));
+
+    let mut line_paint = Paint::default();
+    line_paint.anti_alias = true;
+    line_paint.set_color_rgba8(color[0], color[1], color[2], 195);
+
+    let mut origin_fill = Paint::default();
+    origin_fill.anti_alias = true;
+    origin_fill.set_color_rgba8(color[0], color[1], color[2], 130);
+
+    let mut stroke = Stroke::default();
+    stroke.width = (2.6 * scale_ui).max(1.5);
+    stroke.line_cap = LineCap::Round;
+
+    paint_on_image(img, |pm| {
+        if let Some(l) = &line {
+            pm.stroke_path(l, &line_paint, &stroke, Transform::identity(), None);
+        }
+        if let Some(o) = &origin {
+            pm.fill_path(o, &origin_fill, FillRule::Winding, Transform::identity(), None);
+            pm.stroke_path(o, &line_paint, &stroke, Transform::identity(), None);
+        }
     });
 }
 

@@ -23,8 +23,28 @@ Aim for 15–30 seconds for a short PR walkthrough. Give a teaching demo enough 
 
 - Verify the starting state and capture the actual tool with safe data. For DCC-MCP UI work or workflows explicitly using DCC-CUA, follow the StageCut skill to bind the exact target before observing or acting. Capture that window with `stagecut record --window WINDOW_ID`.
 - Start rolling 1–2 seconds before the first action. Leave the cursor still and clear of the target. After the final verified change, keep recording for at least 2 seconds so the result can be read. Leave extra time for I/O, builds, and renders.
-- Log each action and readback against the recording clock. Add click markers only for verified events with known coordinates. A highlight and caption can identify an accessibility invocation or typed host operation without depicting a physical click.
+- Log each action and readback against the recording clock. Add click/drag events **only** for authentic, verified interactions where the target control or 3D manipulator is visibly painted in the footage — **never fabricate synthetic `recording.events` over blank, unrepainted, or guessed panel regions**. StageCut renders expanding click ripples (double rings for double-clicks, button-tinted) and drag origin-to-cursor trails automatically from recorded `click`, `double_click`, and `drag` events unless `style.reduced_motion` is true.
+- **Let the host UI repaint before clicking or capturing**: Never bundle scene open, selection, layer creation, and screenshots inside a single synchronous DCC Python call — docked Outliners, Channel Boxes, and Layer Editors remain blank until the host event loop idles. Yield between steps and confirm the panel is visibly populated before interacting.
+- **Use real DCC-CUA mouse clicks & drags for live manipulation**: For rig pull/stretch tests (dragging a NURBS control or Move/Scale gizmo up and down), Channel Box virtual-slider drags, or Display Layer `V` toggles, drive the live window with scoped DCC-CUA (`dccmcp ui-control act` / `dccmcp cua --`) so the cursor, manipulator highlight, UI control state, and 3D deformation respond together in real time. Hold briefly on press and release so every click ripple and drag path is unmistakable.
+- **Audit every click frame before rendering**: Run `stagecut frame --at-ms <event.at_ms>` for each recorded click/drag and visually verify the cursor + ripple/trail lands on a real, populated control or active 3D gizmo (never an empty panel). For headless or typed MCP steps that genuinely have no physical mouse click, use a timed labeled highlight (`edit.highlights` with `label`) or Agent Buddy cue instead of faking a pointer click.
 - Preserve the actual diagnostic and recovery run locally. Show the part of the message that identifies the failure. Label a separately recorded recovery or accelerated wait. Before retrying a timed-out operation, read the destination to determine whether the first attempt completed.
+
+## Plugin and composite tool demo standard
+
+When demonstrating a DCC plugin, Studio tool, or multi-step composite workflow, treat the demo as a **verifiable proof of functionality**, not a montage of quick flashes:
+
+1. **Frame the tool and the subject together**: Arrange panels before recording so the viewer sees the hero 3D object / main workspace *and* the active tool panel (e.g., viewport + Outliner/Channel Box or plugin UI) in clear spatial relation. For a rig or asset showcase, follow the subject's motion cleanly; for a tool-heavy step, keep the control label, the click/toggle, and the resulting scene change legible in the same frame (or establish both wide, push in for the edit, and pull back for the result).
+2. **Demonstrate plugin loading and activation**: Show the plugin actually being loaded or enabled (Plug-in Manager, Add-ons preferences, or verified startup load command) and confirm its active registration (menu, shelf, node type, or status readback) before using it.
+3. **Follow the official documented workflow**: Drive the plugin according to its official documentation (real menus, commands, flags, and parameter toggles). Make every meaningful mouse click, attribute edit, and switch toggle unmistakably visible via recorded pointer ripples, labeled `edit.highlights`, or Agent Buddy cues.
+4. **Prove the plugin works (verification gate)**: After running the tool, show independent evidence that it succeeded — before/after viewport response, inspected scene/node state, exported file, or passing test/validation output. A button click without a visible, verified outcome is not a passing demo.
+
+| Quality Gate | Pass Standard | Fail Example |
+| --- | --- | --- |
+| Composition | Hero object and active tool panel are both legible; camera follows the subject or returns wide after detail zooms. | Panel covers the subject, or tiny UI is unreadable at 720p. |
+| Click & edit clarity | Every key click, toggle, or attribute change shows a visible click ripple, drag trail, labeled highlight, or Buddy cue with enough hold to read. | Parameter changes in 1–2 frames with no pointer or highlight cue. |
+| Plugin load evidence | Viewer sees the plugin loaded/enabled and its UI/command registered. | Plugin is silently pre-loaded with no indication how to enable it. |
+| Doc-aligned usage | Steps match the official plugin docs and real parameters. | Unexplained ad-hoc script hides what the plugin actually does. |
+| Verified outcome | Result is read back or visually proven (before/after, stress pose, or output check). | Recording ends right after clicking Apply with no verification. |
 
 ## Edit for orientation and readability
 

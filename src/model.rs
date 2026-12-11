@@ -8,7 +8,7 @@ use crate::media::VideoInfo;
 use crate::scaling::{fitted_region, Crop};
 use crate::screenplay::{
     parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, Cover, Event, Overlay,
-    Platform, Point, Rect, Screenplay, TypingDisplay, MAX_ZOOM,
+    Platform, Point, Rect, RedactionStyle, Screenplay, TypingDisplay, MAX_ZOOM,
 };
 
 #[derive(Debug, Clone)]
@@ -130,6 +130,7 @@ pub struct CompiledStory {
     pub cursor_size: f64,
     pub camera_response_ms: f64,
     pub reduced_motion: bool,
+    pub redaction_style: RedactionStyle,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -524,6 +525,7 @@ impl CompiledStory {
             cursor_size,
             camera_response_ms,
             reduced_motion: screenplay.edit.style.reduced_motion,
+            redaction_style: screenplay.edit.style.redaction_style,
         })
     }
 
@@ -591,6 +593,11 @@ pub fn validate_rect(r: Rect, w: u32, h: u32) -> Result<()> {
 fn validate_overlay(ov: &Overlay, w: u32, h: u32, story_dur: f64) -> Result<()> {
     if ov.start_ms < 0 || ov.end_ms <= ov.start_ms || (ov.end_ms as f64) > story_dur {
         bail!("Invalid overlay range or region");
+    }
+    if let Some(label) = &ov.label {
+        if label.trim().is_empty() {
+            bail!("Overlay label must not be empty");
+        }
     }
     validate_rect(ov.rect, w, h)?;
     Ok(())

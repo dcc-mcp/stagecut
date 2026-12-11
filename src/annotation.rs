@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use tempfile::Builder;
 
 use crate::compositor::{
-    append_screenshot_caption, apply_screenshot_highlights, fill_opaque_rect,
+    append_screenshot_caption, apply_redaction, apply_screenshot_highlights,
 };
-use crate::screenplay::{parse_hex_color, Rect};
+use crate::screenplay::{parse_hex_color, Rect, RedactionStyle};
 
 const MAX_CAPTION_CHARS: usize = 512;
 
@@ -68,7 +68,7 @@ pub fn annotate_screenshot(
 
     apply_screenshot_highlights(&mut img, &ann.highlights)?;
     for r in &ann.redactions {
-        fill_opaque_rect(&mut img, *r);
+        apply_redaction(&mut img, *r, RedactionStyle::Frosted);
     }
 
     let final_img = if let Some(ref caption) = ann.caption {
