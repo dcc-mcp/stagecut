@@ -75,7 +75,9 @@ Before the first observation or input, identify the exact target and report
 and non-DCC windows (`dccmcp ui-control` is only a legacy adapter-sidecar
 fallback when explicitly advertised). Verify the actual post-action state. For
 a floating DCC tool, bind its panel for input and its owning host window for
-StageCut recording.
+StageCut recording. On interactive desktops, keep `dcc-buddy` anchored to the
+bound target window by default (never drifting to the user's unrelated mouse
+position) unless the user explicitly opts out of companion display.
 See [DCC showcase workflow](references/dcc-showcase-workflow.md).
 
 ### Desktop, native app, or DCC window

@@ -71,9 +71,14 @@ stagecut record --window WINDOW_ID --duration-ms 20000 -o raw.mp4 --json
   `dccmcp ui-control recording-start` and `recording-stop` on the same scoped
   session. Match its clock origin and coordinates to the StageCut clip before
   adding supported events to the screenplay.
-- Optionally use `dcc-buddy` on an interactive desktop when the visible
-  companion aids the demo. Keep unrelated windows and sensitive scene data
-  out of the frame.
+- **Keep `dcc-buddy` anchored to the bound target window (default ON)**: Whenever
+  a StageCut showcase operates on a bound DCC or application window (exact `pid`/`hwnd`),
+  `dcc-buddy` must attach to and follow that bound window (viewport/header dock or active
+  control focus), **not** follow the human user's live mouse cursor (which may be working
+  in another window during capture). Free-roaming placement is only for unbound/idle states.
+  Show the companion by default on interactive desktops unless the user explicitly asks to
+  disable the agent buddy overlay for a host-only recording. Keep unrelated windows and
+  sensitive scene data out of the frame.
 - Compare the recording receipt's duration and observed frame count with the action clock. If capture falls behind, use a smaller verified host window or a sustainable frame rate for the next take. Place cues against the recorded frame times.
 - Start and finish with a steady viewport hold. Caption the actual operation, use a restrained camera move when detail matters, and fade around the clean holds. For plugin demos and parameter/toggle walkthroughs, explicitly show plugin loading, doc-aligned usage, visible click ripples or labeled highlights (or Buddy cues), and a verified scene/output readback. [Tool demo production](tool-demo-production.md#plugin-and-composite-tool-demo-standard)
 - Render `demo.mp4` for chat or social sharing. Use `pr-demo.webm` when the
