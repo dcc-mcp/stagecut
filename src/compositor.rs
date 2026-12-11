@@ -107,7 +107,14 @@ impl Compositor {
     fn compose_annotations(&self, mut out: RgbaImage, view: View, story: &CompiledStory, story_ms: f64) -> RgbaImage {
         let scale_ui = (story.output_height as f32 / 540.0).clamp(0.6, 2.0);
 
-        // 3. Draw highlights (mapped through camera view) with optional callout label.
+        // 3. Draw highlights (mapped through camera view) with optional callout label,
+        //    clamped strictly inside `story.output_region` so badges never cross into the chapter strip.
+        let content_bounds = [
+            story.output_region.x as f32,
+            story.output_region.y as f32,
+            (story.output_region.x + story.output_region.width) as f32,
+            (story.output_region.y + story.output_region.height) as f32,
+        ];
         for hl in &story.highlights {
             if is_interval_active(story_ms, hl.start_ms, hl.end_ms) {
                 let opacity = interval_fade(story_ms, hl.start_ms as f64, hl.end_ms as f64);
@@ -123,6 +130,7 @@ impl Compositor {
                     opacity,
                     hl.label.as_deref(),
                     scale_ui,
+                    content_bounds,
                 );
             }
         }
@@ -397,6 +405,7 @@ fn polygon_path(points: &[(f32, f32)]) -> Option<Path> {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn draw_highlight(
     img: &mut RgbaImage,
     x: f64,
@@ -407,6 +416,7 @@ fn draw_highlight(
     opacity: f64,
     label: Option<&str>,
     scale_ui: f32,
+    content_bounds: [f32; 4],
 ) {
     let Some(path) = rounded_rect_path(x as f32, y as f32, w as f32, h as f32, 12.0) else {
         return;
@@ -434,7 +444,17 @@ fn draw_highlight(
     if let Some(text) = label {
         let trimmed = text.trim();
         if !trimmed.is_empty() {
-            draw_highlight_label(img, x as f32, y as f32, h as f32, trimmed, accent, opacity, scale_ui);
+            draw_highlight_label(
+                img,
+                x as f32,
+                y as f32,
+                h as f32,
+                trimmed,
+                accent,
+                opacity,
+                scale_ui,
+                content_bounds,
+            );
         }
     }
 }
@@ -449,21 +469,28 @@ fn draw_highlight_label(
     accent: [u8; 3],
     opacity: f64,
     scale_ui: f32,
+    content_bounds: [f32; 4],
 ) {
+    let [c_left, c_top, c_right, c_bottom] = content_bounds;
     let font_size = (17.0 * scale_ui).clamp(12.0, 28.0);
     let badge_h = (30.0 * scale_ui).clamp(22.0, 48.0);
     let pad_x = (14.0 * scale_ui).clamp(10.0, 24.0);
     let dot_r = (4.0 * scale_ui).clamp(3.0, 7.0);
     let text_w = measure_text_width(text, font_size);
-    let badge_w = (text_w + pad_x * 2.0 + dot_r * 3.0).min((img.width() as f32 - 12.0).max(40.0));
+    let avail_w = (c_right - c_left - 12.0).max(40.0);
+    let badge_w = (text_w + pad_x * 2.0 + dot_r * 3.0).min(avail_w);
     let gap = 6.0 * scale_ui;
 
-    let bx = rx.clamp(6.0, (img.width() as f32 - badge_w - 6.0).max(6.0));
+    let min_x = c_left + 6.0;
+    let max_x = (c_right - badge_w - 6.0).max(min_x);
+    let bx = rx.clamp(min_x, max_x);
+    let min_y = c_top + 6.0;
+    let max_y = (c_bottom - badge_h - 6.0).max(min_y);
     let above_y = ry - badge_h - gap;
-    let by = if above_y >= 6.0 {
+    let by = if above_y >= min_y {
         above_y
     } else {
-        (ry + rh + gap).min((img.height() as f32 - badge_h - 6.0).max(6.0))
+        (ry + rh + gap).clamp(min_y, max_y)
     };
 
     if let Some(path) = rounded_rect_path(bx, by, badge_w, badge_h, badge_h * 0.45) {
