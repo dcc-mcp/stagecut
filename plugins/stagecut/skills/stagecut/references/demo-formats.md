@@ -39,9 +39,11 @@ hold through the operation, then ease back after the viewer can read the
 result. Match scale and position when cutting between shots. The smallest
 zoom that makes the detail readable usually leaves the best context.
 
-For `edit.camera`, place a key with the wide position at the start of the
-move, a detail key before the gesture, a matching detail key after the
-response, then a wide key at the end of the return. Use story time after
+For `edit.camera`, place a wide key at zero to open on the steady shot, then
+another wide key at the start of the move to preserve the opening hold. Add a
+detail key before the gesture, a matching detail key after the response, then
+a wide key at the end of the return. The first camera key must be at zero:
+starting it at the end of the hold is rejected. Use story time after
 trimming waits. Inspect the first, middle and last frames of each move at
 normal playback speed. Adjust the timing or padding if a label touches the
 edge, an endpoint leaves the crop or the camera jumps on a cut.
@@ -76,9 +78,13 @@ coordinates and action timing. Confirm the changed scene state in the host.
 Identify scripted production steps and semantic invocations by their actual
 route. Build pointer badges and trails only from measured pointer events.
 
-Establish the host, asset and working agent in the same shot. Recheck source
-bounds and DPI after moving or docking a window. Carry the previous stage's
-result into the next host's opening frame so the handoff is recognizable.
+Establish the host, asset and working agent in the same shot. If the worker
+excludes its overlay from capture, the agent cannot appear in that shot:
+record the host alone and show the agent in a separately labeled replay with
+its source and timing. Keep the same-shot framing whenever the overlay is
+capturable. Recheck source bounds and DPI after moving or docking a window.
+Carry the previous stage's result into the next host's opening frame so the
+handoff is recognizable.
 
 Review difficult lighting on the source render at the opening, transition
 and final pose. Inspect representative wood grain, metal highlights, flame
