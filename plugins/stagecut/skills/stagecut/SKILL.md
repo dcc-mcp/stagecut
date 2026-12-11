@@ -44,6 +44,8 @@ Record the actual tool against a safe input. Show what it does, the named operat
 
 Choose the story structure for a PR demo, showcase, demo reel, or how-to. [Demo formats](references/demo-formats.md)
 
+When the viewer asks to see how an asset was made, stage a **technical showcase**. Record the construction in the real hosts. Plan the meaningful mouse edit, the visible response, and the native result to verify at each handoff. Use a short UI walkthrough for a single control change. [Technical showcase staging](references/demo-formats.md#technical-showcase-staging)
+
 ## 1. Preflight the StageCut CLI
 
 Check whether `stagecut` is available on `PATH`, via `STAGECUT_BIN`, or through the
