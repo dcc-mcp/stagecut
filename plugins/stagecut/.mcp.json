@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "stagecut-settings": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--script",
+        "${PLUGIN_ROOT}/skills/stagecut-pr-demo-settings/scripts/server.py"
+      ],
+      "cwd": "${PLUGIN_ROOT}"
+    }
+  }
+}

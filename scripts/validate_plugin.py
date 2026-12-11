@@ -106,6 +106,35 @@ def check_links(md_file: Path, skill_root: Path) -> None:
             raise ValueError(f"Broken relative link {target!r} in {md_file.relative_to(ROOT)}")
 
 
+def check_codex_components(root_plugin: dict, legacy_path: Path) -> None:
+    interface = root_plugin["extensions"]["com.openai"]["interface"]
+    legacy = json.loads(legacy_path.read_text(encoding="utf-8"))
+    if interface != legacy["interface"]:
+        raise ValueError("Portable and legacy Codex plugin interfaces must match")
+    for key in ("logo", "composerIcon"):
+        if not (PLUGIN / interface[key]).is_file():
+            raise ValueError(f"Missing Codex {key}: {interface[key]}")
+
+    portable = json.loads((PLUGIN / "mcp.json").read_text(encoding="utf-8"))
+    if portable.get("$schema") != "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json":
+        raise ValueError("Invalid portable MCP schema")
+    if legacy.get("mcpServers") != "./.mcp.json":
+        raise ValueError("Legacy Codex manifest must declare ./.mcp.json")
+    legacy_servers = json.loads((PLUGIN / ".mcp.json").read_text(encoding="utf-8"))
+    server = portable["mcpServers"]["stagecut-settings"]
+    if server["type"] != "stdio":
+        raise ValueError("StageCut Settings must use stdio")
+    if legacy_servers["mcpServers"]["stagecut-settings"] != {
+        key: value for key, value in server.items() if key != "type"
+    }:
+        raise ValueError("Portable and legacy StageCut Settings configurations must match")
+    script = server["args"][-1]
+    prefix = "${PLUGIN_ROOT}/"
+    script_path = (PLUGIN / script.removeprefix(prefix)).resolve()
+    if not (script.startswith(prefix) and script_path.is_relative_to(PLUGIN) and script_path.is_file()):
+        raise ValueError("StageCut Settings entrypoint must exist inside the plugin")
+
+
 def main() -> int:
     version = cargo_version()
     if not SEMVER_RE.fullmatch(version):
@@ -133,9 +162,7 @@ def main() -> int:
     root_plugin = json.loads(plugin_manifests[0].read_text(encoding="utf-8"))
     if root_plugin.get("$schema") != AGENT_PLUGIN_SCHEMA:
         raise ValueError(f"plugins/stagecut/plugin.json $schema must be {AGENT_PLUGIN_SCHEMA}")
-    logo_rel = root_plugin.get("logo")
-    if logo_rel and not (PLUGIN / logo_rel).is_file():
-        raise ValueError(f"Missing plugin logo: {logo_rel}")
+    check_codex_components(root_plugin, plugin_manifests[-1])
 
     for manifest_path in plugin_manifests:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -149,9 +176,6 @@ def main() -> int:
     contract = json.loads((PLUGIN / "agent-plugin.json").read_text(encoding="utf-8"))
     if contract.get("id") != "stagecut" or contract.get("version") != version:
         raise ValueError("plugins/stagecut/agent-plugin.json id/version mismatch")
-    for entry in contract.get("entrypoints", []):
-        if not (PLUGIN / entry["path"]).is_file():
-            raise ValueError(f"Missing entrypoint in agent-plugin.json: {entry['path']}")
 
     # 3. Validate root marketplaces
     for mp_rel in (".claude-plugin/marketplace.json", ".codebuddy-plugin/marketplace.json"):
@@ -169,6 +193,14 @@ def main() -> int:
     canonical_paths = {p.relative_to(ROOT).as_posix() for p in skill_dirs}
     if not canonical_paths:
         raise ValueError("No skills found under plugins/stagecut/skills/")
+    skill_entrypoints = [
+        entry["path"] for entry in contract["entrypoints"] if entry["kind"] == "skill"
+    ]
+    expected_entrypoints = sorted(
+        (path / "SKILL.md").relative_to(PLUGIN).as_posix() for path in skill_dirs
+    )
+    if sorted(skill_entrypoints) != expected_entrypoints:
+        raise ValueError("agent-plugin.json must register every canonical skill once")
 
     clawhub_entries = json.loads((ROOT / ".github/clawhub-skills.json").read_text(encoding="utf-8"))["skills"]
     clawhub_paths = set()

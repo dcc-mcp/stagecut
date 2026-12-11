@@ -1,0 +1,4 @@
+interface:
+  display_name: "Check StageCut Setup"
+  short_description: "Check capture and headless rendering setup"
+  default_prompt: "Use $stagecut-setup to check which workflows this environment can run."

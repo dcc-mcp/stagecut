@@ -20,6 +20,30 @@
     {
       "kind": "skill",
       "path": "skills/dcc-demo-video/SKILL.md"
+    },
+    {
+      "kind": "skill",
+      "path": "skills/stagecut-capture-demo/SKILL.md"
+    },
+    {
+      "kind": "skill",
+      "path": "skills/stagecut-capture-screenshot/SKILL.md"
+    },
+    {
+      "kind": "skill",
+      "path": "skills/stagecut-plan-demo/SKILL.md"
+    },
+    {
+      "kind": "skill",
+      "path": "skills/stagecut-pr-demo-settings/SKILL.md"
+    },
+    {
+      "kind": "skill",
+      "path": "skills/stagecut-setup/SKILL.md"
+    },
+    {
+      "kind": "skill",
+      "path": "skills/stagecut-share-demo/SKILL.md"
     }
   ],
   "capabilities": [

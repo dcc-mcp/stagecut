@@ -1,0 +1,4 @@
+interface:
+  display_name: "Capture a Screenshot"
+  short_description: "Capture and annotate PR screenshots"
+  default_prompt: "Use $stagecut-capture-screenshot to capture matched before and after screenshots."

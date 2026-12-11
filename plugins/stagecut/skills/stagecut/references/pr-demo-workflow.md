@@ -1,7 +1,9 @@
 # PR Demo Video Workflow
 
-Generate a short, reviewer-friendly PR demo video every time a pull request changes
-visual UI, CLI behavior, or DCC-MCP scene operations.
+For a PR with a demonstrable UI, CLI, or DCC-MCP change, use the PR Demo
+Evidence skill to apply the saved preference and select the evidence format.
+For headless rendering, use supplied media or record the requirements for a
+desktop capture handoff.
 
 ## 1. Derive the storyboard from the PR diff
 

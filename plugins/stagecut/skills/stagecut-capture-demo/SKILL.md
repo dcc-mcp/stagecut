@@ -1,0 +1,44 @@
+---
+name: stagecut-capture-demo
+description: >-
+  Record a desktop, browser, CLI, or DCC walkthrough, or render a StageCut demo from supplied footage.
+license: MIT-0
+allowed-tools: Bash Read Write Edit
+metadata:
+  dcc-mcp:
+    dcc: python
+    layer: infrastructure
+    compatibility: Windows, macOS, and Linux.
+    # x-release-please-start-version
+    version: "0.4.0"
+    # x-release-please-end
+    search-hint: "stagecut capture demo pull request demo"
+    tags: "stagecut, pr-demo, dcc-mcp"
+  openclaw:
+    emoji: "🎬"
+    homepage: https://github.com/dcc-mcp/stagecut/blob/main/plugins/stagecut/skills/stagecut-capture-demo/SKILL.md
+---
+
+# Record a Demo
+
+Show one operation and its observable outcome on the requested revision. Use
+safe fixture data and hold on the outcome long enough for it to be read.
+
+- **Live capture.** Run `stagecut ensure-cua --status --json`. Bind the exact
+  target using project-owned DCC-CUA. Before the first observation or input,
+  report `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`. Use
+  `dccmcp cua --` or an advertised DCC `ui-control` route. Verify the visible
+  state, match the bound window using `stagecut record --list --json`, and run
+  `stagecut record --window WINDOW_ID --duration-ms 15000 -o ./raw.webm --json`.
+- **Supplied footage.** Inspect it with `stagecut inspect INPUT --json`, or
+  encode a supplied capture manifest with `stagecut encode-capture`. Both work
+  in headless environments with the media runtime.
+- **Headless without footage.** Provide the revision, fixture, action, expected
+  result, and filename for desktop capture. Report recording as pending.
+
+Check codecs with `stagecut doctor --json` and use `stagecut schema --json` to
+author a screenplay with clips and a cover frame within the edit. Use actual
+source timings, redact sensitive regions, and inspect `stagecut frame` exports
+before encoding. Use `stagecut render` for
+H.264 MP4 or explicit VP9 WebM. Inspect the final output and report its path
+and revision.

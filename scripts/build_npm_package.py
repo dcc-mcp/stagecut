@@ -65,7 +65,7 @@ def main() -> int:
         f"## Install\n\n"
         f"```bash\nnpm install {dist['npm']['package']}\n```\n\n"
         f"Or install directly with the universal Agent Skills CLI:\n\n"
-        f"```bash\nnpx --yes {dist['skills_cli']['package']} add {dist['skills_cli']['repository']} --skill stagecut pr-demo-video dcc-demo-video\n```\n",
+        f"```bash\nnpx --yes {dist['skills_cli']['package']} add {dist['skills_cli']['repository']} --skill '*' --copy\n```\n",
         encoding="utf-8",
     )
     print(f"Staged npm package {pkg['name']}@{pkg['version']} in {out.relative_to(ROOT)}")

@@ -1,0 +1,40 @@
+---
+name: stagecut-setup
+description: >-
+  Check StageCut CLI, codecs, and DCC-CUA readiness for desktop capture or headless rendering in Codex Cloud or CI.
+license: MIT-0
+allowed-tools: Bash Read Write Edit
+metadata:
+  dcc-mcp:
+    dcc: python
+    layer: infrastructure
+    compatibility: Windows, macOS, and Linux.
+    # x-release-please-start-version
+    version: "0.4.0"
+    # x-release-please-end
+    search-hint: "stagecut setup pull request demo"
+    tags: "stagecut, pr-demo, dcc-mcp"
+  openclaw:
+    emoji: "🎬"
+    homepage: https://github.com/dcc-mcp/stagecut/blob/main/plugins/stagecut/skills/stagecut-setup/SKILL.md
+---
+
+# Check StageCut Setup
+
+Run `stagecut --version` and `stagecut doctor --json`. Check `video_formats` for
+the requested output. Use the published CLI and matching replaceable FFmpeg
+bundle for the current OS and architecture. Verify downloaded assets against
+`SHA256SUMS.txt`. Use the StageCut skill's resolver if it already has a runtime.
+
+- **Live desktop.** Run `stagecut ensure-cua --status --json`. Bind the
+  project-owned DCC-CUA target and report runtime version, PID, and HWND before
+  the first application observation or input.
+- **Headless Codex / CI.** With the CLI, libraries, and supplied footage,
+  `validate`, `frame`, and `render` can run without a desktop. `annotate`
+  needs only the CLI and a source image. Install dependencies during environment
+  setup if agent-phase network access is restricted. Live recording requires
+  an authorized desktop and bound target.
+- **PR settings.** Codex can start the bundled settings server with `uv` and
+  its Python environment. The settings skill has a Python CLI for the same host.
+
+Report the verified capabilities and any missing dependency.

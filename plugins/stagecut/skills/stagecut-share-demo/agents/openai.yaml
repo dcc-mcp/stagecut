@@ -1,0 +1,4 @@
+interface:
+  display_name: "Share a Demo"
+  short_description: "Attach verified evidence to a pull request"
+  default_prompt: "Use $stagecut-share-demo to attach this verified demo to the pull request."
