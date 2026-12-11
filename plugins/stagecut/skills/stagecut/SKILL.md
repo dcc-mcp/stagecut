@@ -44,6 +44,8 @@ Record the actual tool against a safe input. Show what it does, the named operat
 
 Choose the story structure for a PR demo, showcase, demo reel, or how-to. [Demo formats](references/demo-formats.md)
 
+Choose the establishing view before recording. Prefer the intended scene camera for a 3D shot. For an object without a usable shot camera, frame its bounds and choose an angle that shows its silhouette and depth. For a tool, establish the complete interface and the content it affects. Rehearse the wide view, the eased move to the detail and the return at the final player size. [Subject and tool framing](references/demo-formats.md#frame-the-subject-and-the-tool)
+
 When the viewer asks to see how an asset was made, stage a **technical showcase**. Record the construction in the real hosts. Plan the meaningful mouse edit, the visible response, and the native result to verify at each handoff. Use a short UI walkthrough for a single control change. [Technical showcase staging](references/demo-formats.md#technical-showcase-staging)
 
 ## 1. Preflight the StageCut CLI
