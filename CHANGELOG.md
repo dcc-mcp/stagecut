@@ -1,5 +1,9 @@
 # Changelog
 
+**[Watch the browser tutorial · 18 seconds](https://github.com/dcc-mcp/stagecut/blob/bb397e5c699fa1c1592b4f7b179905271f747026/assets/showcase/browser-tutorial.mp4)**
+
+StageCut turns marked screenshots and keywords into timed spotlights, camera moves and highlights. The walkthrough shows desktop framing, double-click feedback and shortcut keys using edited Chrome capture frames.
+
 ## [0.5.0](https://github.com/dcc-mcp/stagecut/compare/v0.4.0...v0.5.0) (2026-12-11)
 
 
