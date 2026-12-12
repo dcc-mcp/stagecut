@@ -7,7 +7,7 @@ use image::{imageops, Rgba, RgbaImage};
 use crate::compositor::{apply_frosted_redaction, fill_opaque_rect};
 use crate::screenplay::{Rect, Redaction, RedactionStyle};
 
-pub(crate) use spotlight::apply_spotlights;
+pub(crate) use spotlight::SpotlightPass;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Mask {

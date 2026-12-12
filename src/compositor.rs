@@ -8,7 +8,7 @@ use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
 
-use crate::effects::{apply_masks, apply_spotlights, Mask};
+use crate::effects::{apply_masks, Mask, SpotlightPass};
 use crate::graphics::Graphics;
 use crate::model::{CompiledStory, FastForwardInterval};
 use crate::motion::{evaluate_camera, smootherstep, ClickRipple, CursorTrack, DragSegment};
@@ -41,6 +41,14 @@ const CURSOR_DART: &[(f32, f32)] = &[
     (170.0, 92.0),
 ];
 
+/// Reuse only the pre-annotation layer of a single held decoder frame.
+/// The video loop invalidates this entry before advancing to a new frame.
+pub(crate) struct CachedBase {
+    view: View,
+    focus: SpotlightPass,
+    pixels: RgbaImage,
+}
+
 pub struct Compositor {
     cursor_sprite: RgbaImage,
     cursor_track: CursorTrack,
@@ -64,7 +72,7 @@ impl Compositor {
         source_frame: &RgbaImage,
         story_ms: f64,
     ) -> RgbaImage {
-        let (out, view, src_work) = self.compose_base(story, source_frame, story_ms);
+        let (out, view, src_work) = self.compose_base(story, source_frame, story_ms, None);
         self.compose_annotations(out, view, &src_work, story, story_ms)
     }
 
@@ -74,37 +82,59 @@ impl Compositor {
         source_frame: &RgbaImage,
         story_ms: f64,
         graphics: &mut Graphics<'_>,
+        cache: Option<&mut Option<CachedBase>>,
     ) -> Result<RgbaImage> {
-        let (mut out, view, src_work) = self.compose_base(story, source_frame, story_ms);
+        let (mut out, view, src_work) = self.compose_base(story, source_frame, story_ms, cache);
         graphics.draw(&mut out, story_ms)?;
         Ok(self.compose_annotations(out, view, &src_work, story, story_ms))
     }
 
-    fn compose_base(
+    fn compose_base<'a>(
         &self,
         story: &CompiledStory,
-        source_frame: &RgbaImage,
+        source_frame: &'a RgbaImage,
         story_ms: f64,
-    ) -> (RgbaImage, View, RgbaImage) {
-        // 1. Apply source-space redactions before resampling so redacted pixels
-        //    never bleed through bicubic filter taps.
-        let mut src_work = source_frame.clone();
-        apply_masks(&mut src_work, active_masks(story, story_ms));
-
-        // 2. Evaluate camera & resample to output dimensions.
+        cache: Option<&mut Option<CachedBase>>,
+    ) -> (RgbaImage, View, Cow<'a, RgbaImage>) {
         let camera = evaluate_camera(&story.camera, story_ms, story.reduced_motion);
         let region = story.output_region;
         let view = View::from_camera(story.crop, camera, region.width, region.height);
-        let mut content = resample_bicubic(&src_work, view, region.width, region.height);
-        apply_spotlights(
-            &mut content, view, &story.spotlights, &self.cursor_track, story_ms, story.reduced_motion,
+        let focus = SpotlightPass::at(
+            (region.width, region.height), view, &story.spotlights,
+            &self.cursor_track, story_ms, story.reduced_motion,
         );
+        let mapped = view.positioned_in(region);
+        let mut source = Cow::Borrowed(source_frame);
+        let masks = active_masks(story, story_ms);
+        // Never cache a masked frame or read the unmasked entry during a mask.
+        let cache = if masks.clone().next().is_some() {
+            apply_masks(source.to_mut(), masks);
+            None
+        } else {
+            cache
+        };
+        if let Some(hit) = cache.as_deref().and_then(Option::as_ref) {
+            if hit.view == view && hit.focus == focus {
+                return (hit.pixels.clone(), mapped, source);
+            }
+        }
+
+        let mut content = resample_bicubic(&source, view, region.width, region.height);
+        focus.apply(&mut content);
+        let pixels = self.frame_content(story, content);
+        if let Some(slot) = cache {
+            *slot = Some(CachedBase { view, focus, pixels: pixels.clone() });
+        }
+        (pixels, mapped, source)
+    }
+
+    fn frame_content(&self, story: &CompiledStory, content: RgbaImage) -> RgbaImage {
+        let region = story.output_region;
         if let Some(bg) = &story.backdrop {
-            let canvas = bg.composite(self.wallpaper.as_ref(), region, content);
-            return (canvas, view.positioned_in(region), src_work);
+            return bg.composite(self.wallpaper.as_ref(), region, content);
         }
         if content.dimensions() == (story.output_width, story.output_height) {
-            return (content, view, src_work);
+            return content;
         }
         let bg_pixel = if story.chapters.is_empty() {
             Rgba([0, 0, 0, 255])
@@ -117,7 +147,7 @@ impl Compositor {
             bg_pixel,
         );
         image::imageops::replace(&mut canvas, &content, region.x.into(), region.y.into());
-        (canvas, view.positioned_in(region), src_work)
+        canvas
     }
 
     fn compose_annotations(
@@ -413,8 +443,8 @@ pub fn apply_frosted_redaction(img: &mut RgbaImage, rect: Rect) {
         border.set_color_rgba8(255, 255, 255, 18);
         let mut stroke = Stroke::default();
         stroke.width = 1.0;
-        paint_on_image(img, |pm| {
-            pm.stroke_path(&path, &border, &stroke, Transform::identity(), None);
+        paint_region(img, [x0 as f32, y0 as f32, rw as f32, rh as f32], |pm, offset| {
+            pm.stroke_path(&path, &border, &stroke, offset, None);
         });
     }
 }
@@ -633,15 +663,16 @@ fn draw_click_ripple(
     let mut stroke = Stroke::default();
     stroke.width = ring_width;
 
-    paint_on_image(img, |pm| {
+    let extent = radius + ring_width;
+    paint_region(img, [cx as f32 - extent, cy as f32 - extent, 2.0 * extent, 2.0 * extent], |pm, offset| {
         if let Some((dot_path, dot_a)) = &pulse {
             let mut dot_paint = Paint::default();
             dot_paint.anti_alias = true;
             dot_paint.set_color_rgba8(color[0], color[1], color[2], *dot_a);
-            pm.fill_path(dot_path, &dot_paint, FillRule::Winding, Transform::identity(), None);
+            pm.fill_path(dot_path, &dot_paint, FillRule::Winding, offset, None);
         }
         if let Some(r_path) = &ring {
-            pm.stroke_path(r_path, &ring_paint, &stroke, Transform::identity(), None);
+            pm.stroke_path(r_path, &ring_paint, &stroke, offset, None);
         }
     });
 }
@@ -707,8 +738,8 @@ fn draw_pill(
             let mut paint = Paint::default();
             paint.anti_alias = true;
             paint.set_color_rgba8(0, 0, 0, sa);
-            paint_on_image(img, |pm| {
-                pm.fill_path(&sp, &paint, FillRule::Winding, Transform::identity(), None);
+            paint_region(img, [x, y, pill_w + 2.0, height + 6.0], |pm, offset| {
+                pm.fill_path(&sp, &paint, FillRule::Winding, offset, None);
             });
         }
     }
@@ -733,9 +764,9 @@ fn draw_pill(
         let mut stroke = Stroke::default();
         stroke.width = 1.0;
 
-        paint_on_image(img, |pm| {
-            pm.fill_path(&path, &fill_paint, FillRule::Winding, Transform::identity(), None);
-            pm.stroke_path(&path, &border_paint, &stroke, Transform::identity(), None);
+        paint_region(img, [x, y, pill_w + 2.0, height + 6.0], |pm, offset| {
+            pm.fill_path(&path, &fill_paint, FillRule::Winding, offset, None);
+            pm.stroke_path(&path, &border_paint, &stroke, offset, None);
         });
     }
 
@@ -957,8 +988,8 @@ fn draw_caption_pill(img: &mut RgbaImage, layout: &CaptionLayout, opacity: f64) 
         let mut paint = Paint::default();
         paint.anti_alias = true;
         paint.set_color_rgba8(0, 0, 0, sa);
-        paint_on_image(img, |pm| {
-            pm.fill_path(&sp, &paint, FillRule::Winding, Transform::identity(), None);
+        paint_region(img, [x, y, pill_w + 2.0, pill_h + 5.0], |pm, offset| {
+            pm.fill_path(&sp, &paint, FillRule::Winding, offset, None);
         });
     }
 
@@ -978,9 +1009,9 @@ fn draw_caption_pill(img: &mut RgbaImage, layout: &CaptionLayout, opacity: f64) 
         let mut stroke = Stroke::default();
         stroke.width = 1.0;
 
-        paint_on_image(img, |pm| {
-            pm.fill_path(&path, &fill_paint, FillRule::Winding, Transform::identity(), None);
-            pm.stroke_path(&path, &border_paint, &stroke, Transform::identity(), None);
+        paint_region(img, [x, y, pill_w + 2.0, pill_h + 5.0], |pm, offset| {
+            pm.fill_path(&path, &fill_paint, FillRule::Winding, offset, None);
+            pm.stroke_path(&path, &border_paint, &stroke, offset, None);
         });
     }
 
@@ -2001,16 +2032,36 @@ pub fn append_screenshot_caption(img: &RgbaImage, caption: &str) -> Result<RgbaI
 }
 
 fn paint_on_image<F: FnOnce(&mut Pixmap)>(img: &mut RgbaImage, draw: F) {
-    let w = img.width();
-    let h = img.height();
-    let Some(mut pm) = Pixmap::new(w, h) else {
-        return;
-    };
-    draw(&mut pm);
+    let bounds = [0.0, 0.0, img.width() as f32, img.height() as f32];
+    paint_region(img, bounds, |pm, _| draw(pm));
+}
 
-    // Alpha-composite premultiplied pixmap onto opaque RGBA image.
-    let dst = img.as_mut();
-    let src = pm.data();
+/// Rasterize only the affected rectangle. Leave a small guard band for
+/// antialiasing, with the same pixel grid as the destination.
+fn paint_region(
+    img: &mut RgbaImage,
+    [x, y, w, h]: [f32; 4],
+    draw: impl FnOnce(&mut Pixmap, Transform),
+) {
+    let left = ((x - 2.0).floor() as u32).min(img.width());
+    let top = ((y - 2.0).floor() as u32).min(img.height());
+    let right = ((x + w + 2.0).ceil() as u32).min(img.width());
+    let bottom = ((y + h + 2.0).ceil() as u32).min(img.height());
+    if right <= left || bottom <= top {
+        return;
+    }
+    let Some(mut pm) = Pixmap::new(right - left, bottom - top) else { return };
+    draw(&mut pm, Transform::from_translate(-(left as f32), -(top as f32)));
+    let stride = img.width() as usize * 4;
+    let row_bytes = pm.width() as usize * 4;
+    for (row, src) in pm.data().chunks_exact(row_bytes).enumerate() {
+        let start = (top as usize + row) * stride + left as usize * 4;
+        let dst = &mut img.as_mut()[start..start + row_bytes];
+        composite_row(dst, src);
+    }
+}
+
+fn composite_row(dst: &mut [u8], src: &[u8]) {
     for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
         let sa = s[3] as u32;
         if sa == 0 {

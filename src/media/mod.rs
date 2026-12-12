@@ -378,14 +378,23 @@ impl VideoReader {
     /// Return the frame active at `target_ms` (holds the last decoded frame whose
     /// timestamp is `<= target_ms`, advancing monotonically).
     pub fn frame_at(&mut self, target_ms: f64) -> Result<&RgbaImage> {
-        while let Some((next_ms, _)) = self.next {
-            if next_ms <= target_ms + 1e-3 {
-                self.current = self.next.take();
-                self.next = self.decode_next()?;
-            } else {
-                break;
-            }
+        self.advance_to(target_ms)?;
+        self.current_image()
+    }
+
+    fn holds_until(&self, target_ms: f64) -> bool {
+        self.next.as_ref().is_none_or(|(next_ms, _)| *next_ms > target_ms + 1e-3)
+    }
+
+    fn advance_to(&mut self, target_ms: f64) -> Result<()> {
+        while !self.holds_until(target_ms) {
+            self.current = self.next.take();
+            self.next = self.decode_next()?;
         }
+        Ok(())
+    }
+
+    fn current_image(&self) -> Result<&RgbaImage> {
         self.current
             .as_ref()
             .map(|(_, img)| img)
@@ -1323,7 +1332,7 @@ pub fn render_screenplay_with_narration(
     let cover_img = {
         let mut cover_reader = VideoReader::open(&story.source_path)?;
         let src_frame = cover_reader.frame_at(cover_source_ms)?;
-        compositor.compose_with_graphics(story, src_frame, cover_story_ms, &mut graphics)?
+        compositor.compose_with_graphics(story, src_frame, cover_story_ms, &mut graphics, None)?
     };
 
     // 2. Encode cover frame + all story frames sequentially.
@@ -1340,12 +1349,20 @@ pub fn render_screenplay_with_narration(
     encoder.encode_rgba(&cover_img, 0)?;
 
     let mut reader = VideoReader::open(&story.source_path)?;
+    let mut base = None;
     for idx in 0..story.story_frames {
         let story_ms = (idx as f64) * 1000.0 / story.fps as f64;
         let source_ms = story.story_to_source_ms(story_ms);
-        let src_frame = reader.frame_at(source_ms)?;
-        let composed =
-            compositor.compose_with_graphics(story, src_frame, story_ms, &mut graphics)?;
+        if !reader.holds_until(source_ms) {
+            base = None;
+            reader.advance_to(source_ms)?;
+        }
+        let next_ms = (idx + 1) as f64 * 1000.0 / story.fps as f64;
+        let reuse = base.is_some() || (idx + 1 < story.story_frames
+            && reader.holds_until(story.story_to_source_ms(next_ms)));
+        let composed = compositor.compose_with_graphics(
+            story, reader.current_image()?, story_ms, &mut graphics, reuse.then_some(&mut base),
+        )?;
         encoder.encode_rgba(&composed, (idx + 1) as i64)?;
     }
 
@@ -1492,7 +1509,7 @@ pub fn render_single_frame(story: &CompiledStory, at_ms: i64, output_path: &Path
     let mut reader = VideoReader::open(&story.source_path)?;
     let src_frame = reader.frame_at(source_ms)?;
     let composed =
-        compositor.compose_with_graphics(story, src_frame, at_ms as f64, &mut graphics)?;
+        compositor.compose_with_graphics(story, src_frame, at_ms as f64, &mut graphics, None)?;
     save_png_no_overwrite(&composed, output_path)
 }
 

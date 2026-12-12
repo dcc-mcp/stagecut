@@ -1,7 +1,7 @@
 //! Presentation of verified input and text callouts.
 
 use super::{
-    blend_pixel, cursor_pixels, draw_text_centered_y, measure_text_width, paint_on_image,
+    blend_pixel, cursor_pixels, draw_text_centered_y, measure_text_width, paint_region,
     rounded_rect_path, INPUT_BADGE_DURATION_MS,
 };
 use crate::model::{CompiledStory, MappedInputEvent};
@@ -144,20 +144,14 @@ pub(super) fn keycaps(img: &mut RgbaImage, story: &CompiledStory, now: f64, y: f
         } else {
             [255, 254, 248]
         };
-        paint_on_image(img, |pm| {
+        paint_region(img, [x, y, w, h + z], |pm, offset| {
             for (ty, hue) in [(y + z, [r, g, b]), (top, face)] {
                 let Some(path) = rounded_rect_path(x, ty, w, h, 7.0 * scale * fit) else {
                     continue;
                 };
                 let mut paint = Paint::default();
                 paint.set_color_rgba8(hue[0], hue[1], hue[2], (alpha * 255.0) as u8);
-                pm.fill_path(
-                    &path,
-                    &paint,
-                    FillRule::Winding,
-                    Transform::identity(),
-                    None,
-                );
+                pm.fill_path(&path, &paint, FillRule::Winding, offset, None);
             }
         });
         let size = font_size * fit;
