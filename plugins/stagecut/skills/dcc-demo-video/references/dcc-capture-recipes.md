@@ -9,6 +9,11 @@
 
 ## Presentation and capture
 
+Use [Artwork 0.2.0-rc.1](https://github.com/dcc-mcp/artwork/tree/93d5f7b55ddb6877c1e3857d3e64252e6b17d667).
+Resolve the paths below from that revision’s repository root, even when the
+skill is installed separately. Verify the source bytes against the
+[bundled SHA-256 list](artwork.lock.json).
+
 Before designing or changing a DCC-MCP interface or visual, read `README.md`,
 `studio/system.json`, `studio/ui/README.md`, `studio/ui/tokens.css` and
 `studio/brand/README.md` in **dcc-mcp/artwork**. Reuse shared components and
@@ -41,17 +46,22 @@ takes and the verified edit separately.
 
 ## Model and scene review
 
-For every 3D model, accessory and assembled scene, follow the pinned
-`studio/production/ORBIT.md` from `dcc-mcp/artwork`. Reopen the actual
-deliverable and render a full 360° baseline movie before fixing anything.
+For every 3D model, accessory and assembled scene, follow
+[`studio/production/ORBIT.md`](https://github.com/dcc-mcp/artwork/blob/93d5f7b55ddb6877c1e3857d3e64252e6b17d667/studio/production/ORBIT.md)
+at the revision in the [bundled Artwork lock](artwork.lock.json).
+Reopen the actual deliverable and render a full 360° baseline movie before
+making changes.
 Rotate a single asset at fixed orthographic scale or orbit the camera around
 the intact, frozen scene. Keep occluders and add separate passes for hidden
 parts. Check the encoded movie with FFprobe, then decode at least 12 views
 with FFmpeg at 30° intervals from 0° to 330° without a duplicate end frame.
-Inspect 90° and 270° at full resolution. Compare each view with its reference
-and previous version for silhouette, assembly, contact, intersections,
-occlusion and lighting. Mark inferred views. Fix the editable source,
-re-export, reopen, re-render and repeat the decoded review at matching angles.
-Keep both movies, settings, per-angle notes, source and export hashes and
-unverified receivers. Geometry changes invalidate prior evidence. A hero
-frame or process recording cannot establish this review.
+Inspect 90° and 270° at full resolution. Compare every angle with the
+reference for silhouette, assembly, contact, intersections, occlusion and
+lighting. Mark inferred views. If a previous version exists, compare it at
+the same angles too. For a first version, keep the baseline for later reviews.
+
+After any fix, export from the editable source, reopen the result, render
+a new movie and repeat the decoded review at matching angles. Keep the
+baseline and every revised movie with settings, per-angle notes, source and
+export hashes, and a list of unverified receivers. Geometry changes invalidate
+prior evidence. A hero frame or process recording cannot establish this review.

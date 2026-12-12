@@ -55,8 +55,10 @@ stagecut record --list --json
 
 ## 2. Capture the exact DCC window
 
-1. Match the authorized PID and native HWND with `stagecut record --list --json`.
-   For a floating panel, verify and report its separate binding and owning host.
+1. On Windows, match the HWND reported by DCC-CUA to the decimal `id` of
+   a window in `stagecut record --list --json`. Use that ID for `--window`.
+   Verify the PID and ownership through DCC-CUA. Stop if the binding changes
+   or no window matches. For a floating panel, report both bindings.
 2. Check the starting state through scoped `dccmcp ui-control`. Keep
    observation and input on that binding.
 
