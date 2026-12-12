@@ -22,9 +22,9 @@ use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DrawIconEx, EnumWindows, GetClientRect, GetCursorInfo, GetIconInfo, GetWindowTextLengthW,
-    GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, CURSORINFO, CURSOR_SHOWING, DI_NORMAL,
-    ICONINFO,
+    DrawIconEx, EnumWindows, GetClientRect, GetCursorInfo, GetForegroundWindow, GetIconInfo,
+    GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, CURSORINFO,
+    CURSOR_SHOWING, DI_NORMAL, ICONINFO,
 };
 
 use super::{CapturedFrame, CursorMode, Listing, PlatformCaptureSession, Source, SourceKind};
@@ -127,7 +127,9 @@ unsafe extern "system" fn window_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if got <= 0 {
         return BOOL(1);
     }
-    let title = String::from_utf16_lossy(&buf[..got as usize]).trim().to_string();
+    let title = String::from_utf16_lossy(&buf[..got as usize])
+        .trim()
+        .to_string();
     if title.is_empty() {
         return BOOL(1);
     }
@@ -199,16 +201,35 @@ fn current_source_rect(source: &Source) -> Result<Option<(i32, i32, u32, u32)>> 
 pub fn capture_frame(source: &Source, cursor: CursorMode) -> Result<RgbaImage> {
     let (x, y, w, h) = current_source_rect(source)?
         .ok_or_else(|| anyhow!("Capture target '{}' is no longer available", source.id))?;
-    capture_desktop_region(x, y, w, h, cursor)
+    capture_checked(source, (x, y, w, h), cursor)
 }
 
-fn capture_desktop_region(
-    x: i32,
-    y: i32,
-    w: u32,
-    h: u32,
+fn check_focus(source: &Source) -> Result<()> {
+    if source.kind == SourceKind::Window
+        && source.id.parse::<usize>()? != unsafe { GetForegroundWindow() }.0 as usize
+    {
+        bail!("Window capture lost foreground focus. No output was published");
+    }
+    Ok(())
+}
+
+fn capture_checked(
+    source: &Source,
+    region: (i32, i32, u32, u32),
     cursor: CursorMode,
 ) -> Result<RgbaImage> {
+    // BitBlt reads desktop pixels. Never accept a frame across a focus change.
+    check_focus(source)?;
+    let (x, y, w, h) = region;
+    let frame = capture_desktop_region(x, y, w, h, cursor)?;
+    check_focus(source)?;
+    if source.kind == SourceKind::Window && current_source_rect(source)? != Some(region) {
+        bail!("Window moved during capture");
+    }
+    Ok(frame)
+}
+
+fn capture_desktop_region(x: i32, y: i32, w: u32, h: u32, cursor: CursorMode) -> Result<RgbaImage> {
     enable_dpi_awareness();
     if w == 0 || h == 0 {
         bail!("Invalid capture region dimensions");
@@ -338,7 +359,7 @@ impl PlatformCaptureSession for WindowsCaptureSession {
         let Some((x, y, w, h)) = current_source_rect(&self.source)? else {
             return Ok(CapturedFrame::SourceEnded);
         };
-        let img = capture_desktop_region(x, y, w, h, self.cursor)?;
+        let img = capture_checked(&self.source, (x, y, w, h), self.cursor)?;
         Ok(CapturedFrame::Image(img))
     }
 }
@@ -348,4 +369,75 @@ pub fn start_session(
     cursor: CursorMode,
 ) -> Result<Box<dyn PlatformCaptureSession>> {
     Ok(Box::new(WindowsCaptureSession { source, cursor }))
+}
+
+// Deliberately fixed set of presentation controls. No text conversion, hooks,
+// clipboard access or polling outside an explicitly selected foreground window.
+const TUTORIAL_KEYS: [(i32, &str); 10] = [
+    (0x57, "W"),
+    (0x41, "A"),
+    (0x53, "S"),
+    (0x44, "D"),
+    (0x20, "Space"),
+    (0x25, "Left"),
+    (0x26, "Up"),
+    (0x27, "Right"),
+    (0x28, "Down"),
+    (0x46, "F"),
+];
+
+#[derive(Default)]
+pub(super) struct TutorialKeys {
+    held: [Option<u64>; TUTORIAL_KEYS.len()],
+    events: Vec<serde_json::Value>,
+}
+
+impl TutorialKeys {
+    pub(super) fn sample(&mut self, source: &Source, at: u64) -> Result<()> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        check_focus(source)?;
+        let down = |code| unsafe { GetAsyncKeyState(code) < 0 };
+        let ctrl = down(0x11);
+        let state = TUTORIAL_KEYS.map(|(code, _)| (ctrl == (code == 0x46)) && down(code));
+        check_focus(source)?;
+        self.update(state, at);
+        Ok(())
+    }
+
+    fn update(&mut self, state: [bool; TUTORIAL_KEYS.len()], at: u64) {
+        for (i, pressed) in state.into_iter().enumerate() {
+            if pressed {
+                self.held[i].get_or_insert(at);
+            } else if let Some(start) = self.held[i].take() {
+                let key = TUTORIAL_KEYS[i].1;
+                let modifiers = if key == "F" { vec!["CTRL"] } else { vec![] };
+                self.events.push(serde_json::json!({
+                    "type":"shortcut","source_ms":start,"duration_ms":(at-start).max(1),
+                    "key":key,"modifiers":modifiers
+                }));
+            }
+        }
+    }
+
+    pub(super) fn finish(mut self, end: u64) -> Vec<serde_json::Value> {
+        self.update([false; TUTORIAL_KEYS.len()], end);
+        self.events.sort_by_key(|e| e["source_ms"].as_u64());
+        self.events
+    }
+}
+
+#[test]
+fn simultaneous_presentation_keys_keep_press_order_and_end_at_stop() {
+    let mut keys = TutorialKeys::default();
+    let mut state = [false; TUTORIAL_KEYS.len()];
+    state[0] = true;
+    keys.update(state, 0);
+    state[3] = true;
+    keys.update(state, 200);
+    state[3] = false;
+    keys.update(state, 350);
+    let events = keys.finish(400);
+    assert_eq!(events[0]["key"], "W");
+    assert_eq!(events[0]["duration_ms"], 400);
+    assert_eq!(events[1]["duration_ms"], 150);
 }
