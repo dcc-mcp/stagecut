@@ -1047,6 +1047,35 @@ pub(crate) fn verify_video(
     expected_audio_channels: Option<i32>,
     format: VideoFormat,
 ) -> Result<VerifiedVideo> {
+    verify_timeline(path, expected_width, expected_height, expected_fps,
+        VideoTimeline::Constant(expected_frames), expected_audio_channels, format)
+}
+
+/// Offline renders are constant-rate. Live capture can miss ticks, so validate
+/// every decoded PTS against the submitted timeline instead of compressing gaps.
+pub(crate) enum VideoTimeline<'a> {
+    Constant(usize),
+    Capture(&'a [i64]),
+}
+
+pub(crate) fn verify_timeline(
+    path: &Path,
+    expected_width: u32,
+    expected_height: u32,
+    expected_fps: u32,
+    timeline: VideoTimeline<'_>,
+    expected_audio_channels: Option<i32>,
+    format: VideoFormat,
+) -> Result<VerifiedVideo> {
+    let (expected_frames, ticks) = match timeline {
+        VideoTimeline::Constant(n) => (n, n),
+        VideoTimeline::Capture(pts) => {
+            if pts.first() != Some(&0) || pts.windows(2).any(|p| p[1] <= p[0]) {
+                bail!("Capture timestamps must increase from zero");
+            }
+            (pts.len(), pts[pts.len() - 1] as usize + 1)
+        }
+    };
     let meta = fs::metadata(path).context("Stat rendered video")?;
     let bytes = meta.len();
     if bytes == 0 || bytes > MAX_RENDER_BYTES {
@@ -1156,11 +1185,19 @@ pub(crate) fn verify_video(
                 };
                 if pts != AV_NOPTS_VALUE && st_tb.den > 0 {
                     let ms = (pts as f64) * st_tb.to_f64() * 1000.0;
-                    let expected_ms = (count as f64) * frame_step_ms;
-                    if (ms - expected_ms).abs() > frame_step_ms * 1.01 + 1.0 {
+                    let (tick, tolerance) = match timeline {
+                        VideoTimeline::Constant(_) => (count as i64, frame_step_ms * 1.01 + 1.0),
+                        VideoTimeline::Capture(pts) => (
+                            *pts.get(count).context("Unexpected extra capture frame")?, 1.1
+                        ),
+                    };
+                    let expected_ms = tick as f64 * frame_step_ms;
+                    if (ms - expected_ms).abs() > tolerance {
                         bail!("Rendered frame timestamp mismatch");
                     }
                     last_ms = ms;
+                } else if matches!(timeline, VideoTimeline::Capture(_)) {
+                    bail!("Missing capture frame timestamp");
                 }
                 count += 1;
             }
@@ -1194,7 +1231,7 @@ pub(crate) fn verify_video(
         );
     }
 
-    let expected_duration_ms = (expected_frames as f64) * 1000.0 / expected_fps as f64;
+    let expected_duration_ms = (ticks as f64) * 1000.0 / expected_fps as f64;
     let frame_ms = 1000.0 / expected_fps as f64;
     let actual_duration_ms = if info.duration_ms > 0.0 {
         info.duration_ms
