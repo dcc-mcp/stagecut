@@ -2,7 +2,7 @@
 
 ## Native host recording (`stagecut record`)
 
-- **Windows** uses Windows Graphics Capture and Direct3D 11 for `--window` and GDI for `--screen`. Screen IDs are `"0"`, `"1"`, etc. Window IDs are decimal `HWND` strings. The recorder waits up to 15 seconds for foreground focus. Keep the window focused and its geometry stable. A lost focus or failed capture aborts the take without publishing files. A separate popup window may be absent from the selected client area.
+- **Windows** uses Windows Graphics Capture and Direct3D 11 for `--window` and GDI for `--screen`. Screen IDs are `"0"`, `"1"`, etc. Window IDs are decimal `HWND` strings. Window capture runs in the background without activating the window. Keep it restored and maintain its size. If the capture backend cannot bind to the selected window, StageCut returns an error without falling back to desktop pixels. Keyboard sampling pauses when the selected window loses focus. A separate popup window may be absent from the selected client area.
 - **Linux**: X11 (`x11rb`) root/window enumeration (`_NET_WM_NAME` / `WM_NAME` + `translate_coordinates`) and frame capture. Under headless CI, run under `xvfb-run -a`.
 - **macOS**: Screen Recording permission check (`stagecut record --list --request-permission`), CoreGraphics capture, and optional `--system-audio`.
 

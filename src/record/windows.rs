@@ -25,8 +25,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DrawIconEx, EnumWindows, GetClientRect, GetCursorInfo, GetForegroundWindow, GetIconInfo,
-    GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, CURSORINFO,
-    CURSOR_SHOWING, DI_NORMAL, ICONINFO,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO,
 };
 
 use super::{CapturedFrame, CursorMode, Listing, PlatformCaptureSession, Source, SourceKind};
@@ -213,36 +213,38 @@ pub fn capture_frame(source: &Source, cursor: CursorMode) -> Result<RgbaImage> {
     bail!("No frame from the selected capture target")
 }
 
-pub(super) fn wait_for_focus(
-    source: &Source,
-    interrupted: &std::sync::atomic::AtomicBool,
-) -> Result<()> {
-    if source.kind != SourceKind::Window || check_focus(source).is_ok() {
-        return Ok(());
-    }
-    eprintln!("Focus the selected window within 15 seconds to begin recording.");
-    let start = std::time::Instant::now();
-    while start.elapsed() < super::FIRST_FRAME_TIMEOUT {
-        if interrupted.load(std::sync::atomic::Ordering::SeqCst)
-            || current_source_rect(source)?.is_none()
-        {
-            bail!("Capture stopped before the target gained focus");
-        }
-        if check_focus(source).is_ok() {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    bail!("Selected window did not gain foreground focus within 15 seconds")
+/// WGC binds the window once. Reject a recycled HWND without requiring the
+/// target to own keyboard focus or changing desktop z-order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WindowOwner {
+    handle: usize,
+    pid: u32,
+    thread: u32,
 }
 
-fn check_focus(source: &Source) -> Result<()> {
-    if source.kind == SourceKind::Window
-        && source.id.parse::<usize>()? != unsafe { GetForegroundWindow() }.0 as usize
-    {
-        bail!("Window capture lost foreground focus. No output was published");
+impl WindowOwner {
+    pub(super) fn bind(source: &Source) -> Result<Self> {
+        let handle = source.id.parse::<usize>()?;
+        Self::lookup(handle).ok_or_else(|| anyhow!("Window is no longer available"))
     }
-    Ok(())
+
+    fn lookup(handle: usize) -> Option<Self> {
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(HWND(handle as *mut _), Some(&mut pid)) };
+        (pid != 0 && thread != 0).then_some(Self {
+            handle,
+            pid,
+            thread,
+        })
+    }
+
+    fn current(self) -> bool {
+        Self::lookup(self.handle) == Some(self)
+    }
+
+    fn focused(self) -> bool {
+        unsafe { GetForegroundWindow() }.0 as usize == self.handle && self.current()
+    }
 }
 
 fn capture_desktop_region(x: i32, y: i32, w: u32, h: u32, cursor: CursorMode) -> Result<RgbaImage> {
@@ -413,12 +415,12 @@ pub(super) struct KeySampler {
 }
 
 impl KeySampler {
-    pub fn start(source: Source, start: std::time::Instant) -> Self {
+    pub fn start(owner: WindowOwner, start: std::time::Instant) -> Self {
         let (stop, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let mut keys = TutorialKeys::default();
             loop {
-                keys.sample(&source, start.elapsed().as_millis() as u64)?;
+                keys.sample(owner, start.elapsed().as_millis() as u64);
                 match rx.recv_timeout(std::time::Duration::from_millis(8)) {
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     _ => return Ok(keys),
@@ -441,19 +443,43 @@ impl KeySampler {
 #[derive(Default)]
 struct TutorialKeys {
     held: [Option<u64>; TUTORIAL_KEYS.len()],
+    suspended: bool,
+    ignore_until_up: [bool; TUTORIAL_KEYS.len()],
     events: Vec<serde_json::Value>,
 }
 
 impl TutorialKeys {
-    pub(super) fn sample(&mut self, source: &Source, at: u64) -> Result<()> {
+    fn sample(&mut self, owner: WindowOwner, at: u64) {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-        check_focus(source)?;
-        let down = |code| unsafe { GetAsyncKeyState(code) < 0 };
-        let ctrl = down(0x11);
-        let state = TUTORIAL_KEYS.map(|(code, _)| (code != 0x46 || ctrl) && down(code));
-        check_focus(source)?;
+        let sample = if owner.focused() {
+            let down = |code| unsafe { GetAsyncKeyState(code) < 0 };
+            let ctrl = down(0x11);
+            let state = TUTORIAL_KEYS.map(|(code, _)| (code != 0x46 || ctrl) && down(code));
+            owner.focused().then_some(state)
+        } else {
+            None
+        };
+        self.observe(sample, at);
+    }
+
+    fn observe(&mut self, sample: Option<[bool; TUTORIAL_KEYS.len()]>, at: u64) {
+        let Some(mut state) = sample else {
+            if !self.suspended {
+                self.update([false; TUTORIAL_KEYS.len()], at);
+                self.suspended = true;
+            }
+            return;
+        };
+        // A key held when focus returns may have been pressed in another app.
+        if self.suspended {
+            self.ignore_until_up = state;
+            self.suspended = false;
+        }
+        for (skip, pressed) in self.ignore_until_up.iter_mut().zip(&mut state) {
+            *skip &= *pressed;
+            *pressed &= !*skip;
+        }
         self.update(state, at);
-        Ok(())
     }
 
     fn update(&mut self, state: [bool; TUTORIAL_KEYS.len()], at: u64) {
@@ -504,4 +530,21 @@ fn simultaneous_presentation_keys_keep_press_order_and_end_at_stop() {
     assert_eq!(events[0]["key"], "W");
     assert_eq!(events[0]["duration_ms"], 400);
     assert_eq!(events[1]["duration_ms"], 150);
+}
+
+#[test]
+fn background_intervals_do_not_import_other_windows_keys() {
+    let mut keys = TutorialKeys::default();
+    let mut down = [false; TUTORIAL_KEYS.len()];
+    down[0] = true;
+    keys.observe(Some(down), 10);
+    keys.observe(None, 50);
+    keys.observe(Some(down), 100);
+    keys.observe(Some(down), 120);
+    keys.observe(Some([false; TUTORIAL_KEYS.len()]), 135);
+    keys.observe(Some(down), 150);
+    let events = keys.finish(200);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["duration_ms"], 40);
+    assert_eq!(events[1]["source_ms"], 150);
 }

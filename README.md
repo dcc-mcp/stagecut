@@ -62,7 +62,7 @@ Then record and render a part-by-part rig capability showcase with StageCut:
   - Smooth Catmull-Rom bicubic zoom/pan camera curves, **linked live Picture-in-Picture insets (`edit.insets`)** mirroring a secondary live region (e.g. 3D viewport while zoomed into parameters), cubic-bezier cursor animation with original geometric dart pointer and click rings, highlight callouts, frosted-glass or solid privacy masks, OS-aware keyboard shortcut pills, and **broadcast-standard balanced multi-line adaptive captions**.
   - Timed image and PNG-sequence graphics, recorded dialogue, Edge TTS or local Piper, and multilingual UTF-8 subtitle sidecars.
 - **Native Screen / Window Capture & CDP Browser Capture (`stagecut record`, `stagecut screenshot`, `stagecut encode-capture`)**:
-  - Windows Graphics Capture for individual windows, GDI for monitors, Linux X11 and macOS CoreGraphics.
+  - Background Windows Graphics Capture for individual windows, GDI for monitors, Linux X11 and macOS CoreGraphics.
   - Timestamped browser frame + pointer capture helper (`capture.mjs`) for crisp deterministic web & AuroraView UI walkthroughs.
 - **Standalone Screenshot Annotation (`stagecut annotate`)**:
   - Highlights, privacy redactions, and bottom caption bar with embedded DejaVu Sans font — works **without** FFmpeg installed.
