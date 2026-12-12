@@ -92,6 +92,13 @@ fn create_synthetic_webm(path: &Path, w: u32, h: u32, fps: u32, frames: usize, w
 fn schema_has_expected_defs_and_valid_example() {
     let schema = screenplay_schema();
     assert_eq!(schema["title"], "Screenplay");
+    let render = &schema["properties"]["render"];
+    let fps = stagecut::screenplay::Render::default().fps;
+    assert_eq!(render["default"]["fps"], fps);
+    assert!(render["description"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("{fps} fps")));
     let defs = schema["$defs"].as_object().expect("$defs object");
     for key in [
         "Recording",

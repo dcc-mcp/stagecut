@@ -10,7 +10,7 @@
 
 1. Keep viewport width, height, and `deviceScaleFactor` constant throughout the capture.
 2. `capture.mjs` records monotonic `timeMs` relative to capture start and client-space pointer `(x, y)` coordinates.
-3. `stagecut encode-capture manifest.json -o recording.mp4 --fps 24 --json` samples timestamped PNGs onto a fixed FPS cadence (holding the last observed frame) and emits normalized event coordinates in adjacent `recording.json`:
+3. `stagecut encode-capture manifest.json -o recording.mp4 --fps 30 --json` samples timestamped PNGs onto a fixed FPS cadence (holding the last observed frame) and emits normalized event coordinates in adjacent `recording.json`:
    - `pixel_x = client_x * deviceScaleFactor`
    - `pixel_y = client_y * deviceScaleFactor`
 4. Reference `recording.mp4` and normalized `events` directly inside `screenplay.json`.
