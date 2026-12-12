@@ -11,3 +11,4 @@ pub mod motion;
 pub mod record;
 pub mod scaling;
 pub mod screenplay;
+pub mod storyboard;

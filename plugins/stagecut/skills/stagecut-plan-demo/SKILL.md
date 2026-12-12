@@ -27,6 +27,10 @@ a short video for interaction, timing, CLI output, and multi-step flows.
 
 Give each shot a starting state, action, and observable result. Include the
 fixture, target application, sensitive areas to mask, and outcome frame.
+For marked screenshots, run `stagecut storyboard board.json --json` to locate
+arrow tips, boxes or keywords. Carry the proposed framing and action notes
+into the shot list. Re-identify the live control before each demonstration.
+Use the actual recording events for clicks and shortcut badges.
 For a headless environment, name the expected input files and the revision for
 the desktop capture handoff. When there is no demonstrable result, name the
 verification reviewers can use.
