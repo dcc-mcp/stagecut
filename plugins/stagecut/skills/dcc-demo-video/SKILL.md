@@ -3,7 +3,7 @@ name: dcc-demo-video
 description: >-
   Produce polished DCC-MCP showcase demo videos and annotated before/after viewport captures
   for Maya, Blender, Houdini, 3ds Max, Unreal Engine, Photoshop, Godot, and Nuke by combining
-  dccmcp typed tools, scoped DCC-CUA, optional dcc-buddy overlays, and StageCut screenplay rendering.
+  dccmcp typed tools, scoped DCC-CUA, dispatch-only DCC Buddy overlays, and StageCut screenplay rendering.
 license: MIT-0
 allowed-tools: Bash Read Write Edit
 metadata:
@@ -28,6 +28,20 @@ annotated before/after viewport comparisons.
 
 ## 1. Preflight DCC-MCP and StageCut
 
+For application UI use scoped project dcc-cua through the DCC-MCP
+`ui-control` route. Report `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`
+for the authorized target before the first observation or input. If the route
+or any binding is missing, stop UI work and report the gap. Never switch to a
+generic browser or desktop controller. Record real demonstrations with
+StageCut on the same target. Keep raw footage, timestamps and matching
+readback separate from illustrative overlays or replay.
+
+Show a DCC Buddy pet only during an explicit, active MCP or CUA
+dispatch. Ordinary conversation keeps the human portrait. A running
+daemon or recording request alone never qualifies. Anchor feedback to the
+bound window, suppress overlays for clean captures and clear them when the
+task ends. Only matching readback earns a success cue.
+
 ```bash
 dccmcp list
 stagecut ensure-cua --status --json
@@ -36,15 +50,16 @@ stagecut record --list --json
 ```
 
 - Reuse the existing authorized DCC instance and scene — never launch a duplicate host.
-- On interactive desktops where visual agent companionship adds clarity, optionally run `dcc-buddy ensure --capture-visible --json`. Skip `dcc-buddy` in headless CI.
+- For an explicitly dispatched companion demonstration only, use `dcc-buddy ensure --capture-visible --json` if already available and authorized. Skip overlays for headless work.
 - Sanitize the DCC viewport: hide personal shelves, internal studio paths, and private bookmarks.
 
 ## 2. Capture the exact DCC window
 
-1. Match the target DCC window from `stagecut record --list --json` (exact `HWND` / X11 window ID / macOS window ID).
-2. Discover the PID and native HWND through the official DCC-CUA metadata route and report
-   `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>` before the first observation or input.
-   Check the starting state with scoped `dccmcp ui-control` for the registered instance.
+1. Match the authorized PID and native HWND with `stagecut record --list --json`.
+   For a floating panel, verify and report its separate binding and owning host.
+2. Check the starting state through scoped `dccmcp ui-control`. Keep
+   observation and input on that binding.
+
 3. Capture a clean starting screenshot if producing a Before / After pair:
 
    ```bash
@@ -67,6 +82,6 @@ stagecut record --list --json
 3. Hold the verified result for 1.5–3 seconds before fading out. Leave a clean opening for the fade-in. Use `edit.redactions` for sensitive regions and keep important labels clear of both transitions.
 4. Inspect key frames with `stagecut frame` and watch the full export. For an instructional showcase, demonstrate a recoverable failure with a safe scene and verify the retry.
 
-For host framing, see [DCC capture recipes](references/dcc-capture-recipes.md). For the full checklist, load the StageCut skill and read its Tool Demo Production reference.
+For 3D deliverables, complete the separate [model and scene review](references/dcc-capture-recipes.md#model-and-scene-review) before refinement. For host framing, see [DCC capture recipes](references/dcc-capture-recipes.md). For the full checklist, load the StageCut skill and read its Tool Demo Production reference.
 
 Render as MP4 for direct sharing or an inline GitHub player. Use an explicit `.webm` output for VP9 evidence.
