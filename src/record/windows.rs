@@ -3,7 +3,9 @@
 //! Uses DPI-aware Win32 enumeration (`EnumDisplayMonitors`, `EnumWindows`,
 //! `DwmGetWindowAttribute(DWMWA_CLOAKED)`, `GetClientRect`, `ClientToScreen`)
 //! using canonical source IDs (`"0"`, `"1"`, ... for screens; decimal
-//! `HWND` for windows) and GDI `BitBlt`/`GetDIBits` frame capture.
+//! `HWND` for windows) with Windows Graphics Capture for HWNDs and GDI for monitors.
+
+mod window;
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -199,9 +201,39 @@ fn current_source_rect(source: &Source) -> Result<Option<(i32, i32, u32, u32)>> 
 }
 
 pub fn capture_frame(source: &Source, cursor: CursorMode) -> Result<RgbaImage> {
-    let (x, y, w, h) = current_source_rect(source)?
-        .ok_or_else(|| anyhow!("Capture target '{}' is no longer available", source.id))?;
-    capture_checked(source, (x, y, w, h), cursor)
+    let mut session = start_session(source.clone(), cursor)?;
+    let started = std::time::Instant::now();
+    while started.elapsed() < super::FIRST_FRAME_TIMEOUT {
+        match session.next_frame()? {
+            CapturedFrame::Image(img) => return Ok(img),
+            CapturedFrame::Pending => continue,
+            CapturedFrame::SourceEnded => break,
+        }
+    }
+    bail!("No frame from the selected capture target")
+}
+
+pub(super) fn wait_for_focus(
+    source: &Source,
+    interrupted: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    if source.kind != SourceKind::Window || check_focus(source).is_ok() {
+        return Ok(());
+    }
+    eprintln!("Focus the selected window within 15 seconds to begin recording.");
+    let start = std::time::Instant::now();
+    while start.elapsed() < super::FIRST_FRAME_TIMEOUT {
+        if interrupted.load(std::sync::atomic::Ordering::SeqCst)
+            || current_source_rect(source)?.is_none()
+        {
+            bail!("Capture stopped before the target gained focus");
+        }
+        if check_focus(source).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    bail!("Selected window did not gain foreground focus within 15 seconds")
 }
 
 fn check_focus(source: &Source) -> Result<()> {
@@ -211,22 +243,6 @@ fn check_focus(source: &Source) -> Result<()> {
         bail!("Window capture lost foreground focus. No output was published");
     }
     Ok(())
-}
-
-fn capture_checked(
-    source: &Source,
-    region: (i32, i32, u32, u32),
-    cursor: CursorMode,
-) -> Result<RgbaImage> {
-    // BitBlt reads desktop pixels. Never accept a frame across a focus change.
-    check_focus(source)?;
-    let (x, y, w, h) = region;
-    let frame = capture_desktop_region(x, y, w, h, cursor)?;
-    check_focus(source)?;
-    if source.kind == SourceKind::Window && current_source_rect(source)? != Some(region) {
-        bail!("Window moved during capture");
-    }
-    Ok(frame)
 }
 
 fn capture_desktop_region(x: i32, y: i32, w: u32, h: u32, cursor: CursorMode) -> Result<RgbaImage> {
@@ -281,6 +297,7 @@ fn capture_desktop_region(x: i32, y: i32, w: u32, h: u32, cursor: CursorMode) ->
         bmi.bmiHeader.biCompression = BI_RGB.0;
 
         let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+        SelectObject(mem_dc, prev_obj);
         let lines = if blt_res.is_ok() {
             GetDIBits(
                 mem_dc,
@@ -295,12 +312,11 @@ fn capture_desktop_region(x: i32, y: i32, w: u32, h: u32, cursor: CursorMode) ->
             0
         };
 
-        SelectObject(mem_dc, prev_obj);
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(mem_dc);
         ReleaseDC(None, screen_dc);
 
-        if blt_res.is_err() || lines == 0 {
+        if blt_res.is_err() || lines != h as i32 {
             bail!("Failed to capture desktop region pixels");
         }
 
@@ -349,17 +365,17 @@ unsafe fn draw_host_cursor(mem_dc: HDC, region_x: i32, region_y: i32) {
     );
 }
 
-struct WindowsCaptureSession {
+struct MonitorCapture {
     source: Source,
     cursor: CursorMode,
 }
 
-impl PlatformCaptureSession for WindowsCaptureSession {
+impl PlatformCaptureSession for MonitorCapture {
     fn next_frame(&mut self) -> Result<CapturedFrame> {
         let Some((x, y, w, h)) = current_source_rect(&self.source)? else {
             return Ok(CapturedFrame::SourceEnded);
         };
-        let img = capture_checked(&self.source, (x, y, w, h), self.cursor)?;
+        let img = capture_desktop_region(x, y, w, h, self.cursor)?;
         Ok(CapturedFrame::Image(img))
     }
 }
@@ -368,7 +384,10 @@ pub fn start_session(
     source: Source,
     cursor: CursorMode,
 ) -> Result<Box<dyn PlatformCaptureSession>> {
-    Ok(Box::new(WindowsCaptureSession { source, cursor }))
+    match source.kind {
+        SourceKind::Screen => Ok(Box::new(MonitorCapture { source, cursor })),
+        SourceKind::Window => Ok(Box::new(window::WindowCapture::open(source, cursor)?)),
+    }
 }
 
 // Deliberately fixed set of presentation controls. No text conversion, hooks,
@@ -386,8 +405,41 @@ const TUTORIAL_KEYS: [(i32, &str); 10] = [
     (0x46, "F"),
 ];
 
+/// Poll the allowlist independently from the capture and encoder cadence.
+/// Dropping the sender also stops sampling on an early capture error.
+pub(super) struct KeySampler {
+    stop: std::sync::mpsc::Sender<()>,
+    worker: std::thread::JoinHandle<Result<TutorialKeys>>,
+}
+
+impl KeySampler {
+    pub fn start(source: Source, start: std::time::Instant) -> Self {
+        let (stop, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut keys = TutorialKeys::default();
+            loop {
+                keys.sample(&source, start.elapsed().as_millis() as u64)?;
+                match rx.recv_timeout(std::time::Duration::from_millis(8)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => return Ok(keys),
+                }
+            }
+        });
+        Self { stop, worker }
+    }
+
+    pub fn finish(self, elapsed: std::time::Duration) -> Result<Vec<serde_json::Value>> {
+        drop(self.stop);
+        let keys = self
+            .worker
+            .join()
+            .map_err(|_| anyhow!("Key sampler stopped unexpectedly"))??;
+        Ok(keys.finish(elapsed.as_millis() as u64))
+    }
+}
+
 #[derive(Default)]
-pub(super) struct TutorialKeys {
+struct TutorialKeys {
     held: [Option<u64>; TUTORIAL_KEYS.len()],
     events: Vec<serde_json::Value>,
 }
@@ -398,7 +450,7 @@ impl TutorialKeys {
         check_focus(source)?;
         let down = |code| unsafe { GetAsyncKeyState(code) < 0 };
         let ctrl = down(0x11);
-        let state = TUTORIAL_KEYS.map(|(code, _)| (ctrl == (code == 0x46)) && down(code));
+        let state = TUTORIAL_KEYS.map(|(code, _)| (code != 0x46 || ctrl) && down(code));
         check_focus(source)?;
         self.update(state, at);
         Ok(())
@@ -409,6 +461,9 @@ impl TutorialKeys {
             if pressed {
                 self.held[i].get_or_insert(at);
             } else if let Some(start) = self.held[i].take() {
+                if start >= at {
+                    continue;
+                }
                 let key = TUTORIAL_KEYS[i].1;
                 let modifiers = if key == "F" { vec!["CTRL"] } else { vec![] };
                 self.events.push(serde_json::json!({
@@ -421,6 +476,15 @@ impl TutorialKeys {
 
     pub(super) fn finish(mut self, end: u64) -> Vec<serde_json::Value> {
         self.update([false; TUTORIAL_KEYS.len()], end);
+        self.events.retain_mut(|event| {
+            let start = event["source_ms"].as_u64().unwrap();
+            if start >= end {
+                return false;
+            }
+            let duration = event["duration_ms"].as_u64().unwrap().min(end - start);
+            event["duration_ms"] = duration.into();
+            true
+        });
         self.events.sort_by_key(|e| e["source_ms"].as_u64());
         self.events
     }

@@ -23,7 +23,9 @@ use serde::Serialize;
 use tempfile::Builder;
 
 use crate::annotation::{save_png_no_overwrite, validate_png_output_path};
-use crate::media::{publish_capture, verify_video, EncodeProfile, VideoEncoder, VideoFormat};
+use crate::media::{
+    publish_capture, verify_timeline, EncodeProfile, VideoEncoder, VideoFormat, VideoTimeline,
+};
 use crate::screenplay::{Dimensions, DEFAULT_FPS, MAX_FPS};
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
@@ -133,6 +135,7 @@ pub enum CaptureTarget {
 
 pub enum CapturedFrame {
     Image(RgbaImage),
+    Pending,
     SourceEnded,
 }
 
@@ -243,13 +246,13 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
         });
     }
 
-    let mut session = start_capture_session(&source, cursor, fps, req.system_audio)?;
     #[cfg(windows)]
-    let mut keys = req.show_keys.then(windows::TutorialKeys::default);
+    windows::wait_for_focus(&source, &interrupted)?;
+    let mut session = start_capture_session(&source, cursor, fps, req.system_audio)?;
 
     // Wait for first frame up to 15 seconds.
     let wait_start = Instant::now();
-    let first_img = {
+    let first_img = loop {
         if interrupted.load(Ordering::SeqCst) {
             bail!("Capture ended before its first frame");
         }
@@ -257,7 +260,8 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
             bail!("No capture frame within 15 seconds");
         }
         match session.next_frame()? {
-            CapturedFrame::Image(img) => img,
+            CapturedFrame::Image(img) => break img,
+            CapturedFrame::Pending => continue,
             CapturedFrame::SourceEnded => bail!("Capture ended before its first frame"),
         }
     };
@@ -277,81 +281,81 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
         format,
     )?;
 
-    let frame_period = Duration::from_secs_f64(1.0 / fps as f64);
-    let rec_start = Instant::now();
     let max_duration = req.duration_ms.map(Duration::from_millis);
-
-    let first_even = crop_to_even(&first_img, enc_w, enc_h);
+    let mut last_frame = crop_to_even(first_img, enc_w, enc_h);
+    let rec_start = Instant::now();
     #[cfg(windows)]
-    if let Some(keys) = &mut keys {
-        keys.sample(&source, 0)?;
-    }
-    encoder.encode_rgba(&first_even, 0)?;
+    let keys = req
+        .show_keys
+        .then(|| windows::KeySampler::start(source.clone(), rec_start));
+    let mut points = vec![0i64];
+    encoder.encode_rgba(&last_frame, 0)?;
 
-    let mut encoded_frames: usize = 1;
-    let mut observed_frames: usize = 1;
-    let stop_reason;
-
-    loop {
+    let mut observed_frames = 1;
+    let mut last_tick = 0;
+    let stop_reason = loop {
         if interrupted.load(Ordering::SeqCst) {
-            stop_reason = "interrupted".to_string();
-            break;
+            break "interrupted";
         }
         let elapsed = rec_start.elapsed();
-        if let Some(limit) = max_duration {
-            if elapsed >= limit {
-                stop_reason = "duration".to_string();
-                break;
-            }
+        if max_duration.is_some_and(|limit| elapsed >= limit) {
+            break "duration";
         }
-
-        let next_tick = frame_period.mul_f64(encoded_frames as f64);
-        if let Some(sleep_dur) = next_tick.checked_sub(rec_start.elapsed()) {
-            let cap_sleep = if let Some(limit) = max_duration {
-                limit.saturating_sub(rec_start.elapsed()).min(sleep_dur)
-            } else {
-                sleep_dur
-            };
-            if !cap_sleep.is_zero() {
-                std::thread::sleep(cap_sleep.min(Duration::from_millis(20)));
+        let next_tick = Duration::from_secs_f64((last_tick + 1) as f64 / fps as f64);
+        let wake = next_tick.min(max_duration.unwrap_or(Duration::MAX));
+        if let Some(delay) = wake.checked_sub(elapsed) {
+            if !delay.is_zero() {
+                std::thread::sleep(delay.min(Duration::from_millis(20)));
                 continue;
             }
         }
-
-        let next_even = match session.next_frame()? {
-            CapturedFrame::Image(img) => {
-                if img.width() != orig_w || img.height() != orig_h {
-                    bail!("Source resized during capture");
-                }
-                observed_frames += 1;
-                crop_to_even(&img, enc_w, enc_h)
-            }
-            CapturedFrame::SourceEnded => {
-                stop_reason = "source_ended".to_string();
-                break;
-            }
+        let image = match session.next_frame()? {
+            CapturedFrame::Pending => continue,
+            CapturedFrame::SourceEnded => break "source_ended",
+            CapturedFrame::Image(img) => img,
         };
-
-        #[cfg(windows)]
-        if let Some(keys) = &mut keys {
-            keys.sample(&source, (encoded_frames as u64 * 1000) / u64::from(fps))?;
+        if image.dimensions() != (orig_w, orig_h) {
+            bail!("Source resized during capture");
         }
-        encoder.encode_rgba(&next_even, encoded_frames as i64)?;
-        encoded_frames += 1;
+        let elapsed = rec_start.elapsed();
+        if max_duration.is_some_and(|limit| elapsed >= limit) {
+            break "duration";
+        }
+        let tick = capture_tick(elapsed, fps);
+        if tick <= last_tick {
+            continue;
+        }
+        last_frame = crop_to_even(image, enc_w, enc_h);
+        encoder.encode_rgba(&last_frame, tick)?;
+        points.push(tick);
+        last_tick = tick;
+        observed_frames += 1;
+    };
+    let elapsed = rec_start
+        .elapsed()
+        .min(max_duration.unwrap_or(Duration::MAX));
+    #[cfg(windows)]
+    let events = keys
+        .map(|k| k.finish(elapsed))
+        .transpose()?
+        .unwrap_or_default();
+    #[cfg(not(windows))]
+    let events = Vec::new();
+    drop(session);
+    // A static window may stop producing frames. Pin the last accepted image
+    // to the final tick so even a single observation covers the whole take.
+    let end_tick = capture_tick(elapsed.saturating_sub(Duration::from_nanos(1)), fps);
+    if end_tick > last_tick {
+        encoder.encode_rgba(&last_frame, end_tick)?;
+        points.push(end_tick);
     }
-
-    if encoded_frames == 0 {
-        bail!("No frames recorded");
-    }
-
     encoder.finish()?;
-
-    let verified = verify_video(
+    let verified = verify_timeline(
         &tmp_video_path,
         enc_w,
         enc_h,
         fps,
-        encoded_frames,
+        VideoTimeline::Capture(&points),
         None,
         format,
     )?;
@@ -361,13 +365,11 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| output.to_string_lossy().into_owned());
 
-    #[cfg(windows)]
-    let events = keys.map(|k| k.finish(verified.duration_ms.round() as u64)).unwrap_or_default();
-    #[cfg(not(windows))]
-    let events = Vec::new();
     let report = RecordReport {
         recording: RecordRecordingMeta {
-            platform: req.show_keys.then_some(crate::screenplay::Platform::Windows),
+            platform: req
+                .show_keys
+                .then_some(crate::screenplay::Platform::Windows),
             path: rel_name,
             dimensions: Dimensions {
                 width: verified.width,
@@ -384,7 +386,7 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
             duration_ms: verified.duration_ms,
             audio_streams: verified.audio_streams,
             observed_frames,
-            stop_reason,
+            stop_reason: stop_reason.to_owned(),
         },
     };
 
@@ -485,9 +487,65 @@ fn even_dimensions(w: u32, h: u32) -> Result<(u32, u32)> {
     Ok((ew, eh))
 }
 
-fn crop_to_even(img: &RgbaImage, ew: u32, eh: u32) -> RgbaImage {
+fn capture_tick(elapsed: Duration, fps: u32) -> i64 {
+    (elapsed.as_nanos() * u128::from(fps) / 1_000_000_000) as i64
+}
+
+fn crop_to_even(img: RgbaImage, ew: u32, eh: u32) -> RgbaImage {
     if img.width() == ew && img.height() == eh {
-        return img.clone();
+        return img;
     }
-    image::imageops::crop_imm(img, 0, 0, ew, eh).to_image()
+    image::imageops::crop_imm(&img, 0, 0, ew, eh).to_image()
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+    use crate::media::available_video_formats;
+
+    #[test]
+    fn delayed_capture_preserves_wall_clock_duration_and_video_pts() -> Result<()> {
+        let Ok(formats) = available_video_formats() else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let fps = 30;
+        let end = Duration::from_secs(11);
+        let mut pts: Vec<_> = (0..172).map(|i| capture_tick(end * i / 172, fps)).collect();
+        let last = capture_tick(end - Duration::from_nanos(1), fps);
+        assert_eq!(last, 329);
+        if pts.last() != Some(&last) {
+            pts.push(last);
+        }
+        for name in formats {
+            let path = tmp.path().join(format!("slow.{name}"));
+            let format = VideoFormat::from_output(&path)?;
+            let mut encoder = VideoEncoder::for_format(
+                &path,
+                128,
+                72,
+                fps,
+                EncodeProfile::Realtime,
+                None,
+                format,
+            )?;
+            for &tick in &pts {
+                let img = RgbaImage::from_pixel(128, 72, image::Rgba([tick as u8, 50, 96, 255]));
+                encoder.encode_rgba(&img, tick)?;
+            }
+            encoder.finish()?;
+            let verified = verify_timeline(
+                &path,
+                128,
+                72,
+                fps,
+                VideoTimeline::Capture(&pts),
+                None,
+                format,
+            )?;
+            assert!((verified.duration_ms - 11000.0).abs() <= 2.0);
+            assert_eq!(verified.frames, pts.len());
+        }
+        Ok(())
+    }
 }
