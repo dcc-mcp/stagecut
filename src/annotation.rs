@@ -6,9 +6,8 @@ use image::{ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
 use tempfile::Builder;
 
-use crate::compositor::{
-    append_screenshot_caption, apply_redaction, apply_screenshot_highlights,
-};
+use crate::compositor::{append_screenshot_caption, apply_screenshot_highlights};
+use crate::effects::{apply_masks, Mask};
 use crate::screenplay::{parse_hex_color, Rect, RedactionStyle};
 
 const MAX_CAPTION_CHARS: usize = 512;
@@ -21,9 +20,41 @@ pub struct Annotations {
     #[serde(default)]
     pub highlights: Vec<Rect>,
     #[serde(default)]
-    pub redactions: Vec<Rect>,
+    pub redactions: Vec<ScreenshotRedaction>,
     #[serde(default)]
     pub accent: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ScreenshotRedaction {
+    Legacy(Rect),
+    Styled {
+        rect: Rect,
+        style: RedactionStyle,
+        strength: Option<u32>,
+    },
+}
+
+impl ScreenshotRedaction {
+    fn mask(self) -> Mask {
+        match self {
+            Self::Legacy(rect) => Mask {
+                rect,
+                style: RedactionStyle::Frosted,
+                strength: None,
+            },
+            Self::Styled {
+                rect,
+                style,
+                strength,
+            } => Mask {
+                rect,
+                style,
+                strength,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -62,14 +93,20 @@ pub fn annotate_screenshot(
     for (i, r) in ann.highlights.iter().enumerate() {
         validate_screenshot_rect("highlights", i, *r, w, h)?;
     }
-    for (i, r) in ann.redactions.iter().enumerate() {
-        validate_screenshot_rect("redactions", i, *r, w, h)?;
+    let masks = ann
+        .redactions
+        .iter()
+        .copied()
+        .map(ScreenshotRedaction::mask);
+    for (i, mask) in masks.clone().enumerate() {
+        validate_screenshot_rect("redactions", i, mask.rect, w, h)?;
+        mask.style
+            .validate_strength(mask.strength)
+            .with_context(|| format!("redactions[{i}]"))?;
     }
 
     apply_screenshot_highlights(&mut img, &ann.highlights)?;
-    for r in &ann.redactions {
-        apply_redaction(&mut img, *r, RedactionStyle::Frosted);
-    }
+    apply_masks(&mut img, masks);
 
     let final_img = if let Some(ref caption) = ann.caption {
         let trimmed_cap = caption.trim();

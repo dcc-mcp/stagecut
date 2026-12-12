@@ -1,0 +1,132 @@
+use image::RgbaImage;
+
+use crate::compositor::{interval_fade, is_interval_active};
+use crate::motion::CursorTrack;
+use crate::scaling::View;
+use crate::screenplay::{Spotlight, SpotlightShape};
+
+use super::{round_rect_distance, soft_blur};
+
+struct Aperture {
+    center: [f32; 2],
+    half: [f32; 2],
+    shape: SpotlightShape,
+    radius: f32,
+    feather: f32,
+    opacity: f32,
+}
+
+impl Aperture {
+    fn coverage(&self, x: f32, y: f32) -> f32 {
+        let dx = (x - self.center[0]).abs();
+        let dy = (y - self.center[1]).abs();
+        let [w, h] = self.half;
+        if dx >= w + self.feather || dy >= h + self.feather {
+            return 0.0;
+        }
+        let distance = match self.shape {
+            SpotlightShape::RoundedRect => round_rect_distance(dx, dy, w, h, self.radius),
+            SpotlightShape::Ellipse => {
+                // First-order distance along the ellipse normal, in screen pixels.
+                let u = dx / w;
+                let v = dy / h;
+                let length = (u * u + v * v).sqrt();
+                if length <= 1.0 {
+                    return self.opacity;
+                }
+                (length - 1.0) * length / ((u / w).powi(2) + (v / h).powi(2)).sqrt()
+            }
+        };
+        let t = (distance / self.feather).clamp(0.0, 1.0);
+        self.opacity * (1.0 - t * t * (3.0 - 2.0 * t))
+    }
+}
+
+/// A single background pass keeps simultaneous focus regions clear. The strongest
+/// active dim and blur win, so overlapping cues never compound the darkening.
+pub(crate) fn apply_spotlights(
+    content: &mut RgbaImage,
+    view: View,
+    spots: &[Spotlight],
+    track: &CursorTrack,
+    now: f64,
+    reduced_motion: bool,
+) {
+    let (width, height) = content.dimensions();
+    let scale = width.min(height) as f32 / 720.0;
+    let mut apertures = Vec::new();
+    let mut vignette = 0.0f32;
+    let (mut dim, mut blur, mut mix, mut opacity) = (0f32, 0f32, 0f32, 0f32);
+    for spot in spots
+        .iter()
+        .filter(|s| is_interval_active(now, s.start_ms, s.end_ms))
+    {
+        let rect = spot.rect;
+        let [x, y, w, h] = view.map_rect(rect.x, rect.y, rect.width, rect.height);
+        let mut center = [x + w * 0.5, y + h * 0.5];
+        if spot.follow_cursor {
+            if let Some(cursor) = track.sample_at(now) {
+                center = view.map_point(cursor.position[0], cursor.position[1]);
+            }
+        }
+        let [cx, cy] = center.map(|v| v as f32);
+        let [hw, hh] = [w as f32 * 0.5, h as f32 * 0.5];
+        if hw <= 0.0
+            || hh <= 0.0
+            || cx + hw <= 0.0
+            || cy + hh <= 0.0
+            || cx - hw >= width as f32
+            || cy - hh >= height as f32
+        {
+            continue;
+        }
+        let alpha = if reduced_motion {
+            1.0
+        } else {
+            interval_fade(now, spot.start_ms as f64, spot.end_ms as f64) as f32
+        };
+        if alpha == 0.0 {
+            continue;
+        }
+        apertures.push(Aperture {
+            center: [cx, cy],
+            half: [hw, hh],
+            shape: spot.shape,
+            radius: (12.0 * scale).min(hw).min(hh),
+            feather: (spot.feather * scale).max(1.0),
+            opacity: alpha,
+        });
+        opacity = opacity.max(alpha);
+        dim = dim.max(spot.dim * alpha);
+        vignette = vignette.max(spot.vignette * alpha);
+        if spot.blur > 0.0 {
+            mix = mix.max(alpha);
+            blur = blur.max(spot.blur * alpha);
+        }
+    }
+    if apertures.is_empty() {
+        return;
+    }
+    let blurred = (mix > 0.0).then(|| soft_blur(content, blur * scale / mix));
+    for (x, y, pixel) in content.enumerate_pixels_mut() {
+        let coverage = apertures
+            .iter()
+            .map(|a| a.coverage(x as f32 + 0.5, y as f32 + 0.5))
+            .fold(0f32, f32::max);
+        let outside = 1.0 - coverage / opacity;
+        if outside <= 0.0 {
+            continue;
+        }
+        // Smooth optical falloff in normalized coordinates, independent of aspect.
+        let u = (2.0 * x as f32 + 1.0) / width as f32 - 1.0;
+        let v = (2.0 * y as f32 + 1.0) / height as f32 - 1.0;
+        let r2 = (u * u + v * v) * 0.5;
+        let gain = (1.0 - dim * outside) * (1.0 - vignette * outside * r2 * (2.0 - r2));
+        let other = blurred.as_ref().map_or(*pixel, |img| img[(x, y)]);
+        for c in 0..3 {
+            let src = pixel[c] as f32;
+            let defocused = src + (other[c] as f32 - src) * mix * outside;
+            pixel[c] = (defocused * gain).round() as u8;
+        }
+    }
+}

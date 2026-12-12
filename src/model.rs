@@ -3,13 +3,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
+use crate::backdrop::CompiledBackdrop;
 use crate::graphics::GraphicLayer;
 use crate::media::VideoInfo;
 use crate::scaling::{fitted_region, Crop};
 use crate::screenplay::{
     parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, Chapter,
-    ChapterBarPosition, Cover, Event, Inset, Overlay, Platform, Point, Rect, RedactionStyle,
-    Screenplay, TypingDisplay, Watermark, WatermarkPosition, MAX_ZOOM,
+    ChapterBarPosition, Cover, Event, Inset, Overlay, Platform, Point, Rect, Redaction,
+    CursorStyle, RedactionStyle, Screenplay, ShortcutStyle, Spotlight, TypingDisplay, Watermark, WatermarkPosition, MAX_ZOOM,
 };
 
 /// Dedicated non-overlapping strip height reserved for `edit.chapters` so the
@@ -96,6 +97,10 @@ impl MappedPointerEvent {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MappedInputEvent {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_ms: Option<f64>,
     pub action: String,
     pub at_ms: i64,
     pub label: String,
@@ -123,6 +128,7 @@ pub struct CompiledWatermark {
 #[derive(Debug, Clone)]
 pub struct CompiledStory {
     pub(crate) graphics: Vec<GraphicLayer>,
+    pub(crate) backdrop: Option<CompiledBackdrop>,
     pub watermark: Option<CompiledWatermark>,
     pub source_path: PathBuf,
     pub source_width: u32,
@@ -143,13 +149,16 @@ pub struct CompiledStory {
     pub captions: Vec<Caption>,
     pub chapters: Vec<Chapter>,
     pub highlights: Vec<Overlay>,
-    pub redactions: Vec<Overlay>,
+    pub redactions: Vec<Redaction>,
+    pub spotlights: Vec<Spotlight>,
     pub insets: Vec<Inset>,
     pub pointer_events: Vec<MappedPointerEvent>,
     pub input_events: Vec<MappedInputEvent>,
     pub fast_forward: Vec<FastForwardInterval>,
     pub accent_rgb: [u8; 3],
     pub cursor_size: f64,
+    pub cursor_style: CursorStyle,
+    pub shortcut_style: ShortcutStyle,
     pub camera_response_ms: f64,
     pub reduced_motion: bool,
     pub redaction_style: RedactionStyle,
@@ -159,6 +168,8 @@ pub struct CompiledStory {
 #[derive(Debug, Clone, Serialize)]
 pub struct ValidateReport {
     pub clips: usize,
+    pub spotlights: usize,
+    pub backdrop: bool,
     pub cover: Cover,
     pub dimensions: [u32; 2],
     pub duration_ms: f64,
@@ -222,15 +233,20 @@ impl CompiledStory {
 
         // Render dimensions — when `edit.chapters` is requested, reserve a dedicated
         // non-overlapping top or bottom strip so the chapter bar never covers the software UI.
+        let mut render = screenplay.render;
+        render.fit |= screenplay.edit.backdrop.is_some();
         let (output_width, output_height) =
-            resolve_render_dimensions(crop.width, crop.height, &screenplay.render)?;
+            resolve_render_dimensions(crop.width, crop.height, &render)?;
         let has_chapters = !screenplay.edit.chapters.is_empty();
         let chapter_band_h = if has_chapters {
             chapter_bar_band_height(output_height)
         } else {
             0
         };
-        let avail_h = output_height.saturating_sub(chapter_band_h).max(2);
+        if chapter_band_h >= output_height {
+            bail!("Chapter strip leaves no room for the recording");
+        }
+        let avail_h = output_height - chapter_band_h;
         let y_offset = if has_chapters
             && screenplay.edit.style.chapter_bar_position == ChapterBarPosition::Top
         {
@@ -238,12 +254,22 @@ impl CompiledStory {
         } else {
             0
         };
-        let mut output_region = if screenplay.render.fit || has_chapters {
-            fitted_region(crop, output_width, avail_h)
+        let root = screenplay_path.parent().unwrap_or_else(|| Path::new("."));
+        let backdrop = screenplay.edit.backdrop.as_ref()
+            .map(|spec| CompiledBackdrop::compile(spec, root, output_width, output_height))
+            .transpose()
+            .context("edit.backdrop")?;
+        let pad = backdrop.as_ref().map_or(0, |bg| bg.padding);
+        if pad * 2 >= output_width.min(avail_h) {
+            bail!("edit.backdrop.padding leaves no room for the recording");
+        }
+        let mut output_region = if render.fit || has_chapters {
+            fitted_region(crop, output_width - 2 * pad, avail_h - 2 * pad)
         } else {
             Crop { x: 0, y: 0, width: output_width, height: avail_h }
         };
-        output_region.y = output_region.y.saturating_add(y_offset);
+        output_region.x += pad;
+        output_region.y += y_offset + pad;
         let fps = screenplay.render.fps;
 
         // Style validation
@@ -403,14 +429,36 @@ impl CompiledStory {
             prev_ch_end = Some(ch.end_ms);
         }
 
-        // Highlights & redactions
-        for ov in screenplay
-            .edit
-            .highlights
-            .iter()
-            .chain(screenplay.edit.redactions.iter())
-        {
-            validate_overlay(ov, src_w, src_h, story_duration_ms)?;
+        let validate_region = |start: i64, end: i64, rect: Rect, label: Option<&str>| {
+            if start < 0 || end <= start || end as f64 > story_duration_ms {
+                bail!("Invalid overlay range or region");
+            }
+            if label.is_some_and(|s| s.trim().is_empty()) {
+                bail!("Overlay label must not be empty");
+            }
+            validate_rect(rect, src_w, src_h)
+        };
+        for hl in &screenplay.edit.highlights {
+            validate_region(hl.start_ms, hl.end_ms, hl.rect, hl.label.as_deref())?;
+        }
+        for (i, red) in screenplay.edit.redactions.iter().enumerate() {
+            validate_region(red.start_ms, red.end_ms, red.rect, red.label.as_deref())
+                .with_context(|| format!("edit.redactions[{i}]"))?;
+            red.style.unwrap_or(screenplay.edit.style.redaction_style)
+                .validate_strength(red.strength)
+                .with_context(|| format!("edit.redactions[{i}]"))?;
+        }
+        for (i, spot) in screenplay.edit.spotlights.iter().enumerate() {
+            validate_region(spot.start_ms, spot.end_ms, spot.rect, None)
+                .with_context(|| format!("edit.spotlights[{i}]"))?;
+            if !(0.0..=1.0).contains(&spot.dim)
+                || !(0.0..=64.0).contains(&spot.blur)
+                || !(0.0..=256.0).contains(&spot.feather)
+                || !(0.0..=1.0).contains(&spot.vignette)
+                || (spot.dim == 0.0 && spot.blur == 0.0 && spot.vignette == 0.0)
+            {
+                bail!("edit.spotlights[{i}] needs dim and vignette in 0..=1, blur in 0..=64, feather in 0..=256 and a visible effect");
+            }
         }
 
         // Events validation & mapping
@@ -492,7 +540,7 @@ impl CompiledStory {
                         });
                     }
                 }
-                Event::Shortcut { key, modifiers, .. } => {
+                Event::Shortcut { key, modifiers, duration_ms, .. } => {
                     if key.trim().is_empty() {
                         bail!("Shortcut key is empty");
                     }
@@ -502,13 +550,26 @@ impl CompiledStory {
                     let platform = screenplay.recording.platform.ok_or_else(|| {
                         anyhow::anyhow!("Recorded press_key requires an authentic source platform")
                     })?;
-                    let label = format_shortcut(platform, modifiers, key);
-                    if let Some(at_ms) = map_source_to_story(&clips, ms) {
+                    let keys = shortcut_keys(platform, modifiers, key);
+                    let label = join_keys(platform, &keys);
+                    if *duration_ms == Some(0) {
+                        bail!("Shortcut duration_ms must be positive");
+                    }
+                    // Intersect held keys with each retained clip, including cuts mid-press.
+                    for clip in &clips {
+                        let start = ms.max(clip.source_start_ms);
+                        let end = ms.saturating_add(i64::from(duration_ms.unwrap_or(1))).min(clip.source_end_ms);
+                        if start >= end {
+                            continue;
+                        }
+                        let map = |t| clip.story_start_ms + (t - clip.source_start_ms) as f64 / clip.speed;
                         input_events.push(MappedInputEvent {
+                            keys: keys.clone(),
+                            release_ms: duration_ms.map(|_| map(end)),
                             action: "press_key".to_string(),
-                            at_ms: at_ms.round() as i64,
-                            label,
-                            source_ms: ms,
+                            at_ms: map(start).round() as i64,
+                            label: label.clone(),
+                            source_ms: start,
                         });
                     }
                 }
@@ -534,6 +595,8 @@ impl CompiledStory {
                     };
                     if let Some(at_ms) = map_source_to_story(&clips, ms) {
                         input_events.push(MappedInputEvent {
+                            keys: Vec::new(),
+                            release_ms: None,
                             action: "type_text".to_string(),
                             at_ms: at_ms.round() as i64,
                             label,
@@ -544,7 +607,10 @@ impl CompiledStory {
             }
         }
 
-        let root = screenplay_path.parent().unwrap_or_else(|| Path::new("."));
+        input_events.sort_by_key(|ev| ev.at_ms);
+        if pointer_events.is_empty() && screenplay.edit.spotlights.iter().any(|s| s.follow_cursor) {
+            bail!("edit.spotlights: follow_cursor requires a pointer event in the edited clips");
+        }
         let graphics = screenplay
             .edit
             .graphics
@@ -589,6 +655,7 @@ impl CompiledStory {
 
         Ok(Self {
             graphics,
+            backdrop,
             watermark,
             source_path,
             source_width: src_w,
@@ -610,12 +677,15 @@ impl CompiledStory {
             chapters: screenplay.edit.chapters.clone(),
             highlights: screenplay.edit.highlights.clone(),
             redactions: screenplay.edit.redactions.clone(),
+            spotlights: screenplay.edit.spotlights.clone(),
             insets: screenplay.edit.insets.clone(),
             pointer_events,
             input_events,
             fast_forward,
             accent_rgb,
             cursor_size,
+            cursor_style: screenplay.edit.style.cursor_style,
+            shortcut_style: screenplay.edit.style.shortcut_style,
             camera_response_ms,
             reduced_motion: screenplay.edit.style.reduced_motion,
             redaction_style: screenplay.edit.style.redaction_style,
@@ -626,6 +696,8 @@ impl CompiledStory {
     pub fn validate_report(&self) -> ValidateReport {
         ValidateReport {
             clips: self.clips.len(),
+            spotlights: self.spotlights.len(),
+            backdrop: self.backdrop.is_some(),
             cover: self.cover,
             dimensions: [self.output_width, self.output_height],
             duration_ms: self.story_duration_ms,
@@ -681,19 +753,6 @@ pub fn validate_rect(r: Rect, w: u32, h: u32) -> Result<()> {
     if r.x < 0.0 || r.y < 0.0 || r.x + r.width > w as f64 || r.y + r.height > h as f64 {
         bail!("Invalid overlay range or region");
     }
-    Ok(())
-}
-
-fn validate_overlay(ov: &Overlay, w: u32, h: u32, story_dur: f64) -> Result<()> {
-    if ov.start_ms < 0 || ov.end_ms <= ov.start_ms || (ov.end_ms as f64) > story_dur {
-        bail!("Invalid overlay range or region");
-    }
-    if let Some(label) = &ov.label {
-        if label.trim().is_empty() {
-            bail!("Overlay label must not be empty");
-        }
-    }
-    validate_rect(ov.rect, w, h)?;
     Ok(())
 }
 
@@ -758,11 +817,19 @@ fn map_source_to_story(clips: &[ClipSegment], source_ms: i64) -> Option<f64> {
 }
 
 pub fn format_shortcut(platform: Platform, modifiers: &[String], key: &str) -> String {
+    join_keys(platform, &shortcut_keys(platform, modifiers, key))
+}
+
+fn shortcut_keys(platform: Platform, modifiers: &[String], key: &str) -> Vec<String> {
     let mut parts: Vec<String> = Vec::with_capacity(modifiers.len() + 1);
     for m in modifiers {
         parts.push(normalize_modifier(platform, m));
     }
     parts.push(normalize_key(key));
+    parts
+}
+
+fn join_keys(platform: Platform, parts: &[String]) -> String {
     let sep = match platform {
         Platform::Macos => " ",
         Platform::Windows | Platform::Linux => " + ",

@@ -280,6 +280,12 @@ impl CursorTrack {
         })
     }
 
+    pub(crate) fn near_click(&self, at_ms: f64) -> bool {
+        self.waypoints.iter().any(|wp| {
+            wp.is_click && (-160.0..=460.0).contains(&(at_ms - wp.at_ms))
+        })
+    }
+
     /// Compute click bounce / drag press scale multiplier at `at_ms`.
     pub fn click_scale_at(&self, at_ms: f64) -> f64 {
         if self.reduced_motion {

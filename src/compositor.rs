@@ -8,11 +8,14 @@ use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
 
+use crate::effects::{apply_masks, apply_spotlights, Mask};
 use crate::graphics::Graphics;
 use crate::model::{CompiledStory, FastForwardInterval};
 use crate::motion::{evaluate_camera, smootherstep, ClickRipple, CursorTrack, DragSegment};
 use crate::scaling::{resample_bicubic, View};
-use crate::screenplay::{Button, Rect, RedactionStyle};
+use crate::screenplay::{Button, CursorStyle, Rect, RedactionStyle, ShortcutStyle};
+
+mod feedback;
 
 static DEJAVU_BYTES: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
 static FONT: OnceLock<Font> = OnceLock::new();
@@ -41,6 +44,7 @@ const CURSOR_DART: &[(f32, f32)] = &[
 pub struct Compositor {
     cursor_sprite: RgbaImage,
     cursor_track: CursorTrack,
+    wallpaper: Option<RgbaImage>,
 }
 
 impl Compositor {
@@ -50,6 +54,7 @@ impl Compositor {
         Self {
             cursor_sprite,
             cursor_track,
+            wallpaper: story.backdrop.as_ref().and_then(|bg| bg.prepare(story.output_region)),
         }
     }
 
@@ -59,7 +64,7 @@ impl Compositor {
         source_frame: &RgbaImage,
         story_ms: f64,
     ) -> RgbaImage {
-        let (out, view, src_work) = Self::compose_base(story, source_frame, story_ms);
+        let (out, view, src_work) = self.compose_base(story, source_frame, story_ms);
         self.compose_annotations(out, view, &src_work, story, story_ms)
     }
 
@@ -70,12 +75,13 @@ impl Compositor {
         story_ms: f64,
         graphics: &mut Graphics<'_>,
     ) -> Result<RgbaImage> {
-        let (mut out, view, src_work) = Self::compose_base(story, source_frame, story_ms);
+        let (mut out, view, src_work) = self.compose_base(story, source_frame, story_ms);
         graphics.draw(&mut out, story_ms)?;
         Ok(self.compose_annotations(out, view, &src_work, story, story_ms))
     }
 
     fn compose_base(
+        &self,
         story: &CompiledStory,
         source_frame: &RgbaImage,
         story_ms: f64,
@@ -83,17 +89,20 @@ impl Compositor {
         // 1. Apply source-space redactions before resampling so redacted pixels
         //    never bleed through bicubic filter taps.
         let mut src_work = source_frame.clone();
-        for red in &story.redactions {
-            if is_interval_active(story_ms, red.start_ms, red.end_ms) {
-                apply_redaction(&mut src_work, red.rect, story.redaction_style);
-            }
-        }
+        apply_masks(&mut src_work, active_masks(story, story_ms));
 
         // 2. Evaluate camera & resample to output dimensions.
         let camera = evaluate_camera(&story.camera, story_ms, story.reduced_motion);
         let region = story.output_region;
         let view = View::from_camera(story.crop, camera, region.width, region.height);
-        let content = resample_bicubic(&src_work, view, region.width, region.height);
+        let mut content = resample_bicubic(&src_work, view, region.width, region.height);
+        apply_spotlights(
+            &mut content, view, &story.spotlights, &self.cursor_track, story_ms, story.reduced_motion,
+        );
+        if let Some(bg) = &story.backdrop {
+            let canvas = bg.composite(self.wallpaper.as_ref(), region, content);
+            return (canvas, view.positioned_in(region), src_work);
+        }
         if content.dimensions() == (story.output_width, story.output_height) {
             return (content, view, src_work);
         }
@@ -134,6 +143,17 @@ impl Compositor {
                 let opacity = interval_fade(story_ms, hl.start_ms as f64, hl.end_ms as f64);
                 let [rx, ry, rw, rh] =
                     view.map_rect(hl.rect.x, hl.rect.y, hl.rect.width, hl.rect.height);
+                if hl.marker {
+                    let sweep = if story.reduced_motion { 1.0 } else {
+                        smootherstep(((story_ms - hl.start_ms as f64) / 210.0).clamp(0.0, 1.0))
+                    };
+                    feedback::marker(&mut out, [rx, ry, rw, rh], content_bounds, sweep, opacity);
+                    if let Some(label) = hl.label.as_deref() {
+                        draw_highlight_label(&mut out, rx as f32, ry as f32, rh as f32, label,
+                            story.accent_rgb, opacity, scale_ui, content_bounds);
+                    }
+                    continue;
+                }
                 draw_highlight(
                     &mut out,
                     rx,
@@ -162,14 +182,19 @@ impl Compositor {
         if let Some(sample) = cursor_sample {
             let [cx, cy] = view.map_point(sample.position[0], sample.position[1]);
             let bounce = self.cursor_track.click_scale_at(story_ms);
-            let scale = (story.cursor_size * bounce * (story.output_width as f64 / 960.0).clamp(0.65, 2.0))
+            let hand = story.cursor_style == CursorStyle::Hand ||
+                (story.cursor_style == CursorStyle::Auto && self.cursor_track.near_click(story_ms));
+            let hand_sprite = hand.then(|| feedback::pointing_hand(((1.0 - bounce) / 0.22).clamp(0.0, 1.0) as f32));
+            let size = if hand { 0.87 + bounce * 0.13 } else { bounce };
+            let scale = (story.cursor_size * size * (story.output_width as f64 / 960.0).clamp(0.65, 2.0))
                 .clamp(0.25, 8.0);
             draw_cursor(
                 &mut out,
-                &self.cursor_sprite,
+                hand_sprite.as_ref().unwrap_or(&self.cursor_sprite),
+                if hand { [91.0, 22.0] } else { [32.0, 28.0] },
                 cx,
                 cy,
-                sample.rotation,
+                if hand { sample.rotation * 0.22 } else { sample.rotation },
                 scale,
                 story.accent_rgb,
                 !story.reduced_motion,
@@ -234,11 +259,11 @@ impl Compositor {
 
         let active_input = story.input_events.iter().rev().find(|ev| {
             let start = ev.at_ms as f64;
-            story_ms >= start && story_ms < start + INPUT_BADGE_DURATION_MS
+            story_ms >= start && story_ms < feedback::badge_end(ev)
         });
         if let Some(ev) = active_input {
             let start = ev.at_ms as f64;
-            let opacity = interval_fade(story_ms, start, start + INPUT_BADGE_DURATION_MS);
+            let opacity = interval_fade(story_ms, start, feedback::badge_end(ev));
             let pill_h = 44.0 * scale_ui;
             let font_sz = 21.0 * scale_ui;
             let h_pad = 42.0 * scale_ui;
@@ -255,37 +280,30 @@ impl Compositor {
                 0.0
             };
             let y = (out.height() as f32 - base_bottom - stack_gap - pill_h).max(8.0);
-            draw_pill(
-                &mut out,
-                &ev.label,
-                y,
-                pill_h,
-                font_sz,
-                h_pad,
-                false,
-                opacity,
-            );
+            if !ev.keys.is_empty() && story.shortcut_style == ShortcutStyle::Keycaps {
+                feedback::keycaps(&mut out, story, story_ms, y, scale_ui);
+            } else {
+                draw_pill(&mut out, &ev.label, y, pill_h, font_sz, h_pad, false, opacity);
+            }
         }
 
         if has_chapters {
             draw_chapter_bar(&mut out, story, story_ms, scale_ui);
         }
 
-        // 6. Re-apply redactions after annotations so highlights/glows never leak private pixels.
-        for red in &story.redactions {
-            if is_interval_active(story_ms, red.start_ms, red.end_ms) {
-                let [rx, ry, rw, rh] =
-                    view.map_rect(red.rect.x, red.rect.y, red.rect.width, red.rect.height);
-                apply_redaction(
-                    &mut out,
-                    Rect {
-                        x: rx,
-                        y: ry,
-                        width: rw,
-                        height: rh,
-                    },
-                    story.redaction_style,
-                );
+        // 6. Restore opaque masks over annotations, without drawing outside the camera view.
+        // Source filters are already baked in. Repeating them would also blur the captions.
+        let region = story.output_region;
+        for mask in active_masks(story, story_ms).filter(|m| m.style.opaque()) {
+            let r = mask.rect;
+            let [x, y, w, h] = view.map_rect(r.x, r.y, r.width, r.height);
+            let left = x.max(region.x as f64);
+            let top = y.max(region.y as f64);
+            let right = (x + w).min((region.x + region.width) as f64);
+            let bottom = (y + h).min((region.y + region.height) as f64);
+            if right > left && bottom > top {
+                let rect = Rect { x: left, y: top, width: right - left, height: bottom - top };
+                apply_redaction(&mut out, rect, mask.style);
             }
         }
 
@@ -311,11 +329,17 @@ impl Compositor {
     }
 }
 
-fn is_interval_active(now_ms: f64, start_ms: i64, end_ms: i64) -> bool {
+fn active_masks(story: &CompiledStory, now: f64) -> impl Iterator<Item = Mask> + Clone + '_ {
+    story.redactions.iter()
+        .filter(move |red| is_interval_active(now, red.start_ms, red.end_ms))
+        .map(|red| Mask::from_redaction(red, story.redaction_style))
+}
+
+pub(crate) fn is_interval_active(now_ms: f64, start_ms: i64, end_ms: i64) -> bool {
     now_ms >= start_ms as f64 && now_ms < end_ms as f64
 }
 
-fn interval_fade(now_ms: f64, start_ms: f64, end_ms: f64) -> f64 {
+pub(crate) fn interval_fade(now_ms: f64, start_ms: f64, end_ms: f64) -> f64 {
     let dur = (end_ms - start_ms).max(1.0);
     let fade = FADE_MS.min(dur * 0.35);
     if fade <= 0.0 {
@@ -341,10 +365,7 @@ pub fn fill_opaque_rect(img: &mut RgbaImage, rect: Rect) {
 }
 
 pub fn apply_redaction(img: &mut RgbaImage, rect: Rect, style: RedactionStyle) {
-    match style {
-        RedactionStyle::SolidBlack => fill_opaque_rect(img, rect),
-        RedactionStyle::Frosted => apply_frosted_redaction(img, rect),
-    }
+    Mask { rect, style, strength: None }.apply(img);
 }
 
 /// Source-independent opaque base for frosted redactions. Every pixel inside a
@@ -352,7 +373,7 @@ pub fn apply_redaction(img: &mut RgbaImage, rect: Rect, style: RedactionStyle) {
 /// the private area can leak into the output.
 const FROSTED_REDACTION_BASE: [f32; 3] = [168.0, 176.0, 192.0];
 
-/// Apply a translucent frosted-glass privacy mask.
+/// Apply a source-independent frosted-glass privacy mask.
 ///
 /// The region is filled with `FROSTED_REDACTION_BASE`, a source-independent
 /// opaque value, then a subtle glass veil and a translucent rim give it a
@@ -442,7 +463,6 @@ fn polygon_path(points: &[(f32, f32)]) -> Option<Path> {
     pb.finish()
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn draw_highlight(
     img: &mut RgbaImage,
@@ -1616,7 +1636,10 @@ fn build_cursor_sprite() -> RgbaImage {
         pm.fill_path(&dart, &body_paint, FillRule::Winding, Transform::identity(), None);
     }
 
-    // Convert premultiplied Pixmap to straight RGBA RgbaImage.
+    cursor_pixels(&pm)
+}
+
+fn cursor_pixels(pm: &Pixmap) -> RgbaImage {
     let mut img = RgbaImage::new(256, 256);
     for (dst, src) in img.as_mut().chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
         let a = src[3];
@@ -1639,6 +1662,7 @@ fn build_cursor_sprite() -> RgbaImage {
 fn draw_cursor(
     img: &mut RgbaImage,
     sprite: &RgbaImage,
+    tip: [f64; 2],
     cx: f64,
     cy: f64,
     rotation_deg: f64,
@@ -1646,10 +1670,10 @@ fn draw_cursor(
     accent: [u8; 3],
     with_glow: bool,
 ) {
-    // Cursor tip hotspot in 256x256 sprite space is at (32, 28); nominal rendered size ~48 * scale.
+    // Pin the tip to the event throughout finger motion and rotation.
     let render_size = (48.0 * scale).clamp(16.0, 256.0);
     let s = render_size / 256.0;
-    let hotspot = [32.0 * s, 28.0 * s];
+    let hotspot = [tip[0] * s, tip[1] * s];
     let rad = rotation_deg.to_radians();
     let cos_r = rad.cos();
     let sin_r = rad.sin();

@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "recording": { "path": "../assets/showcase/voxy-rig-capability-demo.mp4" },
+  "edit": {
+    "clips": [{ "start_ms": 8200, "end_ms": 14200 }],
+    "cover": { "at_ms": 0 },
+    "crop": { "x": 484, "y": 232, "width": 320, "height": 396 },
+    "backdrop": {
+      "source": { "kind": "video" },
+      "padding": 72, "radius": 24, "shadow": 0.35, "blur": 40
+    },
+    "camera": [
+      { "at_ms": 0, "center": { "x": 644, "y": 430 }, "zoom": 1.0 },
+      { "at_ms": 3200, "center": { "x": 650, "y": 430 }, "zoom": 1.1 },
+      { "at_ms": 4800, "center": { "x": 650, "y": 430 }, "zoom": 1.1 },
+      { "at_ms": 6000, "center": { "x": 644, "y": 430 }, "zoom": 1.0 }
+    ]
+  },
+  "render": { "width": 720, "height": 1280, "fps": 30 }
+}
