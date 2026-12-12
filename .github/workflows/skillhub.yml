@@ -55,6 +55,9 @@ jobs:
   sync:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      SKILLHUB_CLI_VERSION: "2026.8.5"
+      SKILLHUB_CLI_SHA256: "3bbe2ba15ada2eb7a94a2b760fead83be5f4164ab28a6c8b0944dbc539f7e236"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -71,13 +74,29 @@ jobs:
       - name: Set SkillHub config path
         run: echo "SKILLHUB_CONFIG_PATH=$RUNNER_TEMP/skillhub-config.json" >> "$GITHUB_ENV"
 
-      - name: Download verified SkillHub CLI 2026.8.5
+      - name: Cache the pinned SkillHub CLI archive
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/skillhub.tar.gz
+          key: skillhub-cli-${{ env.SKILLHUB_CLI_VERSION }}-${{ env.SKILLHUB_CLI_SHA256 }}
+
+      - name: Fetch and verify SkillHub CLI
+        timeout-minutes: 3
+        shell: bash
         run: |
-          curl --fail --silent --show-error --location \
-            https://skillhub-1388575217.cos.ap-guangzhou.myqcloud.com/install/skillhub-cli-2026.8.5.tar.gz \
-            -o "$RUNNER_TEMP/skillhub.tar.gz"
-          echo "3bbe2ba15ada2eb7a94a2b760fead83be5f4164ab28a6c8b0944dbc539f7e236  $RUNNER_TEMP/skillhub.tar.gz" | sha256sum --check
-          tar -xzf "$RUNNER_TEMP/skillhub.tar.gz" -C "$RUNNER_TEMP" \
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          checksum="$SKILLHUB_CLI_SHA256  skillhub.tar.gz"
+          if [[ ! -f skillhub.tar.gz ]] || ! sha256sum --check --status <<< "$checksum"; then
+            # TLS connection resets (curl 35) need --retry-all-errors.
+            curl --fail --silent --show-error --location --proto '=https' \
+              --connect-timeout 10 --max-time 30 --retry 3 --retry-all-errors \
+              --retry-delay 3 --retry-max-time 120 --remove-on-error \
+              "https://skillhub-1388575217.cos.ap-guangzhou.myqcloud.com/install/skillhub-cli-${SKILLHUB_CLI_VERSION}.tar.gz" \
+              -o skillhub.tar.gz
+          fi
+          sha256sum --check <<< "$checksum"
+          tar -xzf skillhub.tar.gz \
             cli/skills_store_cli.py cli/skills_upgrade.py cli/version.json cli/metadata.json
 
       - name: Stage and dry-run SkillHub skills
