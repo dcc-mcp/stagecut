@@ -40,6 +40,15 @@ enum Command {
     /// Print the complete supported screenplay JSON Schema
     Schema,
 
+    /// Locate marked screenshot targets or words. Add --screenplay and -o to apply the shots.
+    Storyboard {
+        board: PathBuf,
+        #[arg(long, requires = "output")]
+        screenplay: Option<PathBuf>,
+        #[arg(short = 'o', long, requires = "screenplay")]
+        output: Option<PathBuf>,
+    },
+
     Doctor,
 
     /// Check or start the shared project-owned DCC-CUA runtime
@@ -208,6 +217,12 @@ fn load_and_compile(screenplay_path: &PathBuf) -> Result<CompiledStory> {
 fn run(cli: Cli) -> Result<()> {
     let compact = cli.json;
     match cli.command {
+        Command::Storyboard { board, screenplay, output } => {
+            let report = stagecut::storyboard::process(
+                &board, screenplay.as_deref().zip(output.as_deref()),
+            )?;
+            emit_json(&report, compact)?;
+        }
         Command::Schema => {
             let schema = screenplay_schema();
             emit_json(&schema, compact)?;
