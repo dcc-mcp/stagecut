@@ -110,6 +110,10 @@ fn schema_has_expected_defs_and_valid_example() {
         "Camera",
         "Caption",
         "Overlay",
+        "Redaction",
+        "Spotlight",
+        "Backdrop",
+        "BackdropSource",
         "Event",
         "Style",
         "Crop",
@@ -622,7 +626,7 @@ fn frosted_and_solid_black_redaction_styles_work() {
         }
     }
 
-    // Default redaction_style is "frosted" (translucent frosted-white blur)
+    // Default redaction_style is "frosted" (opaque light panel).
     let frosted_sp: Screenplay = serde_json::from_value(serde_json::json!({
         "version": 1,
         "recording": { "path": "source.webm" },

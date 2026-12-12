@@ -1,6 +1,8 @@
 pub mod annotation;
+mod backdrop;
 pub mod capture;
 pub mod compositor;
+mod effects;
 pub mod ffmpeg_ffi;
 mod graphics;
 pub mod media;

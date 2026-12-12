@@ -168,6 +168,10 @@ pub enum Event {
         key: String,
         #[serde(default)]
         modifiers: Vec<String>,
+        /// Actual key hold time in recording milliseconds. Omit for a tap.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 1))]
+        duration_ms: Option<u32>,
     },
     /// Typing displays an explicit safe summary. Never include sensitive values.
     Typing {
@@ -212,6 +216,9 @@ pub struct Edit {
     /// Optional crop rectangle in full recording pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop: Option<Crop>,
+    /// Fit the recording into a desktop-style frame. Omit to keep the original layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrop: Option<Backdrop>,
     /// Ordered forward source intervals. Duration is derived from range / speed.
     #[schemars(length(min = 1))]
     pub clips: Vec<Clip>,
@@ -230,9 +237,12 @@ pub struct Edit {
     pub chapters: Vec<Chapter>,
     #[serde(default)]
     pub highlights: Vec<Overlay>,
-    /// Opaque masks applied to every intersecting story frame, before resampling and after annotations.
+    /// Keep selected recording regions sharp while dimming or defocusing the surroundings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spotlights: Vec<Spotlight>,
+    /// Applied to the source before any filtering or camera moves. Use opaque masks for secrets.
     #[serde(default)]
-    pub redactions: Vec<Overlay>,
+    pub redactions: Vec<Redaction>,
     /// Story-time image layers in output canvas pixels, drawn in list order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub graphics: Vec<Graphic>,
@@ -245,6 +255,86 @@ pub struct Edit {
     pub insets: Vec<Inset>,
     #[serde(default)]
     pub style: Style,
+}
+
+fn default_padding() -> f32 {
+    40.0
+}
+
+fn default_radius() -> f32 {
+    16.0
+}
+
+fn default_shadow() -> f32 {
+    0.4
+}
+
+/// Lengths are scaled relative to a 720 px short canvas edge.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Backdrop {
+    #[serde(default)]
+    pub source: BackdropSource,
+    /// Minimum space around the fitted recording, inside any chapter strip.
+    #[serde(default = "default_padding")]
+    #[schemars(range(min = 0.0, max = 300.0))]
+    pub padding: f32,
+    #[serde(default = "default_radius")]
+    #[schemars(range(min = 0.0, max = 128.0))]
+    pub radius: f32,
+    /// Drop shadow opacity.
+    #[serde(default = "default_shadow")]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub shadow: f32,
+    /// Blur sigma. Defaults to 24 for video and zero for still backgrounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 64.0))]
+    pub blur: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopPreset {
+    #[default]
+    Ocean,
+    Dusk,
+    Dawn,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BackdropSource {
+    /// Built-in desktop wallpaper.
+    Desktop {
+        #[serde(default)]
+        preset: DesktopPreset,
+    },
+    /// Local wallpaper fitted by a centered cover crop.
+    Image {
+        #[schemars(length(min = 1))]
+        path: String,
+    },
+    Solid {
+        #[schemars(regex(pattern = "^#[0-9a-fA-F]{6}$"))]
+        color: String,
+    },
+    /// Diagonal gradient between two #RRGGBB colors.
+    Gradient {
+        #[schemars(regex(pattern = "^#[0-9a-fA-F]{6}$"))]
+        from: String,
+        #[schemars(regex(pattern = "^#[0-9a-fA-F]{6}$"))]
+        to: String,
+    },
+    /// A cover crop of the current, already masked camera view.
+    Video,
+}
+
+impl Default for BackdropSource {
+    fn default() -> Self {
+        Self::Desktop {
+            preset: DesktopPreset::default(),
+        }
+    }
 }
 
 fn default_inset_width_ratio() -> f64 {
@@ -422,24 +512,113 @@ pub struct Overlay {
     #[schemars(range(min = 1))]
     pub end_ms: i64,
     pub rect: Rect,
-    /// Optional concise callout label rendered beside a highlight box (ignored on redactions).
+    /// Use marker for a translucent text highlight with an animated underline.
+    #[serde(default)]
+    pub marker: bool,
+    /// Optional concise callout label rendered beside a highlight box.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub label: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SpotlightShape {
+    #[default]
+    RoundedRect,
+    Ellipse,
+}
+
+fn default_dim() -> f32 {
+    0.55
+}
+
+fn default_feather() -> f32 {
+    64.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Spotlight {
+    /// Inclusive story time.
+    #[schemars(range(min = 0))]
+    pub start_ms: i64,
+    /// Exclusive story time.
+    #[schemars(range(min = 1))]
+    pub end_ms: i64,
+    pub rect: Rect,
+    #[serde(default)]
+    pub shape: SpotlightShape,
+    /// Recenter the rectangle on the animated recording pointer.
+    #[serde(default)]
+    pub follow_cursor: bool,
+    /// Fraction of background brightness removed. Set to zero for blur alone.
+    #[serde(default = "default_dim")]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub dim: f32,
+    /// Blur outside the focus area, in 720p reference pixels.
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 64.0))]
+    pub blur: f32,
+    /// Soft edge width outside the focus area, in 720p reference pixels.
+    #[serde(default = "default_feather")]
+    #[schemars(range(min = 0.0, max = 256.0))]
+    pub feather: f32,
+    /// Additional corner falloff outside the aperture.
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub vignette: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Redaction {
+    /// Inclusive story time. Masks never fade.
+    #[schemars(range(min = 0))]
+    pub start_ms: i64,
+    /// Exclusive story time.
+    #[schemars(range(min = 1))]
+    pub end_ms: i64,
+    pub rect: Rect,
+    /// Override edit.style.redaction_style for this region.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<RedactionStyle>,
+    /// Source pixels. Blur sigma (default 12) or mosaic block size (default 16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 4, max = 128))]
+    pub strength: Option<u32>,
+    /// Accepted for compatibility with older screenplays. Never displayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RedactionStyle {
-    /// Translucent frosted-white blur mask (strong blur + white glass veil).
+    /// Opaque, source-independent frosted panel.
+    #[default]
     Frosted,
     /// Solid opaque black rectangle.
     SolidBlack,
+    /// Soft blur. Retains source color and structure. Unsuitable for secrets.
+    Blur,
+    /// Block averages. Retains source color and structure. Unsuitable for secrets.
+    Pixelate,
 }
 
-impl Default for RedactionStyle {
-    fn default() -> Self {
-        RedactionStyle::Frosted
+impl RedactionStyle {
+    pub(crate) fn opaque(self) -> bool {
+        matches!(self, Self::Frosted | Self::SolidBlack)
+    }
+
+    pub(crate) fn validate_strength(self, strength: Option<u32>) -> Result<()> {
+        if let Some(value) = strength {
+            if self.opaque() || !(4..=128).contains(&value) {
+                bail!("strength must be 4..=128 and is only valid for blur or pixelate");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -457,9 +636,31 @@ fn is_default_chapter_bar_position(pos: &ChapterBarPosition) -> bool {
     *pos == ChapterBarPosition::Top
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorStyle {
+    #[default]
+    Arrow,
+    Hand,
+    /// Switch to a pointing hand just before each click.
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortcutStyle {
+    #[default]
+    Pill,
+    Keycaps,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Style {
+    #[serde(default)]
+    pub cursor_style: CursorStyle,
+    #[serde(default)]
+    pub shortcut_style: ShortcutStyle,
     #[serde(default = "default_accent")]
     #[schemars(regex(pattern = "^#[0-9a-fA-F]{6}$"))]
     pub accent: String,
@@ -471,7 +672,7 @@ pub struct Style {
     /// Keep the selected region centered and disable cursor flourishes and click bounce.
     #[serde(default)]
     pub reduced_motion: bool,
-    /// Visual style for redaction masks: "frosted" (default translucent white blur) or "solid_black".
+    /// Default for redactions. Only frosted and solid_black replace all private pixels.
     #[serde(default)]
     pub redaction_style: RedactionStyle,
     /// Placement of the optional `edit.chapters` segmented progress bar (default: "top" so native player seek bars never cover it).
@@ -482,6 +683,8 @@ pub struct Style {
 impl Default for Style {
     fn default() -> Self {
         Self {
+            cursor_style: CursorStyle::default(),
+            shortcut_style: ShortcutStyle::default(),
             accent: default_accent(),
             cursor_size: default_cursor_size(),
             camera_response_ms: default_camera_response_ms(),
@@ -637,7 +840,7 @@ pub fn screenplay_schema() -> serde_json::Value {
                 }
             }
         }
-        for k in ["Caption", "Overlay"] {
+        for k in ["Caption", "Overlay", "Redaction", "Spotlight"] {
             if let Some(obj) = defs.get_mut(k).and_then(|v| v.get_mut("properties")) {
                 if let Some(end) = obj.get_mut("end_ms").and_then(|v| v.as_object_mut()) {
                     end.remove("minimum");
@@ -681,6 +884,10 @@ pub fn checked_example_screenplay() -> serde_json::Value {
                 { "start_ms": 15000, "end_ms": 18000, "speed": 1.0 }
             ],
             "cover": { "at_ms": 2000 },
+            "backdrop": {
+                "source": { "kind": "desktop", "preset": "ocean" },
+                "padding": 40, "radius": 16, "shadow": 0.4
+            },
             "camera": [
                 { "at_ms": 0, "center": { "x": 480.0, "y": 270.0 }, "zoom": 1 },
                 { "at_ms": 1000, "center": { "x": 384.0, "y": 270.0 }, "zoom": 1.4 },
@@ -693,6 +900,9 @@ pub fn checked_example_screenplay() -> serde_json::Value {
             ],
             "highlights": [
                 { "start_ms": 800, "end_ms": 2700, "rect": { "x": 384.0, "y": 162.0, "width": 336.0, "height": 81.0 } }
+            ],
+            "spotlights": [
+                { "start_ms": 800, "end_ms": 2700, "rect": { "x": 372.0, "y": 150.0, "width": 360.0, "height": 105.0 }, "dim": 0.4, "blur": 8 }
             ],
             "redactions": [
                 { "start_ms": 0, "end_ms": 8000, "rect": { "x": 800.0, "y": 85.0, "width": 130.0, "height": 51.0 } }

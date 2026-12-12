@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "recording": { "path": "../assets/showcase/voxy-rig-capability-demo.mp4" },
+  "edit": {
+    "clips": [{ "start_ms": 7400, "end_ms": 14400 }],
+    "cover": { "at_ms": 0 },
+    "crop": { "x": 146, "y": 40, "width": 988, "height": 590 },
+    "backdrop": {
+      "source": { "kind": "desktop", "preset": "ocean" },
+      "padding": 52, "radius": 16, "shadow": 0.48
+    },
+    "spotlights": [
+      {
+        "start_ms": 900, "end_ms": 3100,
+        "rect": { "x": 458, "y": 226, "width": 390, "height": 376 },
+        "shape": "ellipse", "dim": 0.48, "feather": 44, "blur": 8
+      },
+      {
+        "start_ms": 3400, "end_ms": 6300,
+        "rect": { "x": 388, "y": 120, "width": 524, "height": 508 },
+        "dim": 0.28, "blur": 10
+      },
+      {
+        "start_ms": 4200, "end_ms": 6300,
+        "rect": { "x": 916, "y": 120, "width": 214, "height": 445 },
+        "dim": 0.28, "blur": 10
+      }
+    ],
+    "redactions": [
+      {
+        "start_ms": 0, "end_ms": 7000, "style": "blur", "strength": 8,
+        "rect": { "x": 949, "y": 59, "width": 116, "height": 25 }
+      },
+      {
+        "start_ms": 0, "end_ms": 7000, "style": "pixelate", "strength": 12,
+        "rect": { "x": 225, "y": 246, "width": 147, "height": 104 }
+      }
+    ]
+  }
+}
