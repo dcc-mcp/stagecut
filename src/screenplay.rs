@@ -45,7 +45,7 @@ pub struct Screenplay {
     pub version: u32,
     pub recording: Recording,
     pub edit: Edit,
-    /// Omit for the 1280 × 720 sharing canvas at 24 fps.
+    /// Omit for the 1280 × 720 sharing canvas at 30 fps.
     #[serde(default)]
     pub render: Render,
 }

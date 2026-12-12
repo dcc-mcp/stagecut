@@ -51,7 +51,7 @@ events with verified input from your own recording.
 
 ## Timing and output
 
-- Omit `render` for a 1280×720 canvas at 24 fps, with footage centered at its original aspect ratio. For an explicit canvas, supply an even `render.width` and optionally an even `render.height`. The frame rate defaults to 24. Set `render.fit: true` to fit footage inside explicit dimensions.
+- Omit `render` for a 1280×720 canvas at 30 fps, with footage centered at its original aspect ratio. For an explicit canvas, supply an even `render.width` and optionally an even `render.height`. Set `render.fit: true` to fit footage inside explicit dimensions.
 - `edit.clips` use recording time. Camera keyframes, captions, highlights, redactions, graphics, and narration use edited story time. The example’s 2-second clip at `2×` contributes 1 second, so a source click at 7200 ms appears at story time 6200 ms.
 - `recording.events` use `source_ms` and full recording pixels. Recorded `click`, `double_click`, and `drag` events automatically render expanding click ripples and drag trails unless `edit.style.reduced_motion` is true. Camera centers, highlight rectangles, and redaction rectangles also use full recording pixels. `edit.highlights` entries accept an optional short `label` rendered as a callout pill beside the box (ignored on `redactions`). `edit.style.redaction_style` defaults to `"frosted"` (translucent frosted-white blur privacy mask) and also supports `"solid_black"`. `edit.graphics` use output canvas pixels.
 - `edit.cover.at_ms` selects the frame prepended to the export. A cover at 0 works for an opening fade. Use `stagecut frame` to export a separate still for a thumbnail.

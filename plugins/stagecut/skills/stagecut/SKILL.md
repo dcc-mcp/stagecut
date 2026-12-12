@@ -34,13 +34,13 @@ compact H.264 MP4 for chat and social sharing, VP9 WebM for PR demos, and annota
 | Situation | Format | Commands |
 | --- | --- | --- |
 | Static UI state, layout tweak, or Before / After comparison | Annotated PNG screenshot | `stagecut screenshot` → `stagecut annotate` |
-| Interactive web, desktop or DCC walkthrough | H.264 yuv420p MP4 (1280×720 at 24 fps by default) | DCC-CUA + `stagecut record` → `frame` → `render` |
+| Interactive web, desktop or DCC walkthrough | H.264 yuv420p MP4 (1280×720 at 30 fps by default) | DCC-CUA + `stagecut record` → `frame` → `render` |
 | PR/MR video | VP9 WebM (10–30 s) | `stagecut render screenplay.json -o pr-demo.webm` |
 | DCC-MCP scene edit, viewport modeling, rigging, or shader showcase | DCC showcase video or side-by-side PNG | `dccmcp` + scoped DCC-CUA + `stagecut record --window <HWND>` → `render` |
 
 ## Plan the walkthrough
 
-Record the actual tool against a safe input. Show what it does, the named operation, and the verified result. Keep the active tool and the affected subject clearly composed together, use real DCC-CUA mouse clicks and drags for interactive rig pulling or UI toggles (never fabricate clicks over blank or unrepainted panels; audit every click frame with `stagecut frame`), pair headless/typed steps with labeled `edit.highlights` or Agent Buddy cues, and for plugin demos show plugin loading, official-doc-aligned usage, and verified output. Hold before the first action and after the result, use a gentle opening and closing fade, and caption visible control names. [Tool demo production](references/tool-demo-production.md)
+Record the actual tool against a safe input. Show what it does, the named operation, and the verified result. Keep the active tool and the affected subject clearly composed together, use real DCC-CUA mouse clicks and drags for interactive rig pulling or UI toggles (never fabricate clicks over blank or unrepainted panels; audit every click frame with `stagecut frame`), pair headless/typed steps with labeled `edit.highlights` or dispatch-only DCC Buddy cues, and for plugin demos show plugin loading, official-doc-aligned usage, and verified output. Hold before the first action and after the result, use a gentle opening and closing fade, and caption visible control names. [Tool demo production](references/tool-demo-production.md)
 
 Choose the story structure for a PR demo, showcase, demo reel, or how-to. [Demo formats](references/demo-formats.md)
 
@@ -71,15 +71,23 @@ stagecut doctor --json
 
 Use the project-owned DCC-CUA route. Start with `stagecut ensure-cua --status --json`
 and run `stagecut ensure-cua` to start the existing shared host. Use `--yes` when authorized to install or repair its component.
-Before the first observation or input, identify the exact target and report
-`provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`. Use the canonical
-**`dccmcp cua --`** route as the primary UI-control surface for DCC, browser,
-and non-DCC windows (`dccmcp ui-control` is only a legacy adapter-sidecar
-fallback when explicitly advertised). Verify the actual post-action state. For
-a floating DCC tool, bind its panel for input and its owning host window for
-StageCut recording. On interactive desktops, keep `dcc-buddy` anchored to the
-bound target window by default (never drifting to the user's unrelated mouse
-position) unless the user explicitly opts out of companion display.
+For application UI use scoped project dcc-cua through the DCC-MCP
+`ui-control` route. Report `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`
+for the authorized target before the first observation or input. If the route
+or any binding is missing, stop UI work and report the gap. Never switch to a
+generic browser or desktop controller. Record real demonstrations with
+StageCut on the same target. Keep raw footage, timestamps and matching
+readback separate from illustrative overlays or replay.
+
+For a floating DCC tool, verify the owning host window for capture and the
+panel for input. Report both bindings and verify post-action state.
+
+Show a DCC Buddy pet only during an explicit, active MCP or CUA
+dispatch. Ordinary conversation keeps the human portrait. A running
+daemon or recording request alone never qualifies. Anchor feedback to the
+bound window, suppress overlays for clean captures and clear them when the
+task ends. Only matching readback earns a success cue.
+
 See [DCC showcase workflow](references/dcc-showcase-workflow.md).
 
 ### Desktop, native app, or DCC window
@@ -95,11 +103,16 @@ stagecut screenshot --window WINDOW_ID -o /abs/path/raw.png --json
 - Record silently unless audio is part of the demonstrated behavior (`--system-audio` on macOS).
 - Prefer a bound window for application walkthroughs. On Windows, `--window` reads the desktop pixels within the window's client rectangle. Bring the host forward and check a sample frame for the viewport and the tool before recording.
 
-### Browser UI with exact pointer & click timing (CDP / Playwright)
+### Browser recordings and existing capture manifests
 
-For an explicitly selected CDP recorder or pre-existing CDP footage, use
-`scripts/capture.mjs` to produce timestamped frames and pointer/click events. For
-DCC-CUA-driven app demonstrations, use the scoped window route above. Encode an existing capture manifest with:
+For DCC-MCP web, AuroraView and embedded browser demonstrations, bind the
+authorized window with project dcc-cua through DCC-MCP `ui-control` first.
+Keep observation and input on that route. If the binding fails, stop and
+report the missing prerequisite.
+
+Outside those projects and any explicit dcc-cua request, `scripts/capture.mjs`
+is available when a CDP recording is specifically requested. For an existing
+capture manifest, encode the recorded frames and timestamps offline.
 
 ```bash
 stagecut encode-capture /abs/path/capture-dir/manifest.json -o /abs/path/raw.mp4 --json

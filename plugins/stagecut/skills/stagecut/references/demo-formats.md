@@ -60,7 +60,8 @@ In a Houdini walkthrough, frame the Network Editor before dispatching the MCP
 call that creates nodes. Hold until the new nodes appear. Leave the connection
 being demonstrated open, film CUA dragging the real output socket to the input
 socket, and verify both endpoints and the resulting geometry in Houdini.
-Keep the same Buddy visible when MCP starts the cache export. Show waiting
+Only for an explicit MCP dispatch with companion feedback, keep the same
+DCC Buddy visible through the cache export. Show waiting
 while the host is busy and completion once the archive has been written and
 reopened. For asynchronous jobs, record the native job result separately
 from its submission acknowledgement. Keep a failed export visible as a failure.

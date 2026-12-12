@@ -8,15 +8,15 @@ interaction, and StageCut to record and render the visible result.
 1. Read the installed `dcc-cua` skill and run `stagecut ensure-cua --status --json`. Run
    `stagecut ensure-cua` when the component is present and its shared host needs to start.
 2. Discover the existing DCC instance with `dccmcp list`. Use the official
-   `dccmcp cua -- list --on-screen` metadata route to identify the window and match
-   its native ID with `stagecut record --list --json`.
-3. Before the first application observation or input, report
-   `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>` for the exact target.
-   Use the canonical **`dccmcp cua --`** route (`dcc-cua` resident Host) as the
-   primary UI-control interface for DCC, browser, and desktop windows; treat
-   `dccmcp ui-control` only as a legacy adapter-sidecar fallback when an adapter
-   explicitly advertises `ui_control__*`. If the binding or project route fails,
-   resolve it or report the failing stage.
+   `dccmcp cua -- list --on-screen` metadata route to verify ownership and PID.
+   On Windows, match the authorized HWND to the decimal window `id` in
+   `stagecut record --list --json`. Stop if the window is absent or the binding changes.
+3. Report `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`
+   for the authorized target before any observation or input. Use the
+   project dcc-cua provider through scoped DCC-MCP `ui-control`. If the
+   binding or route is unavailable, stop UI work and report the gap.
+   Never substitute generic desktop or browser control.
+
 4. Open a bounded session, observe the starting state, and verify readiness
    before starting capture. Use a fresh observation for state-dependent actions
    and verify resulting UI or scene state before advancing.
@@ -29,7 +29,8 @@ owner relationship with DCC-CUA and report both bindings. Place the panel
 where its controls, the relevant viewport area, and any window-edge companion
 fit inside the camera bounds.
 
-Use the shared Buddy worker for the walkthrough. An `agent-buddy ensure --json`
+For an explicitly dispatched companion walkthrough only, reuse the shared
+DCC Buddy worker. An `agent-buddy ensure --json`
 receipt identifies the worker PID and endpoint. Check the same worker when CLI
 and CUA both report activity. If the worker excludes its overlay from capture,
 describe the recording as host-only. Label any separate renderer replay with
@@ -37,7 +38,7 @@ its source and timing.
 
 On Windows, StageCut samples the visible desktop region inside the specified
 window. An overlapping app can enter the recording. Take a scoped DCC-CUA
-host snapshot with the shared worker's normal capture handoff, finish the
+host snapshot using the normal clean capture handoff, finish the
 host observation, then attach the panel actor. Activate the host and inspect a
 StageCut sample before the take:
 
@@ -60,8 +61,7 @@ stagecut record --window WINDOW_ID --duration-ms 20000 -o raw.mp4 --json
 - Once capture is running, make scene changes with typed `dccmcp call` operations,
   and yield between calls so docked panels (Outliner, Channel Box, Layer Editor)
   finish repainting before any UI interaction or capture.
-- Use **real scoped DCC-CUA mouse clicks and drags** (`dccmcp ui-control act` /
-  `dccmcp cua --`) whenever demonstrating interactive rig pulling/stretching
+- Use **real scoped DCC-CUA mouse clicks and drags** (`dccmcp ui-control act`) whenever demonstrating interactive rig pulling/stretching
   (dragging a viewport manipulator or control curve up/down), Channel Box slider
   drags, or Display Layer/attribute toggles. Never synthesize fake `click`/`drag`
   events over empty or unrepainted UI panels; audit each event timestamp with
@@ -71,16 +71,67 @@ stagecut record --window WINDOW_ID --duration-ms 20000 -o raw.mp4 --json
   `dccmcp ui-control recording-start` and `recording-stop` on the same scoped
   session. Match its clock origin and coordinates to the StageCut clip before
   adding supported events to the screenplay.
-- **Keep `dcc-buddy` anchored to the bound target window (default ON)**: Whenever
-  a StageCut showcase operates on a bound DCC or application window (exact `pid`/`hwnd`),
-  `dcc-buddy` must attach to and follow that bound window (viewport/header dock or active
-  control focus), **not** follow the human user's live mouse cursor (which may be working
-  in another window during capture). Free-roaming placement is only for unbound/idle states.
-  Show the companion by default on interactive desktops unless the user explicitly asks to
-  disable the agent buddy overlay for a host-only recording. Keep unrelated windows and
-  sensitive scene data out of the frame.
+- Show a DCC Buddy pet only during an explicit, active MCP or CUA
+  dispatch. Ordinary conversation keeps the human portrait. A running
+  daemon or recording request alone never qualifies. Anchor feedback to the
+  bound window, suppress overlays for clean captures and clear them when the
+  task ends. Only matching readback earns a success cue.
+  Avoid following the operator’s unrelated pointer. Keep sensitive scene data out of frame.
+
 - Compare the recording receipt's duration and observed frame count with the action clock. If capture falls behind, use a smaller verified host window or a sustainable frame rate for the next take. Place cues against the recorded frame times.
 - Start and finish with a steady viewport hold. Caption the actual operation, use a restrained camera move when detail matters, and fade around the clean holds. For plugin demos and parameter/toggle walkthroughs, explicitly show plugin loading, doc-aligned usage, visible click ripples or labeled highlights (or Buddy cues), and a verified scene/output readback. [Tool demo production](tool-demo-production.md#plugin-and-composite-tool-demo-standard)
 - Render `demo.mp4` for chat or social sharing. Use `pr-demo.webm` when the
   deliverable is a PR or MR. For a static comparison, capture matching
   before/after PNGs and annotate with `stagecut annotate`.
+
+## DCC Buddy visuals
+
+Use [Artwork 0.2.0-rc.1](https://github.com/dcc-mcp/artwork/tree/93d5f7b55ddb6877c1e3857d3e64252e6b17d667).
+Resolve the paths below from that revision’s repository root, even when the
+skill is installed separately. Verify the source bytes against the
+[bundled SHA-256 list](artwork.lock.json).
+
+Before designing or changing a DCC-MCP interface or visual, read `README.md`,
+`studio/system.json`, `studio/ui/README.md`, `studio/ui/tokens.css` and
+`studio/brand/README.md` in **dcc-mcp/artwork**. Reuse shared components and
+semantic tokens across desktop, mobile, web and embedded DCC panels. Adapt the
+layout to actual space, DPI and input method. Pin the source version and file
+SHA-256 values downstream.
+
+For an embedded panel, use the native controls and live theme first.
+Resolve `studio/ui/hosts/profiles.json` by `hosts[].id`, `aliasIds` or a
+verified `aliases` match. Use that host's `defaultTheme` and explicit
+light or dark defaults only for missing values. Match native color, hover,
+focus, selection, density and DPI. Respect `reserve` and `submitMode` in
+their keyboard scope. Restore `focus` on exit. Require a documented profile
+and native comparison before claiming support for another host.
+
+Use **DCC Buddy** for product names in UI, docs, service labels and package
+captions. Use `dcc-buddy`, `DCC_BUDDY` or `DccBuddy` for new product identifiers.
+Preserve existing CLI, IPC, package, repository, schema and environment names.
+Keep DCC-MCP for the protocol and organization. Pair the Studio companion mark
+with original workflow art and a plain host name. Omit vendor marks by default.
+Use Buddy Ink Display for covered short titles, system fonts for controls and
+body text, and semantic theme colors with visible labels.
+
+## Model and scene review
+
+For every 3D model, accessory and assembled scene, follow
+[`studio/production/ORBIT.md`](https://github.com/dcc-mcp/artwork/blob/93d5f7b55ddb6877c1e3857d3e64252e6b17d667/studio/production/ORBIT.md)
+at the revision in the [bundled Artwork lock](artwork.lock.json).
+Reopen the actual deliverable and render a full 360° baseline movie before
+making changes.
+Rotate a single asset at fixed orthographic scale or orbit the camera around
+the intact, frozen scene. Keep occluders and add separate passes for hidden
+parts. Check the encoded movie with FFprobe, then decode at least 12 views
+with FFmpeg at 30° intervals from 0° to 330° without a duplicate end frame.
+Inspect 90° and 270° at full resolution. Compare every angle with the
+reference for silhouette, assembly, contact, intersections, occlusion and
+lighting. Mark inferred views. If a previous version exists, compare it at
+the same angles too. For a first version, keep the baseline for later reviews.
+
+After any fix, export from the editable source, reopen the result, render
+a new movie and repeat the decoded review at matching angles. Keep the
+baseline and every revised movie with settings, per-angle notes, source and
+export hashes, and a list of unverified receivers. Geometry changes invalidate
+prior evidence. A hero frame or process recording cannot establish this review.
