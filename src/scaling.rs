@@ -33,7 +33,7 @@ pub(crate) fn fitted_region(crop: Crop, canvas_width: u32, canvas_height: u32) -
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct View {
     pub crop_x0: u32,
     pub crop_y0: u32,
