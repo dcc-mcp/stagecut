@@ -6,6 +6,16 @@
 
 **StageCut** (`stagecut`) is a cross-platform Rust CLI and multi-platform Agent Plugin for recording desktop, browser, and **DCC-MCP** workflows and rendering declarative JSON screenplays into verified **H.264 MP4** demos, **VP9 WebM** PR walkthroughs, and annotated PNG screenshots.
 
+## Browser tutorial · 18 seconds
+
+[![StageCut spotlights a DCC-MCP search result and marks the matching word](assets/showcase/browser-tutorial-thumb.png)](assets/showcase/browser-tutorial.mp4)
+
+[Watch the MP4](assets/showcase/browser-tutorial.mp4) · [Plan shots from screenshots](plugins/stagecut/skills/stagecut/references/storyboards.md) · [Configure input feedback](plugins/stagecut/skills/stagecut/references/screenplay-contract.md#hand-cursor-and-shortcut-display)
+
+Watch a search suggestion open, a pointing hand double-click the query and Ctrl+F move between Blender and Maya. A soft spotlight keeps the result readable while a yellow marker picks out the matching word. The final shot shows W, S and D as separate keys.
+
+StageCut assembled verified Chrome window frames captured through DCC-CUA. Timing and pointer movement were edited for the walkthrough. Windows OCR located the four keyword highlights.
+
 ## Tool Capability Showcase — Produced with StageCut
 
 All three showcase videos below were **recorded, annotated, and rendered end-to-end with StageCut (`stagecut`)** on a real cross-DCC character production pipeline (Maya · Blender 5.1 · Houdini 22):
@@ -19,7 +29,7 @@ Pipeline & StageCut features demonstrated:
 
 1. **Modeling (`dcc-mcp-blender` + `dcc-mcp/artwork`)**: **Voxy Classic** and **Voxy Fold** were modeled in Blender 5.1 using `dcc-mcp-blender` from [`dcc-mcp/artwork`](https://github.com/dcc-mcp/artwork) and exported as clean rig-free meshes (`Y=0` / `Z=0`, zero history).
 2. **Cross-DCC 5-Stage Rigging & Vellum Cloth (`dcc-mcp-maya`, Blender Rigify, Houdini 22 KineFX + Vellum)**: Rigged in Maya 2022 (`dcc-mcp-maya` 5-stage pipeline with zero `nonLinear` deformers, 6 Display Layers, and 5 Selection Sets), Blender 5.1 (`rigify_generate()` modular metarig with 52 control bones and 11 zero-retargeting `DEF-*` deform bones), and Houdini 22.0 (`kinefx::jointcapturebiharmonic` + rigid limb weights + facial blink/wave expressions + `5.2 mm` uniform-remesh Vellum Cloth cape with proxy collider).
-3. **Finishing with StageCut (`stagecut`)**: Rendered at **30 fps** (default) with **broadcast-standard balanced multi-line auto-wrapping captions** (84% title-safe width, CJK/English word-aware, adaptive font-size stepping), **smooth zoom-to-center + linked live Picture-in-Picture insets (`edit.insets`)** so viewers see both focused parameter/node changes and live 3D viewport reactions simultaneously, opt-in non-overlapping top segmented chapter header strip (`edit.chapters`), auto-clamped labeled highlights, subtle frosted-glass privacy blur (`redaction_style: "frosted"`), and optional corner logo/text watermarks (`edit.watermark`).
+3. **Finishing with StageCut (`stagecut`)**: Rendered at **30 fps** (default) with **broadcast-standard balanced multi-line auto-wrapping captions** (84% title-safe width, CJK/English word-aware, adaptive font-size stepping), **smooth zoom-to-center + linked live Picture-in-Picture insets (`edit.insets`)** so viewers see both focused parameter/node changes and live 3D viewport reactions simultaneously, opt-in non-overlapping top segmented chapter header strip (`edit.chapters`), auto-clamped labeled highlights, opaque frosted privacy masks (`redaction_style: "frosted"`), and optional corner logo/text watermarks (`edit.watermark`).
 
 <details>
 <summary><strong>Prompt used to generate this showcase video</strong></summary>
@@ -39,7 +49,7 @@ Then record and render a part-by-part rig capability showcase with StageCut:
    Feet Roll/Bank, Eye Aim + front-of-chain facial blendShapes, Crown/Fold-Tab + FK cloth chain
    + Display Layers, and close with physics-baked action clips.
 3. Render as 1280x720 30 fps H.264 MP4 with StageCut's non-overlapping top segmented chapter bar,
-   labeled highlights aligned to live Channel Box rows, subtle frosted-glass privacy blur over the
+   labeled highlights aligned to live Channel Box rows, an opaque frosted panel over the
    account toolbar, 0.5 s opening/closing fades, and visually inspect review frames before export.
 ```
 
@@ -52,7 +62,7 @@ Then record and render a part-by-part rig capability showcase with StageCut:
   - Smooth Catmull-Rom bicubic zoom/pan camera curves, **linked live Picture-in-Picture insets (`edit.insets`)** mirroring a secondary live region (e.g. 3D viewport while zoomed into parameters), cubic-bezier cursor animation with original geometric dart pointer and click rings, highlight callouts, frosted-glass or solid privacy masks, OS-aware keyboard shortcut pills, and **broadcast-standard balanced multi-line adaptive captions**.
   - Timed image and PNG-sequence graphics, recorded dialogue, Edge TTS or local Piper, and multilingual UTF-8 subtitle sidecars.
 - **Native Screen / Window Capture & CDP Browser Capture (`stagecut record`, `stagecut screenshot`, `stagecut encode-capture`)**:
-  - Windows (DPI-aware Win32 + GDI), Linux (X11 `x11rb` with `_NET_WM_NAME` + root coordinate translation), and macOS (CoreGraphics + Screen Recording permission flow).
+  - Windows Graphics Capture for individual windows, GDI for monitors, Linux X11 and macOS CoreGraphics.
   - Timestamped browser frame + pointer capture helper (`capture.mjs`) for crisp deterministic web & AuroraView UI walkthroughs.
 - **Standalone Screenshot Annotation (`stagecut annotate`)**:
   - Highlights, privacy redactions, and bottom caption bar with embedded DejaVu Sans font — works **without** FFmpeg installed.
@@ -62,6 +72,31 @@ Then record and render a part-by-part rig capability showcase with StageCut:
   - `stagecut ensure-cua` checks and starts the shared DCC-CUA runtime through `dccmcp`. Pair StageCut exact-window capture with DCC-MCP typed operations and scoped UI control.
 - **Replaceable LGPL 2.1 FFmpeg 8.1 Runtime**:
   - Dynamically loads FFmpeg 8.1 shared libraries at runtime with 64-bit compile guards and runtime ABI major-version checks (`avutil 60`, `avcodec 62`, `avformat 62`, `avfilter 11`, `swscale 9`).
+
+## Frame a recording and direct attention
+
+[Try the seven-second example](examples/desktop.json) with the bundled Maya footage.
+It starts with a desktop frame, spotlights the character with an ellipse,
+then keeps the viewport and its controls sharp together.
+The [portrait example](examples/portrait.json) uses a moving blurred backdrop for a 9:16 export.
+
+```bash
+stagecut frame examples/desktop.json --at-ms 2200 -o ./spotlight.png
+stagecut render examples/desktop.json -o ./desktop.mp4
+stagecut render examples/portrait.json -o ./portrait.mp4
+```
+
+- Add `"backdrop": {}` inside `edit` for a padded desktop with rounded corners and a shadow. Pick a built-in wallpaper, local image, color, gradient or blurred copy of the video.
+- Use `edit.spotlights` to dim or blur the surroundings of a fixed area or the recorded cursor. Captions and pointer cues stay sharp.
+- For secrets, use **frosted** or **solid_black**. The optional **blur** and **pixelate** filters retain colors and coarse shapes. Video and screenshot masks both support a style per region.
+
+See [framing, spotlights and masks](plugins/stagecut/skills/stagecut/references/screenplay-contract.md#desktop-framing) for settings and examples.
+
+## Turn marked screenshots into a shot list
+
+`stagecut storyboard board.json --json` locates a box, arrow tip or keyword in each reference screenshot. Review the proposed targets, capture the actual steps and run `stagecut storyboard board.json --screenplay base.json -o tutorial.json` to add timed spotlights, highlights and optional camera moves. Windows OCR can also locate words directly in the recording. [Storyboard guide](plugins/stagecut/skills/stagecut/references/storyboards.md)
+
+Use `cursor_style: "auto"` and `shortcut_style: "keycaps"` under `edit.style` for pointing-hand presses, double-click feedback and held keys. [Input events and Windows recording](plugins/stagecut/skills/stagecut/references/screenplay-contract.md#hand-cursor-and-shortcut-display)
 
 ## Install Agent Skills & Plugins
 
@@ -98,7 +133,7 @@ stagecut render screenplay.json --json         # Writes screenplay.mp4 alongside
 stagecut render screenplay.json -o demo.webm    # VP9/Opus for an explicit PR workflow
 ```
 
-Omit the screenplay’s render settings to use the 1280×720 canvas at 24 fps. StageCut centers footage on the canvas while preserving its proportions. MP4 uses H.264 yuv420p, AAC for audio, and fast-start metadata for progressive playback. Set explicit render dimensions for a vertical export. Use a camera crop or zoom to preserve legibility of dense controls. Run `stagecut ensure-cua --yes` if the shared component needs installation through DCCMCP.
+Omit the screenplay’s render settings to use the 1280×720 canvas at 30 fps. StageCut centers footage on the canvas while preserving its proportions. MP4 uses H.264 yuv420p, AAC for audio, and fast-start metadata for progressive playback. Set explicit render dimensions for a vertical export. Use a camera crop or zoom to preserve legibility of dense controls. Run `stagecut ensure-cua --yes` if the shared component needs installation through DCCMCP.
 
 Add `--narration narration.json` to render speech and language-tagged `.srt` files. Use `edit.graphics` in the screenplay to place images or transparent Remotion frames over the recording. See [narration, subtitles, and graphics](plugins/stagecut/skills/stagecut/references/narration-and-graphics.md).
 

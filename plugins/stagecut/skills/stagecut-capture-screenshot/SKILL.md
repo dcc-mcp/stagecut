@@ -35,5 +35,9 @@ images or hand off the exact capture states.
 Pass `stagecut annotate raw.png annotations.json -o ./review.png --json` a JSON
 object with optional `caption`, `highlights`, and `redactions`. Use pixel
 rectangles with `x`, `y`, `width`, and `height` within the source image.
+Plain redaction rectangles produce opaque frosted panels. To choose a style, use
+`{"rect":{"x":10,"y":12,"width":96,"height":24},"style":"solid_black"}`.
+Use `frosted` or `solid_black` for private information. For cosmetic effects,
+`blur` and `pixelate` accept a `strength` of 4–128 source pixels.
 Annotation works without FFmpeg. Open the rendered PNGs and verify legibility
 and every mask before sharing.

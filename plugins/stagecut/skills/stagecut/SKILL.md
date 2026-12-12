@@ -40,6 +40,9 @@ compact H.264 MP4 for chat and social sharing, VP9 WebM for PR demos, and annota
 
 ## Plan the walkthrough
 
+When the user supplies a storyboard, arrow-marked screenshots or words to find, use
+[`stagecut storyboard`](references/storyboards.md) to plan the focus regions before recording. Verify each actual control on the bound window. After capture, apply the shots to the recorded screenplay, preserving the verified input events.
+
 Record the actual tool against a safe input. Show what it does, the named operation, and the verified result. Keep the active tool and the affected subject clearly composed together, use real DCC-CUA mouse clicks and drags for interactive rig pulling or UI toggles (never fabricate clicks over blank or unrepainted panels; audit every click frame with `stagecut frame`), pair headless/typed steps with labeled `edit.highlights` or dispatch-only DCC Buddy cues, and for plugin demos show plugin loading, official-doc-aligned usage, and verified output. Hold before the first action and after the result, use a gentle opening and closing fade, and caption visible control names. [Tool demo production](references/tool-demo-production.md)
 
 Choose the story structure for a PR demo, showcase, demo reel, or how-to. [Demo formats](references/demo-formats.md)
@@ -101,7 +104,7 @@ stagecut screenshot --window WINDOW_ID -o /abs/path/raw.png --json
 ```
 
 - Record silently unless audio is part of the demonstrated behavior (`--system-audio` on macOS).
-- Prefer a bound window for application walkthroughs. On Windows, `--window` reads the desktop pixels within the window's client rectangle. Bring the host forward and check a sample frame for the viewport and the tool before recording.
+- Prefer a bound window for application walkthroughs. On Windows, `--window` uses Windows Graphics Capture for the selected client area. Bring the host forward, keep it focused and check a sample frame before recording. Use separate evidence for menus hosted in a different window.
 
 ### Browser recordings and existing capture manifests
 
@@ -124,7 +127,7 @@ See [Recorders & event timing](references/recorders-and-timing.md) for coordinat
 
 ### Annotated screenshot
 
-Write `annotations.json` with `highlights`, `redactions` (for tokens/emails/paths), and an optional bottom `caption`:
+Write `annotations.json` with `highlights`, `redactions` and an optional bottom `caption`. Use opaque frosted or black masks for tokens, emails and paths. Blur and pixelation retain source information.
 
 ```bash
 stagecut annotate /abs/path/raw.png /abs/path/annotations.json -o /abs/path/annotated.png --json
@@ -144,6 +147,8 @@ stagecut annotate /abs/path/raw.png /abs/path/annotations.json -o /abs/path/anno
    - Use `camera` zoom (`1.2`–`2.2`) to smoothly zoom-to-center on dense panels, small buttons, or hero 3D viewport details so the active subject sits comfortably centered in the frame.
    - When zooming into a UI panel or parameter editor that drives a visible change elsewhere (such as a 3D Viewport in Maya, Blender, or Houdini), add a live Picture-in-Picture inset (`edit.insets`: `start_ms`, `end_ms`, `source_rect`, `position`, `width_ratio`, `label`) so viewers see both the focused interaction and the real-time result simultaneously.
    - Use timed `edit.captions` (automatically balanced multi-line wrapped with adaptive font sizing inside an 84% title-safe width) and `edit.highlights` to identify the actual operation. Use verified `recording.events` for click or keyboard badges and `edit.redactions` for sensitive regions.
+   - For a desktop presentation, set `edit.backdrop` to `{}` or choose a wallpaper, padding, radius and shadow. Use timed `edit.spotlights` to dim or blur around a panel or the recorded cursor. Keep sensitive details under `frosted` or `solid_black` masks. [Framing, focus and masks](references/screenplay-contract.md#desktop-framing)
+   - For interactive tutorials use `edit.style.cursor_style: "auto"` and `edit.style.shortcut_style: "keycaps"` with real recorded events. Windows window capture supports opt-in `--show-keys` for game movement keys and Ctrl+F.
    - Default to **30 fps** (`render.fps = 30`, `record --fps 30`, `encode-capture --fps 30`) for smooth real-time playback unless the user explicitly requests a different frame rate or slowdown.
    - Keep burned-in segmented chapter bars **opt-in by default** (omit `edit.chapters` unless the user explicitly requests a chaptered progress bar). When requested, `edit.chapters` renders a subtle borderless per-segment progress bar along the **top edge by default** (`edit.style.chapter_bar_position: "top"` so native player bottom seek bars never cover it; `"bottom"` is also available for borderless/kiosk embeds). Use short 1–2 word titles per segment, and optionally configure `edit.watermark` (`image`, `text`, `position`: `top_left`/`top_right`/`bottom_left`/`bottom_right`, `opacity`, `height`, `margin`) for brand logos or watermarks.
    - Hold on the outcome before fading out. Use `edit.cover.at_ms = 0` for an opening fade, and export a separate thumbnail from the clearest outcome.
@@ -174,5 +179,5 @@ Read the reference matching your task:
 ## Rules & boundaries
 
 - Never overwrite an existing artifact silently — StageCut refuses to overwrite output paths; pick a fresh output filename when iterating.
-- Never publish secrets, API tokens, personal bookmarks, or internal filesystem paths in demo frames — crop cleanly or apply `privacy` / `redactions`.
+- Never publish secrets, API tokens, personal bookmarks, or internal filesystem paths in demo frames. Crop them out or use opaque `redactions`. Check the cover and all insets.
 - Never fabricate visual verification: always inspect rendered review PNGs before claiming a video or screenshot is ready for a PR.

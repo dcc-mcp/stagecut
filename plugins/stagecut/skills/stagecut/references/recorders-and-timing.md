@@ -2,9 +2,11 @@
 
 ## Native host recording (`stagecut record`)
 
-- **Windows**: DPI-aware Win32 enumeration (`EnumDisplayMonitors`, `EnumWindows`, `DWMWA_CLOAKED`) + GDI `BitBlt`/`GetDIBits` capture into MP4 or WebM. Screen IDs are `"0"`, `"1"`, ...; window IDs are decimal `HWND` strings.
+- **Windows** uses Windows Graphics Capture and Direct3D 11 for `--window` and GDI for `--screen`. Screen IDs are `"0"`, `"1"`, etc. Window IDs are decimal `HWND` strings. The recorder waits up to 15 seconds for foreground focus. Keep the window focused and its geometry stable. A lost focus or failed capture aborts the take without publishing files. A separate popup window may be absent from the selected client area.
 - **Linux**: X11 (`x11rb`) root/window enumeration (`_NET_WM_NAME` / `WM_NAME` + `translate_coordinates`) and frame capture. Under headless CI, run under `xvfb-run -a`.
 - **macOS**: Screen Recording permission check (`stagecut record --list --request-permission`), CoreGraphics capture, and optional `--system-audio`.
+
+Native recording uses the requested fps as a time base. If the window is static or capture falls behind, the preceding frame stays visible until the next observed frame. Use the reported duration and event timestamps for editing. Dividing the encoded frame count by the requested fps can underestimate the duration. Final screenplay exports still render at a fixed fps.
 
 ## Browser CDP capture (`scripts/capture.mjs` + `stagecut encode-capture`)
 

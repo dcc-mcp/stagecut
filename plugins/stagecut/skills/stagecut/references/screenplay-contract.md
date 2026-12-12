@@ -23,6 +23,10 @@ events with verified input from your own recording.
       { "start_ms": 6000, "end_ms": 15000 }
     ],
     "cover": { "at_ms": 0 },
+    "backdrop": {
+      "source": { "kind": "desktop", "preset": "ocean" },
+      "padding": 40, "radius": 16, "shadow": 0.4
+    },
     "camera": [
       { "at_ms": 0, "zoom": 1.0, "center": { "x": 640, "y": 360 } },
       { "at_ms": 5350, "zoom": 1.35, "center": { "x": 780, "y": 340 } },
@@ -42,6 +46,9 @@ events with verified input from your own recording.
     "highlights": [
       { "start_ms": 5700, "end_ms": 7000, "rect": { "x": 740, "y": 315, "width": 145, "height": 60 }, "label": "Click Validate" }
     ],
+    "spotlights": [
+      { "start_ms": 5500, "end_ms": 7200, "rect": { "x": 710, "y": 284, "width": 205, "height": 122 }, "dim": 0.42, "blur": 8 }
+    ],
     "redactions": [
       { "start_ms": 0, "end_ms": 14000, "rect": { "x": 10, "y": 10, "width": 220, "height": 32 } }
     ]
@@ -53,7 +60,70 @@ events with verified input from your own recording.
 
 - Omit `render` for a 1280×720 canvas at 30 fps, with footage centered at its original aspect ratio. For an explicit canvas, supply an even `render.width` and optionally an even `render.height`. Set `render.fit: true` to fit footage inside explicit dimensions.
 - `edit.clips` use recording time. Camera keyframes, captions, highlights, redactions, graphics, and narration use edited story time. The example’s 2-second clip at `2×` contributes 1 second, so a source click at 7200 ms appears at story time 6200 ms.
-- `recording.events` use `source_ms` and full recording pixels. Recorded `click`, `double_click`, and `drag` events automatically render expanding click ripples and drag trails unless `edit.style.reduced_motion` is true. Camera centers, highlight rectangles, and redaction rectangles also use full recording pixels. `edit.highlights` entries accept an optional short `label` rendered as a callout pill beside the box (ignored on `redactions`). `edit.style.redaction_style` defaults to `"frosted"` (translucent frosted-white blur privacy mask) and also supports `"solid_black"`. `edit.graphics` use output canvas pixels.
+- `recording.events` use `source_ms` and full recording pixels. Recorded `click`, `double_click`, and `drag` events automatically render expanding click ripples and drag trails unless `edit.style.reduced_motion` is true. Camera centers, highlight rectangles, spotlight rectangles and redaction rectangles also use full recording pixels. `edit.highlights` entries accept an optional short `label` rendered as a callout pill beside the box. `edit.graphics` use output canvas pixels.
 - `edit.cover.at_ms` selects the frame prepended to the export. A cover at 0 works for an opening fade. Use `stagecut frame` to export a separate still for a thumbnail.
 - Set `edit.audio.source_track` to keep audio from one zero-based source track. Source audio requires contiguous clips at speed 1. Use `--narration` for timed audio cues with cuts or speed changes. MP4 encodes audio as AAC and WebM uses Opus. [Narration and graphics](narration-and-graphics.md)
 - Validate with `stagecut validate screenplay.json --json` and inspect review frames before rendering. [Tool demo production](tool-demo-production.md)
+
+## Desktop framing
+
+Omit `edit.backdrop` to keep the original layout. An empty object enables the ocean wallpaper with 40 px of padding, a 16 px corner radius and 0.4 shadow opacity. StageCut fits the recording proportionally inside the padded canvas, reserving space for any chapter bar. Set `padding`, `radius` and `shadow` to zero to fill only the unused edges of a vertical or square export.
+
+| `edit.backdrop.source` | Behavior |
+| --- | --- |
+| `{"kind":"desktop","preset":"ocean"}` | Built-in wallpaper. Other presets are `dusk` and `dawn`. |
+| `{"kind":"image","path":"wallpaper.jpg"}` | Local image relative to the screenplay or an absolute path. Cropped from the center to cover the canvas. |
+| `{"kind":"solid","color":"#102544"}` | Opaque fill. |
+| `{"kind":"gradient","from":"#102544","to":"#16B9E6"}` | Diagonal gradient from top left to bottom right. |
+| `{"kind":"video"}` | Current masked camera view, enlarged to cover the canvas. |
+
+Set `blur` alongside `source` to soften the wallpaper. It defaults to 24 for video and 0 for still backgrounds. The ranges are 0–64 for blur, 0–300 for padding, 0–128 for radius and 0–1 for shadow opacity. Lengths scale with the shorter canvas edge relative to 720 px.
+
+## Spotlights
+
+Each entry in `edit.spotlights` needs a `rect` and a story interval from `start_ms` (inclusive) to `end_ms` (exclusive). Use `shape: "rounded_rect"` (default) for panels or `"ellipse"` for a subject. Set `follow_cursor: true` to center the rectangle on the rendered pointer. This requires a recorded pointer event in a retained clip.
+
+- `dim` removes a fraction of background brightness (0–1, default 0.55). Use 0 with positive `blur` to defocus without darkening.
+- `blur` (0–64, default 0) and `feather` (0–256, default 64) control background softness and the outer transition. Both scale with the shorter edge of the fitted recording relative to 720 px.
+- `vignette` (0–1, default 0) darkens the corners progressively while protecting the focus area. Try `dim: 0.32`, `feather: 100` and `vignette: 0.5` for a large search result. Set `marker: true` on a smaller `edit.highlights` rectangle to sweep translucent yellow over a word and underline it. [Generate these tracks from a storyboard](storyboards.md).
+- Overlapping intervals keep all visible focus areas clear and share the strongest active dim and blur. Cues fade in and out unless `edit.style.reduced_motion` is enabled. Graphics, captions, cursor cues and insets remain sharp.
+
+## Hand cursor and shortcut display
+
+Set `edit.style.cursor_style` to `arrow` (default), `hand`, or `auto` to switch to the pointing hand around each click. The fingertip remains on the event position while the finger flexes once for a `click` and twice for a `double_click`. Use verified pointer events and record without a baked cursor. Use `reduced_motion` to suppress press animation and ripples.
+
+`edit.style.shortcut_style` accepts `pill` (default) or `keycaps`. The latter separates modifiers and keys and can show several held keys. The recording must declare its platform. For example, the following entries belong in `recording.events`.
+
+```json
+[
+  { "type": "shortcut", "source_ms": 300, "key": "F", "modifiers": ["CTRL"] },
+  { "type": "shortcut", "source_ms": 1800, "key": "W", "duration_ms": 700 },
+  { "type": "shortcut", "source_ms": 2100, "key": "D", "duration_ms": 250 }
+]
+```
+
+Omit `duration_ms` for a tap. Held intervals use recording time and follow trims and playback speed. On Windows, `stagecut record --window WINDOW_ID --show-keys --duration-ms 10000 -o ./raw.mp4` samples W/A/S/D, arrows, Space and Ctrl+F during capture. Copy the resulting sidecar's `recording` object into the screenplay. Sampling runs independently of encoding at about 8 ms intervals. Very short taps or scheduling delays may still cause missed presses. The option is off by default. Enable it only during an intended demonstration and stop before entering private text. Windows window capture checks foreground ownership and aborts on focus loss.
+
+## Redactions and local filters
+
+**Use opaque masks for personal information or secrets.** Each `edit.redactions` entry takes a story interval and source `rect` just like a spotlight. Its optional `style` overrides `edit.style.redaction_style` for that region. Masks take effect immediately without fading.
+
+| Style | Result | Optional `strength` |
+| --- | --- | --- |
+| `frosted` (default) | Opaque light panel independent of the covered pixels | Omit |
+| `solid_black` | Opaque black fill | Omit |
+| `blur` | Softens local details | Blur sigma, default 12 |
+| `pixelate` | Replaces blocks with their average color | Approximate block width, default 16 |
+
+Blur and pixelation retain information. Use them only for cosmetic softening. Strength is an integer from 4 to 128 in source pixels. Opaque masks take priority over overlapping filters before zoom, insets and video backdrops sample the source.
+
+For `stagecut annotate`, the same `redactions` array accepts plain rectangles for frosted panels or styled masks without timing fields.
+
+```json
+{
+  "redactions": [
+    { "rect": { "x": 12, "y": 4, "width": 180, "height": 32 }, "style": "solid_black" },
+    { "rect": { "x": 12, "y": 80, "width": 120, "height": 80 }, "style": "pixelate", "strength": 16 }
+  ]
+}
+```
