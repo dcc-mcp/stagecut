@@ -176,11 +176,39 @@ impl Compositor {
             );
         }
 
-        // 4b. Draw linked live Picture-in-Picture (PiP) insets from redacted `src_work`.
         let has_chapters = !story.chapters.is_empty();
         let has_top_chapters =
             has_chapters && story.chapter_bar_position == crate::screenplay::ChapterBarPosition::Top;
         let has_bottom_chapters = has_chapters && !has_top_chapters;
+
+        // 5a. Lay out the broadcast-standard caption pill first so PiP insets can avoid it.
+        let active_caption = story
+            .captions
+            .iter()
+            .rev()
+            .find(|c| is_interval_active(story_ms, c.start_ms, c.end_ms));
+
+        let mut caption_active = false;
+        let mut caption_height_px = 0.0_f32;
+        let mut caption_layout: Option<CaptionLayout> = None;
+        if let Some(cap) = active_caption {
+            caption_active = true;
+            let (base_font_sz, h_pad, bottom_margin) = if has_bottom_chapters {
+                (17.5 * scale_ui, 34.0 * scale_ui, 44.0 * scale_ui)
+            } else if has_top_chapters {
+                (18.5 * scale_ui, 36.0 * scale_ui, 22.0 * scale_ui)
+            } else {
+                (23.5 * scale_ui, 48.0 * scale_ui, 26.0 * scale_ui)
+            };
+            let bottom_y = (out.height() as f32 - bottom_margin).max(32.0);
+            let layout = layout_caption_pill(out.width(), &cap.text, bottom_y, base_font_sz, h_pad);
+            caption_height_px = layout.pill_h;
+            caption_layout = Some(layout);
+        }
+
+        // 4b. Draw linked live Picture-in-Picture (PiP) insets from redacted `src_work`,
+        // lifted above a multi-line caption using the caption's real top edge.
+        let caption_top = caption_layout.as_ref().map(|l| l.y);
         for inset in &story.insets {
             if is_interval_active(story_ms, inset.start_ms, inset.end_ms) {
                 let opacity = interval_fade(story_ms, inset.start_ms as f64, inset.end_ms as f64);
@@ -193,38 +221,15 @@ impl Compositor {
                     scale_ui,
                     has_top_chapters,
                     has_bottom_chapters,
+                    caption_top,
                 );
             }
         }
 
-        // 5. Draw broadcast-standard auto-wrapping caption pill and optional segmented chapter bar.
-        let active_caption = story
-            .captions
-            .iter()
-            .rev()
-            .find(|c| is_interval_active(story_ms, c.start_ms, c.end_ms));
-
-        let mut caption_active = false;
-        let mut caption_height_px = 0.0_f32;
-        if let Some(cap) = active_caption {
-            caption_active = true;
+        // 5b. Draw the caption pill on top of the insets, then the optional chapter bar.
+        if let (Some(cap), Some(layout)) = (active_caption, &caption_layout) {
             let opacity = interval_fade(story_ms, cap.start_ms as f64, cap.end_ms as f64);
-            let (base_font_sz, h_pad, bottom_margin) = if has_bottom_chapters {
-                (17.5 * scale_ui, 34.0 * scale_ui, 44.0 * scale_ui)
-            } else if has_top_chapters {
-                (18.5 * scale_ui, 36.0 * scale_ui, 22.0 * scale_ui)
-            } else {
-                (23.5 * scale_ui, 48.0 * scale_ui, 26.0 * scale_ui)
-            };
-            let bottom_y = (out.height() as f32 - bottom_margin).max(32.0);
-            caption_height_px = draw_caption_pill(
-                &mut out,
-                &cap.text,
-                bottom_y,
-                base_font_sz,
-                h_pad,
-                opacity,
-            );
+            draw_caption_pill(&mut out, layout, opacity);
         }
 
         let active_input = story.input_events.iter().rev().find(|ev| {
@@ -870,17 +875,30 @@ pub fn layout_caption_lines(
     (fsz, lines)
 }
 
-/// Draw a bottom-anchored, multi-line broadcast caption pill and return its rendered height.
-fn draw_caption_pill(
-    img: &mut RgbaImage,
+/// Geometry of a bottom-anchored, multi-line broadcast caption pill.
+/// Computed before overlays are drawn so other elements (e.g. PiP insets) can avoid it.
+struct CaptionLayout {
+    font_size: f32,
+    lines: Vec<String>,
+    pill_w: f32,
+    pill_h: f32,
+    x: f32,
+    y: f32,
+}
+
+/// Compute the caption pill layout without drawing it.
+fn layout_caption_pill(
+    canvas_w: u32,
     text: &str,
     bottom_y: f32,
     base_font_size: f32,
     h_pad: f32,
-    opacity: f64,
-) -> f32 {
-    let max_pill_w = (img.width() as f32 * 0.84).max(200.0);
-    let max_text_w = (max_pill_w - h_pad).max(120.0);
+) -> CaptionLayout {
+    // The pill never exceeds 84% of the canvas width; no fixed minimum that could
+    // push a small canvas past that safe-area budget.
+    let max_pill_w = canvas_w as f32 * 0.84;
+    // Derive the text budget from the capped pill width so text cannot overflow it.
+    let max_text_w = (max_pill_w - h_pad).max(1.0);
     let (font_size, lines) = layout_caption_lines(text, base_font_size, max_text_w);
 
     let max_line_w = lines
@@ -891,8 +909,26 @@ fn draw_caption_pill(
     let line_h = font_size * 1.34;
     let v_pad = (font_size * 0.86).clamp(14.0, 28.0);
     let pill_h = (lines.len() as f32 * line_h + v_pad).ceil();
-    let x = (img.width() as f32 - pill_w) * 0.5;
+    let x = (canvas_w as f32 - pill_w) * 0.5;
     let y = (bottom_y - pill_h).max(8.0);
+    CaptionLayout {
+        font_size,
+        lines,
+        pill_w,
+        pill_h,
+        x,
+        y,
+    }
+}
+
+/// Draw a bottom-anchored, multi-line broadcast caption pill and return its rendered height.
+fn draw_caption_pill(img: &mut RgbaImage, layout: &CaptionLayout, opacity: f64) -> f32 {
+    let font_size = layout.font_size;
+    let lines = &layout.lines;
+    let pill_w = layout.pill_w;
+    let pill_h = layout.pill_h;
+    let x = layout.x;
+    let y = layout.y;
     let radius = (pill_h * 0.38).min(20.0);
 
     // Subtle drop shadow
@@ -928,6 +964,7 @@ fn draw_caption_pill(
         });
     }
 
+    let line_h = font_size * 1.34;
     let text_block_h = lines.len() as f32 * line_h;
     let top_text_y = y + (pill_h - text_block_h) * 0.5;
     for (idx, line) in lines.iter().enumerate() {
@@ -938,6 +975,46 @@ fn draw_caption_pill(
     }
 
     pill_h
+}
+
+/// Compute PiP inset dimensions (target_w, target_h) for a source crop on a given canvas.
+///
+/// A single scale factor derives both dimensions so the crop's aspect ratio is never
+/// distorted when a canvas-bound cap kicks in. Every lower bound is clamped to its
+/// matching upper bound first, so small canvases can never trigger a `clamp(min, max)`
+/// panic with `min > max`.
+fn inset_target_size(
+    canvas_w: u32,
+    canvas_h: u32,
+    crop_w: u32,
+    crop_h: u32,
+    width_ratio: f64,
+) -> (u32, u32) {
+    let crop_w = crop_w.max(1);
+    let crop_h = crop_h.max(1);
+    let max_w = (canvas_w / 2).max(1);
+    let max_h = ((canvas_h * 45) / 100).max(1);
+    // Soft minimums never exceed their caps on small canvases.
+    let min_w = 96u32.min(max_w);
+    let min_h = 64u32.min(max_h);
+
+    let desired_w = ((canvas_w as f32 * width_ratio as f32).round() as u32)
+        .clamp(min_w, max_w)
+        .max(1);
+    // One scale factor drives both dimensions; caps/floors adjust it uniformly.
+    let mut scale = desired_w as f32 / crop_w as f32;
+    let scaled_h = crop_h as f32 * scale;
+    if scaled_h > max_h as f32 {
+        scale = max_h as f32 / crop_h as f32;
+    } else if scaled_h < min_h as f32 {
+        scale = min_h as f32 / crop_h as f32;
+    }
+    if crop_w as f32 * scale > max_w as f32 {
+        scale = max_w as f32 / crop_w as f32;
+    }
+    let target_w = ((crop_w as f32 * scale).round() as u32).clamp(1, max_w);
+    let target_h = ((crop_h as f32 * scale).round() as u32).clamp(1, max_h);
+    (target_w, target_h)
 }
 
 /// Draw a live Picture-in-Picture (PiP) inset cropped from the redacted source frame
@@ -952,6 +1029,7 @@ fn draw_inset(
     scale_ui: f32,
     has_top_chapters: bool,
     has_bottom_chapters: bool,
+    caption_top: Option<f32>,
 ) {
     use crate::screenplay::WatermarkPosition;
 
@@ -967,27 +1045,31 @@ fn draw_inset(
 
     let iw = img.width() as f32;
     let ih = img.height() as f32;
-    let target_w = ((iw * inset.width_ratio as f32).round() as u32).clamp(96, img.width() / 2);
-    let aspect = rh as f32 / rw as f32;
-    let target_h = ((target_w as f32 * aspect).round() as u32).clamp(64, (img.height() * 45) / 100);
+    let (target_w, target_h) =
+        inset_target_size(img.width(), img.height(), rw, rh, inset.width_ratio);
 
     let cropped = image::imageops::crop_imm(src_work, rx, ry, rw, rh).to_image();
     let resized = image::imageops::resize(&cropped, target_w, target_h, image::imageops::FilterType::Lanczos3);
 
     let margin = 18.0 * scale_ui;
     let extra_top = if has_top_chapters { 40.0 * scale_ui } else { 0.0 };
-    let extra_bottom = if has_bottom_chapters { 104.0 * scale_ui } else { 78.0 * scale_ui };
     let extra_wm_top = 42.0 * scale_ui;
+    // Without a caption, keep the original chapter-driven bottom clearance.
+    let bottom_limit = match caption_top {
+        // Real caption top plus a small gap, so multi-line subtitles never sit under the PiP.
+        Some(top) => (top - 10.0 * scale_ui).max(margin + extra_top),
+        None => ih - if has_bottom_chapters { 104.0 * scale_ui } else { 78.0 * scale_ui },
+    };
 
     let bw = target_w as f32;
     let bh = target_h as f32;
     let (bx, by) = match inset.position {
         WatermarkPosition::TopLeft => (margin, margin + extra_top),
         WatermarkPosition::TopRight => ((iw - margin - bw).max(4.0), margin + extra_top + extra_wm_top),
-        WatermarkPosition::BottomLeft => (margin, (ih - extra_bottom - bh).max(margin + extra_top)),
+        WatermarkPosition::BottomLeft => (margin, (bottom_limit - bh).max(margin + extra_top)),
         WatermarkPosition::BottomRight => (
             (iw - margin - bw).max(4.0),
-            (ih - extra_bottom - bh).max(margin + extra_top),
+            (bottom_limit - bh).max(margin + extra_top),
         ),
     };
 
@@ -1945,14 +2027,14 @@ mod tests {
     #[test]
     fn draw_caption_pill_stays_inside_canvas_for_long_caption() {
         let mut img = RgbaImage::from_pixel(640, 360, Rgba([40, 44, 52, 255]));
-        let h = draw_caption_pill(
-            &mut img,
+        let layout = layout_caption_pill(
+            img.width(),
             "Clicking Vellum Bend Stiffness updates the live 3D cape simulation immediately across all cloth substeps",
             340.0,
             22.0,
             32.0,
-            1.0,
         );
+        let h = draw_caption_pill(&mut img, &layout, 1.0);
         assert!(h > 30.0 && h < 160.0);
     }
 
@@ -1978,9 +2060,85 @@ mod tests {
             width_ratio: 0.35,
             label: Some("3D Viewport · Live".to_string()),
         };
-        draw_inset(&mut out, &src, &inset, [74, 143, 255], 1.0, 1.0, false, false);
+        draw_inset(&mut out, &src, &inset, [74, 143, 255], 1.0, 1.0, false, false, None);
         // Verify bottom-left PiP region now contains cyan pixels from src
         let px = out.get_pixel(80, 220).0;
         assert!(px[2] > 150 && px[1] > 120, "expected cyan PiP pixel, got {:?}", px);
+    }
+
+    // Regression: small canvases (e.g. 160x90) used to panic because the fixed
+    // minimums exceeded the canvas-derived caps in u32::clamp(min, max).
+    #[test]
+    fn inset_target_size_never_panics_on_small_canvases() {
+        for (canvas_w, canvas_h) in [(160u32, 90u32), (16u32, 16u32), (2u32, 2u32), (640u32, 120u32)] {
+            let (tw, th) = inset_target_size(canvas_w, canvas_h, 400, 800, 0.32);
+            assert!(tw >= 1 && tw <= (canvas_w / 2).max(1), "bad tw {tw} on {canvas_w}x{canvas_h}");
+            assert!(th >= 1 && th <= ((canvas_h * 45) / 100).max(1), "bad th {th} on {canvas_w}x{canvas_h}");
+        }
+    }
+
+    // Regression: when height is capped, width must scale down by the same factor
+    // so the source crop's aspect ratio is preserved (no 400x800 -> 410x324 squeeze).
+    #[test]
+    fn inset_target_size_preserves_aspect_ratio_when_height_capped() {
+        let (tw, th) = inset_target_size(1280, 720, 400, 800, 0.32);
+        let src_ratio = 400.0 / 800.0;
+        let dst_ratio = tw as f32 / th as f32;
+        assert!(
+            (dst_ratio - src_ratio).abs() < 0.02,
+            "aspect distorted: {tw}x{th} ratio {dst_ratio} vs src {src_ratio}"
+        );
+    }
+
+    // Regression: the caption pill must respect the 84% safe width on tiny canvases.
+    #[test]
+    fn caption_pill_respects_safe_width_on_small_canvas() {
+        let layout = layout_caption_pill(160, "A caption that is far too long for a tiny canvas", 80.0, 23.5, 12.0);
+        assert!(
+            layout.pill_w <= 160.0 * 0.84 + 0.5,
+            "pill width {} exceeded 84% of 160",
+            layout.pill_w
+        );
+        assert!(layout.x >= 0.0);
+    }
+
+    // Regression: a bottom-left inset must sit above a multi-line caption instead of
+    // overlapping it. Measure the inset's real bottom edge from rendered pixels: with
+    // the caption-aware limit it stays above caption_top; the old fixed 78px clearance
+    // would push the inset down into the caption band here.
+    #[test]
+    fn bottom_inset_stays_above_multiline_caption() {
+        let mut src = RgbaImage::from_pixel(640, 360, Rgba([20, 20, 20, 255]));
+        for y in 0..360 {
+            for x in 0..640 {
+                src.put_pixel(x, y, Rgba([30, 180, 240, 255]));
+            }
+        }
+        let inset = crate::screenplay::Inset {
+            start_ms: 0,
+            end_ms: 2000,
+            source_rect: Rect { x: 0.0, y: 0.0, width: 320.0, height: 180.0 },
+            position: crate::screenplay::WatermarkPosition::BottomLeft,
+            width_ratio: 0.35,
+            label: None,
+        };
+        let caption_top = 240.0_f32;
+        let mut out = RgbaImage::from_pixel(640, 360, Rgba([15, 18, 24, 255]));
+        draw_inset(&mut out, &src, &inset, [74, 143, 255], 1.0, 1.0, false, false, Some(caption_top));
+
+        // Cyan PiP pixels mark the inset; the accent frame is blue-dominant too. The
+        // caption band (>= caption_top) must be free of inset pixels in the PiP column.
+        let mut inset_bottom = 0u32;
+        let sample_x = 80u32;
+        for y in 0..360u32 {
+            let p = out.get_pixel(sample_x, y).0;
+            if p[2] > 150 && p[1] > 120 {
+                inset_bottom = y;
+            }
+        }
+        assert!(
+            (inset_bottom as f32) < caption_top,
+            "inset bottom pixel {inset_bottom} overlaps caption top {caption_top}"
+        );
     }
 }
