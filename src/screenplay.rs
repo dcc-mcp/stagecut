@@ -239,8 +239,39 @@ pub struct Edit {
     /// Optional corner logo and/or text watermark rendered across all story frames.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watermark: Option<Watermark>,
+    /// Optional live Picture-in-Picture (PiP) insets mirroring another region of the source frame
+    /// (e.g. showing the 3D Viewport while zoomed into a parameter panel).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub insets: Vec<Inset>,
     #[serde(default)]
     pub style: Style,
+}
+
+fn default_inset_width_ratio() -> f64 {
+    0.32
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Inset {
+    /// Inclusive story time.
+    #[schemars(range(min = 0))]
+    pub start_ms: i64,
+    /// Exclusive story time, within story duration.
+    #[schemars(range(min = 1))]
+    pub end_ms: i64,
+    /// Source rectangle in full recording pixels to mirror live inside the PiP window.
+    pub source_rect: Rect,
+    /// Corner anchor on the output canvas (default: top_right).
+    #[serde(default)]
+    pub position: WatermarkPosition,
+    /// Target PiP width as a fraction of output canvas width in 0.15..=0.50 (default: 0.32).
+    #[serde(default = "default_inset_width_ratio")]
+    #[schemars(range(min = 0.15, max = 0.50))]
+    pub width_ratio: f64,
+    /// Optional concise label badge rendered on the PiP frame (e.g. "3D Viewport · Live").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]

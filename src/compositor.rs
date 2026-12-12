@@ -59,8 +59,8 @@ impl Compositor {
         source_frame: &RgbaImage,
         story_ms: f64,
     ) -> RgbaImage {
-        let (out, view) = Self::compose_base(story, source_frame, story_ms);
-        self.compose_annotations(out, view, story, story_ms)
+        let (out, view, src_work) = Self::compose_base(story, source_frame, story_ms);
+        self.compose_annotations(out, view, &src_work, story, story_ms)
     }
 
     pub(crate) fn compose_with_graphics(
@@ -70,12 +70,16 @@ impl Compositor {
         story_ms: f64,
         graphics: &mut Graphics<'_>,
     ) -> Result<RgbaImage> {
-        let (mut out, view) = Self::compose_base(story, source_frame, story_ms);
+        let (mut out, view, src_work) = Self::compose_base(story, source_frame, story_ms);
         graphics.draw(&mut out, story_ms)?;
-        Ok(self.compose_annotations(out, view, story, story_ms))
+        Ok(self.compose_annotations(out, view, &src_work, story, story_ms))
     }
 
-    fn compose_base(story: &CompiledStory, source_frame: &RgbaImage, story_ms: f64) -> (RgbaImage, View) {
+    fn compose_base(
+        story: &CompiledStory,
+        source_frame: &RgbaImage,
+        story_ms: f64,
+    ) -> (RgbaImage, View, RgbaImage) {
         // 1. Apply source-space redactions before resampling so redacted pixels
         //    never bleed through bicubic filter taps.
         let mut src_work = source_frame.clone();
@@ -91,7 +95,7 @@ impl Compositor {
         let view = View::from_camera(story.crop, camera, region.width, region.height);
         let content = resample_bicubic(&src_work, view, region.width, region.height);
         if content.dimensions() == (story.output_width, story.output_height) {
-            return (content, view);
+            return (content, view, src_work);
         }
         let bg_pixel = if story.chapters.is_empty() {
             Rgba([0, 0, 0, 255])
@@ -104,10 +108,17 @@ impl Compositor {
             bg_pixel,
         );
         image::imageops::replace(&mut canvas, &content, region.x.into(), region.y.into());
-        (canvas, view.positioned_in(region))
+        (canvas, view.positioned_in(region), src_work)
     }
 
-    fn compose_annotations(&self, mut out: RgbaImage, view: View, story: &CompiledStory, story_ms: f64) -> RgbaImage {
+    fn compose_annotations(
+        &self,
+        mut out: RgbaImage,
+        view: View,
+        src_work: &RgbaImage,
+        story: &CompiledStory,
+        story_ms: f64,
+    ) -> RgbaImage {
         let scale_ui = (story.output_height as f32 / 540.0).clamp(0.6, 2.0);
 
         // 3. Draw highlights (mapped through camera view) with optional callout label,
@@ -165,11 +176,28 @@ impl Compositor {
             );
         }
 
-        // 5. Draw harmonized caption pill and optional segmented chapter bar (top by default).
+        // 4b. Draw linked live Picture-in-Picture (PiP) insets from redacted `src_work`.
         let has_chapters = !story.chapters.is_empty();
         let has_top_chapters =
             has_chapters && story.chapter_bar_position == crate::screenplay::ChapterBarPosition::Top;
         let has_bottom_chapters = has_chapters && !has_top_chapters;
+        for inset in &story.insets {
+            if is_interval_active(story_ms, inset.start_ms, inset.end_ms) {
+                let opacity = interval_fade(story_ms, inset.start_ms as f64, inset.end_ms as f64);
+                draw_inset(
+                    &mut out,
+                    src_work,
+                    inset,
+                    story.accent_rgb,
+                    opacity,
+                    scale_ui,
+                    has_top_chapters,
+                    has_bottom_chapters,
+                );
+            }
+        }
+
+        // 5. Draw broadcast-standard auto-wrapping caption pill and optional segmented chapter bar.
         let active_caption = story
             .captions
             .iter()
@@ -177,25 +205,24 @@ impl Compositor {
             .find(|c| is_interval_active(story_ms, c.start_ms, c.end_ms));
 
         let mut caption_active = false;
+        let mut caption_height_px = 0.0_f32;
         if let Some(cap) = active_caption {
             caption_active = true;
             let opacity = interval_fade(story_ms, cap.start_ms as f64, cap.end_ms as f64);
-            let (pill_h, font_sz, h_pad, bottom_offset) = if has_bottom_chapters {
-                (36.0 * scale_ui, 17.5 * scale_ui, 36.0 * scale_ui, 82.0 * scale_ui)
+            let (base_font_sz, h_pad, bottom_margin) = if has_bottom_chapters {
+                (17.5 * scale_ui, 34.0 * scale_ui, 44.0 * scale_ui)
             } else if has_top_chapters {
-                (38.0 * scale_ui, 18.0 * scale_ui, 38.0 * scale_ui, 64.0 * scale_ui)
+                (18.5 * scale_ui, 36.0 * scale_ui, 22.0 * scale_ui)
             } else {
-                (62.0 * scale_ui, 29.0 * scale_ui, 64.0 * scale_ui, 94.0 * scale_ui)
+                (23.5 * scale_ui, 48.0 * scale_ui, 26.0 * scale_ui)
             };
-            let y = (out.height() as f32 - bottom_offset).max(8.0);
-            draw_pill(
+            let bottom_y = (out.height() as f32 - bottom_margin).max(32.0);
+            caption_height_px = draw_caption_pill(
                 &mut out,
                 &cap.text,
-                y,
-                pill_h,
-                font_sz,
+                bottom_y,
+                base_font_sz,
                 h_pad,
-                true,
                 opacity,
             );
         }
@@ -210,16 +237,19 @@ impl Compositor {
             let pill_h = 44.0 * scale_ui;
             let font_sz = 21.0 * scale_ui;
             let h_pad = 42.0 * scale_ui;
-            let bottom_offset = if has_bottom_chapters {
-                if caption_active { 130.0 * scale_ui } else { 86.0 * scale_ui }
+            let base_bottom = if has_bottom_chapters {
+                44.0 * scale_ui
             } else if has_top_chapters {
-                if caption_active { 114.0 * scale_ui } else { 68.0 * scale_ui }
-            } else if caption_active {
-                154.0 * scale_ui
+                22.0 * scale_ui
             } else {
-                94.0 * scale_ui
+                26.0 * scale_ui
             };
-            let y = (out.height() as f32 - bottom_offset).max(8.0);
+            let stack_gap = if caption_active {
+                caption_height_px + 10.0 * scale_ui
+            } else {
+                0.0
+            };
+            let y = (out.height() as f32 - base_bottom - stack_gap - pill_h).max(8.0);
             draw_pill(
                 &mut out,
                 &ev.label,
@@ -687,6 +717,356 @@ fn draw_pill(
     let text_x = x + (pill_w - text_w) * 0.5;
     let center_y = y + height * 0.5;
     draw_text_centered_y(img, text, text_x, center_y, font_size, [255, 255, 255], opacity);
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+    )
+}
+
+/// Split a single paragraph into atomic wrap tokens (English words stay intact; CJK chars split individually).
+fn tokenize_for_wrap(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut buf = String::new();
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !buf.is_empty() {
+                tokens.push(std::mem::take(&mut buf));
+            }
+        } else if is_cjk_char(ch) {
+            if !buf.is_empty() {
+                tokens.push(std::mem::take(&mut buf));
+            }
+            tokens.push(ch.to_string());
+        } else {
+            buf.push(ch);
+        }
+    }
+    if !buf.is_empty() {
+        tokens.push(buf);
+    }
+    tokens
+}
+
+fn join_tokens(tokens: &[String]) -> String {
+    let mut out = String::new();
+    let mut prev_cjk = false;
+    for (i, tok) in tokens.iter().enumerate() {
+        let cur_cjk = tok.chars().next().map(is_cjk_char).unwrap_or(false);
+        if i > 0 && !(prev_cjk && cur_cjk) {
+            out.push(' ');
+        }
+        out.push_str(tok);
+        prev_cjk = tok.chars().last().map(is_cjk_char).unwrap_or(false);
+    }
+    out
+}
+
+/// Wrap `text` into lines that fit `max_width` at `font_size`, balancing 2-line splits
+/// so broadcast subtitles look symmetrical instead of leaving an orphan word on line 2.
+pub fn wrap_text_balanced(text: &str, font_size: f32, max_width: f32) -> Vec<String> {
+    let mut result = Vec::new();
+    for para in text.lines() {
+        let trimmed = para.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if measure_text_width(trimmed, font_size) <= max_width {
+            result.push(trimmed.to_string());
+            continue;
+        }
+        let tokens = tokenize_for_wrap(trimmed);
+        if tokens.len() <= 1 {
+            result.push(trimmed.to_string());
+            continue;
+        }
+
+        // First try a balanced 2-line split (standard Netflix / YouTube broadcast subtitle rule).
+        let mut best_split: Option<(usize, f32)> = None;
+        for split in 1..tokens.len() {
+            let l1 = join_tokens(&tokens[..split]);
+            let l2 = join_tokens(&tokens[split..]);
+            let w1 = measure_text_width(&l1, font_size);
+            let w2 = measure_text_width(&l2, font_size);
+            if w1 <= max_width && w2 <= max_width {
+                let score = w1.max(w2);
+                if best_split.map(|(_, s)| score < s).unwrap_or(true) {
+                    best_split = Some((split, score));
+                }
+            }
+        }
+        if let Some((split, _)) = best_split {
+            result.push(join_tokens(&tokens[..split]));
+            result.push(join_tokens(&tokens[split..]));
+            continue;
+        }
+
+        // Greedy multi-line wrap fallback for 3+ lines.
+        let mut cur: Vec<String> = Vec::new();
+        for tok in tokens {
+            if cur.is_empty() {
+                cur.push(tok);
+            } else {
+                let mut cand = cur.clone();
+                cand.push(tok.clone());
+                let cand_str = join_tokens(&cand);
+                if measure_text_width(&cand_str, font_size) <= max_width {
+                    cur.push(tok);
+                } else {
+                    result.push(join_tokens(&cur));
+                    cur.clear();
+                    cur.push(tok);
+                }
+            }
+        }
+        if !cur.is_empty() {
+            result.push(join_tokens(&cur));
+        }
+    }
+    if result.is_empty() {
+        result.push(text.trim().to_string());
+    }
+    result
+}
+
+/// Broadcast-standard adaptive caption layout:
+/// - Keeps width within 84% of canvas width.
+/// - Prefers <= 2 balanced lines; steps font size down smoothly (down to 72%) before allowing 3 lines.
+/// - Ellipsis-clips the final line only as a last resort so text never overflows the pill.
+pub fn layout_caption_lines(
+    text: &str,
+    base_font_size: f32,
+    max_text_w: f32,
+) -> (f32, Vec<String>) {
+    let steps = [1.0_f32, 0.92, 0.85, 0.78, 0.72];
+    for &scale in &steps {
+        let fsz = (base_font_size * scale).max(12.0);
+        let lines = wrap_text_balanced(text, fsz, max_text_w);
+        let all_fit = lines.iter().all(|l| measure_text_width(l, fsz) <= max_text_w);
+        if lines.len() <= 2 && all_fit {
+            return (fsz, lines);
+        }
+    }
+    // Fallback at 72% font size: cap at 3 lines and fit the last line cleanly.
+    let fsz = (base_font_size * 0.72).max(12.0);
+    let mut lines = wrap_text_balanced(text, fsz, max_text_w);
+    if lines.len() > 3 {
+        let tail = lines[2..].join(" ");
+        lines.truncate(2);
+        lines.push(fit_text_width(&tail, fsz, max_text_w).into_owned());
+    }
+    for line in &mut lines {
+        if measure_text_width(line, fsz) > max_text_w {
+            *line = fit_text_width(line, fsz, max_text_w).into_owned();
+        }
+    }
+    (fsz, lines)
+}
+
+/// Draw a bottom-anchored, multi-line broadcast caption pill and return its rendered height.
+fn draw_caption_pill(
+    img: &mut RgbaImage,
+    text: &str,
+    bottom_y: f32,
+    base_font_size: f32,
+    h_pad: f32,
+    opacity: f64,
+) -> f32 {
+    let max_pill_w = (img.width() as f32 * 0.84).max(200.0);
+    let max_text_w = (max_pill_w - h_pad).max(120.0);
+    let (font_size, lines) = layout_caption_lines(text, base_font_size, max_text_w);
+
+    let max_line_w = lines
+        .iter()
+        .map(|l| measure_text_width(l, font_size))
+        .fold(0.0_f32, f32::max);
+    let pill_w = (max_line_w + h_pad).min(max_pill_w);
+    let line_h = font_size * 1.34;
+    let v_pad = (font_size * 0.86).clamp(14.0, 28.0);
+    let pill_h = (lines.len() as f32 * line_h + v_pad).ceil();
+    let x = (img.width() as f32 - pill_w) * 0.5;
+    let y = (bottom_y - pill_h).max(8.0);
+    let radius = (pill_h * 0.38).min(20.0);
+
+    // Subtle drop shadow
+    if let Some(sp) = rounded_rect_path(x + 2.0, y + 5.0, pill_w, pill_h, radius + 1.0) {
+        let sa = (65.0 * opacity).round().clamp(0.0, 255.0) as u8;
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        paint.set_color_rgba8(0, 0, 0, sa);
+        paint_on_image(img, |pm| {
+            pm.fill_path(&sp, &paint, FillRule::Winding, Transform::identity(), None);
+        });
+    }
+
+    // Frosted dark glass pill
+    if let Some(path) = rounded_rect_path(x, y, pill_w, pill_h, radius) {
+        let fill_a = (208.0 * opacity).round().clamp(0.0, 255.0) as u8;
+        let border_a = (42.0 * opacity).round().clamp(0.0, 255.0) as u8;
+
+        let mut fill_paint = Paint::default();
+        fill_paint.anti_alias = true;
+        fill_paint.set_color_rgba8(14, 17, 23, fill_a);
+
+        let mut border_paint = Paint::default();
+        border_paint.anti_alias = true;
+        border_paint.set_color_rgba8(255, 255, 255, border_a);
+
+        let mut stroke = Stroke::default();
+        stroke.width = 1.0;
+
+        paint_on_image(img, |pm| {
+            pm.fill_path(&path, &fill_paint, FillRule::Winding, Transform::identity(), None);
+            pm.stroke_path(&path, &border_paint, &stroke, Transform::identity(), None);
+        });
+    }
+
+    let text_block_h = lines.len() as f32 * line_h;
+    let top_text_y = y + (pill_h - text_block_h) * 0.5;
+    for (idx, line) in lines.iter().enumerate() {
+        let lw = measure_text_width(line, font_size);
+        let lx = x + (pill_w - lw) * 0.5;
+        let cy = top_text_y + (idx as f32 + 0.5) * line_h;
+        draw_text_centered_y(img, line, lx, cy, font_size, [255, 255, 255], opacity);
+    }
+
+    pill_h
+}
+
+/// Draw a live Picture-in-Picture (PiP) inset cropped from the redacted source frame
+/// so viewers can observe a linked region (e.g. 3D Viewport) while the main camera zooms into a UI panel.
+#[allow(clippy::too_many_arguments)]
+fn draw_inset(
+    img: &mut RgbaImage,
+    src_work: &RgbaImage,
+    inset: &crate::screenplay::Inset,
+    accent: [u8; 3],
+    opacity: f64,
+    scale_ui: f32,
+    has_top_chapters: bool,
+    has_bottom_chapters: bool,
+) {
+    use crate::screenplay::WatermarkPosition;
+
+    let sw = src_work.width();
+    let sh = src_work.height();
+    let rx = (inset.source_rect.x.floor() as u32).min(sw.saturating_sub(1));
+    let ry = (inset.source_rect.y.floor() as u32).min(sh.saturating_sub(1));
+    let rw = (inset.source_rect.width.round() as u32).max(2).min(sw - rx);
+    let rh = (inset.source_rect.height.round() as u32).max(2).min(sh - ry);
+    if rw < 2 || rh < 2 {
+        return;
+    }
+
+    let iw = img.width() as f32;
+    let ih = img.height() as f32;
+    let target_w = ((iw * inset.width_ratio as f32).round() as u32).clamp(96, img.width() / 2);
+    let aspect = rh as f32 / rw as f32;
+    let target_h = ((target_w as f32 * aspect).round() as u32).clamp(64, (img.height() * 45) / 100);
+
+    let cropped = image::imageops::crop_imm(src_work, rx, ry, rw, rh).to_image();
+    let resized = image::imageops::resize(&cropped, target_w, target_h, image::imageops::FilterType::Lanczos3);
+
+    let margin = 18.0 * scale_ui;
+    let extra_top = if has_top_chapters { 40.0 * scale_ui } else { 0.0 };
+    let extra_bottom = if has_bottom_chapters { 104.0 * scale_ui } else { 78.0 * scale_ui };
+    let extra_wm_top = 42.0 * scale_ui;
+
+    let bw = target_w as f32;
+    let bh = target_h as f32;
+    let (bx, by) = match inset.position {
+        WatermarkPosition::TopLeft => (margin, margin + extra_top),
+        WatermarkPosition::TopRight => ((iw - margin - bw).max(4.0), margin + extra_top + extra_wm_top),
+        WatermarkPosition::BottomLeft => (margin, (ih - extra_bottom - bh).max(margin + extra_top)),
+        WatermarkPosition::BottomRight => (
+            (iw - margin - bw).max(4.0),
+            (ih - extra_bottom - bh).max(margin + extra_top),
+        ),
+    };
+
+    let pad = 4.0 * scale_ui;
+    let fx = bx - pad;
+    let fy = by - pad;
+    let fw = bw + pad * 2.0;
+    let fh = bh + pad * 2.0;
+    let radius = 10.0 * scale_ui;
+
+    // Soft drop shadow + dark backing frame
+    if let Some(sp) = rounded_rect_path(fx + 3.0, fy + 6.0, fw, fh, radius + 1.0) {
+        let mut p = Paint::default();
+        p.anti_alias = true;
+        p.set_color_rgba8(0, 0, 0, (110.0 * opacity).round().clamp(0.0, 255.0) as u8);
+        paint_on_image(img, |pm| {
+            pm.fill_path(&sp, &p, FillRule::Winding, Transform::identity(), None);
+        });
+    }
+    if let Some(bp) = rounded_rect_path(fx, fy, fw, fh, radius) {
+        let mut bg = Paint::default();
+        bg.anti_alias = true;
+        bg.set_color_rgba8(14, 17, 23, (235.0 * opacity).round().clamp(0.0, 255.0) as u8);
+        paint_on_image(img, |pm| {
+            pm.fill_path(&bp, &bg, FillRule::Winding, Transform::identity(), None);
+        });
+    }
+
+    // Blit resized live PiP crop
+    let x0 = bx.round() as i32;
+    let y0 = by.round() as i32;
+    for py in 0..target_h {
+        let dy = y0 + py as i32;
+        if dy < 0 || dy >= img.height() as i32 {
+            continue;
+        }
+        for px in 0..target_w {
+            let dx = x0 + px as i32;
+            if dx < 0 || dx >= img.width() as i32 {
+                continue;
+            }
+            let p = resized.get_pixel(px, py).0;
+            blend_pixel(img, dx as u32, dy as u32, p[0], p[1], p[2], opacity);
+        }
+    }
+
+    // Crisp accent border
+    if let Some(bp) = rounded_rect_path(fx, fy, fw, fh, radius) {
+        let mut border = Paint::default();
+        border.anti_alias = true;
+        border.set_color_rgba8(accent[0], accent[1], accent[2], (225.0 * opacity).round().clamp(0.0, 255.0) as u8);
+        let mut st = Stroke::default();
+        st.width = (2.0 * scale_ui).max(1.5);
+        paint_on_image(img, |pm| {
+            pm.stroke_path(&bp, &border, &st, Transform::identity(), None);
+        });
+    }
+
+    // Optional concise label badge in top-left of PiP frame
+    if let Some(label) = inset.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let font_sz = (12.5 * scale_ui).clamp(10.0, 20.0);
+        let lp_x = 10.0 * scale_ui;
+        let badge_h = (22.0 * scale_ui).clamp(18.0, 34.0);
+        let max_lw = (bw - lp_x * 2.0 - 12.0).max(40.0);
+        let fitted = fit_text_width(label, font_sz, max_lw);
+        let tw = measure_text_width(&fitted, font_sz);
+        let badge_w = tw + lp_x * 2.0;
+        let lx = bx + 6.0 * scale_ui;
+        let ly = by + 6.0 * scale_ui;
+        if let Some(lp) = rounded_rect_path(lx, ly, badge_w, badge_h, badge_h * 0.45) {
+            let mut bg = Paint::default();
+            bg.anti_alias = true;
+            bg.set_color_rgba8(14, 17, 23, (218.0 * opacity).round().clamp(0.0, 255.0) as u8);
+            paint_on_image(img, |pm| {
+                pm.fill_path(&lp, &bg, FillRule::Winding, Transform::identity(), None);
+            });
+        }
+        draw_text_centered_y(img, &fitted, lx + lp_x, ly + badge_h * 0.5, font_sz, [245, 248, 255], opacity);
+    }
 }
 
 fn draw_chapter_bar(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64, scale_ui: f32) {
@@ -1542,5 +1922,65 @@ fn paint_on_image<F: FnOnce(&mut Pixmap)>(img: &mut RgbaImage, draw: F) {
             d[2] = (s[2] as u32 + (d[2] as u32 * inv + 127) / 255).min(255) as u8;
             d[3] = 255;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caption_wraps_long_text_into_balanced_lines_within_budget() {
+        let long = "Houdini 22 Procedural SOP Hard-Surface Model + KineFX Biharmonic Rig & High-Detail Vellum Cloth Cape Simulation";
+        let max_w = 520.0;
+        let (font_sz, lines) = layout_caption_lines(long, 24.0, max_w);
+        assert!(lines.len() >= 2 && lines.len() <= 3, "expected 2-3 lines, got {}", lines.len());
+        assert!(font_sz <= 24.0 && font_sz >= 12.0);
+        for line in &lines {
+            let w = measure_text_width(line, font_sz);
+            assert!(w <= max_w + 1.0, "line '{line}' width {w} exceeded max_w {max_w}");
+        }
+    }
+
+    #[test]
+    fn draw_caption_pill_stays_inside_canvas_for_long_caption() {
+        let mut img = RgbaImage::from_pixel(640, 360, Rgba([40, 44, 52, 255]));
+        let h = draw_caption_pill(
+            &mut img,
+            "Clicking Vellum Bend Stiffness updates the live 3D cape simulation immediately across all cloth substeps",
+            340.0,
+            22.0,
+            32.0,
+            1.0,
+        );
+        assert!(h > 30.0 && h < 160.0);
+    }
+
+    #[test]
+    fn draw_inset_composites_live_pip_crop_onto_canvas() {
+        let mut src = RgbaImage::from_pixel(640, 360, Rgba([20, 20, 20, 255]));
+        for y in 0..180 {
+            for x in 0..320 {
+                src.put_pixel(x, y, Rgba([30, 180, 240, 255]));
+            }
+        }
+        let mut out = RgbaImage::from_pixel(640, 360, Rgba([15, 18, 24, 255]));
+        let inset = crate::screenplay::Inset {
+            start_ms: 0,
+            end_ms: 2000,
+            source_rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 320.0,
+                height: 180.0,
+            },
+            position: crate::screenplay::WatermarkPosition::BottomLeft,
+            width_ratio: 0.35,
+            label: Some("3D Viewport · Live".to_string()),
+        };
+        draw_inset(&mut out, &src, &inset, [74, 143, 255], 1.0, 1.0, false, false);
+        // Verify bottom-left PiP region now contains cyan pixels from src
+        let px = out.get_pixel(80, 220).0;
+        assert!(px[2] > 150 && px[1] > 120, "expected cyan PiP pixel, got {:?}", px);
     }
 }

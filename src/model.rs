@@ -8,8 +8,8 @@ use crate::media::VideoInfo;
 use crate::scaling::{fitted_region, Crop};
 use crate::screenplay::{
     parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, Chapter,
-    ChapterBarPosition, Cover, Event, Overlay, Platform, Point, Rect, RedactionStyle, Screenplay,
-    TypingDisplay, Watermark, WatermarkPosition, MAX_ZOOM,
+    ChapterBarPosition, Cover, Event, Inset, Overlay, Platform, Point, Rect, RedactionStyle,
+    Screenplay, TypingDisplay, Watermark, WatermarkPosition, MAX_ZOOM,
 };
 
 /// Dedicated non-overlapping strip height reserved for `edit.chapters` so the
@@ -144,6 +144,7 @@ pub struct CompiledStory {
     pub chapters: Vec<Chapter>,
     pub highlights: Vec<Overlay>,
     pub redactions: Vec<Overlay>,
+    pub insets: Vec<Inset>,
     pub pointer_events: Vec<MappedPointerEvent>,
     pub input_events: Vec<MappedInputEvent>,
     pub fast_forward: Vec<FastForwardInterval>,
@@ -560,6 +561,32 @@ impl CompiledStory {
             None => None,
         };
 
+        for (i, inset) in screenplay.edit.insets.iter().enumerate() {
+            if inset.start_ms < 0
+                || inset.end_ms <= inset.start_ms
+                || inset.end_ms as f64 > story_duration_ms + 1.0
+            {
+                bail!("edit.insets[{i}]: invalid time range");
+            }
+            if !inset.width_ratio.is_finite() || !(0.15..=0.50).contains(&inset.width_ratio) {
+                bail!("edit.insets[{i}].width_ratio must be in 0.15..=0.50");
+            }
+            let r = inset.source_rect;
+            if !r.x.is_finite()
+                || !r.y.is_finite()
+                || !r.width.is_finite()
+                || !r.height.is_finite()
+                || r.x < 0.0
+                || r.y < 0.0
+                || r.width <= 0.0
+                || r.height <= 0.0
+                || r.x + r.width > src_w as f64 + 0.5
+                || r.y + r.height > src_h as f64 + 0.5
+            {
+                bail!("edit.insets[{i}].source_rect must fit inside the recording");
+            }
+        }
+
         Ok(Self {
             graphics,
             watermark,
@@ -583,6 +610,7 @@ impl CompiledStory {
             chapters: screenplay.edit.chapters.clone(),
             highlights: screenplay.edit.highlights.clone(),
             redactions: screenplay.edit.redactions.clone(),
+            insets: screenplay.edit.insets.clone(),
             pointer_events,
             input_events,
             fast_forward,

@@ -8,18 +8,18 @@
 
 ## Tool Capability Showcase — Produced with StageCut
 
-Both showcase videos below were **recorded, annotated, and rendered end-to-end with StageCut (`stagecut`)** on a real multi-DCC character production pipeline:
+All three showcase videos below were **recorded, annotated, and rendered end-to-end with StageCut (`stagecut`)** on a real cross-DCC character production pipeline (Maya · Blender 5.1 · Houdini 22):
 
-| Maya 8-Chapter Part-by-Part Rig Showcase | Blender 5.1 Rigify 6-Chapter Showcase |
-| :---: | :---: |
-| [![Voxy Maya Rig Showcase](assets/showcase/voxy-rig-capability-demo-thumb.png)](assets/showcase/voxy-rig-capability-demo.mp4) | [![Voxy Blender Rigify Showcase](assets/showcase/voxy-blender-capability-demo-thumb.png)](assets/showcase/voxy-blender-capability-demo.mp4) |
-| [**▶ Watch Maya Rig MP4 (1280×720, 30 fps, 24 s)**](assets/showcase/voxy-rig-capability-demo.mp4) | [**▶ Watch Blender Rigify MP4 (1280×720, 30 fps, 11 s)**](assets/showcase/voxy-blender-capability-demo.mp4) |
+| Maya 8-Chapter Part-by-Part Rig | Blender 5.1 Rigify 6-Chapter | Houdini 22 KineFX + Vellum GUI (PiP) |
+| :---: | :---: | :---: |
+| [![Voxy Maya Rig Showcase](assets/showcase/voxy-rig-capability-demo-thumb.png)](assets/showcase/voxy-rig-capability-demo.mp4) | [![Voxy Blender Rigify Showcase](assets/showcase/voxy-blender-capability-demo-thumb.png)](assets/showcase/voxy-blender-capability-demo.mp4) | [![Voxy Houdini 22 KineFX & Vellum Showcase](assets/showcase/voxy-houdini22-capability-demo-thumb.png)](assets/showcase/voxy-houdini22-capability-demo.mp4) |
+| [**▶ Watch Maya Rig MP4 (30 fps, 24 s)**](assets/showcase/voxy-rig-capability-demo.mp4) | [**▶ Watch Blender Rigify MP4 (30 fps, 11 s)**](assets/showcase/voxy-blender-capability-demo.mp4) | [**▶ Watch Houdini 22 GUI MP4 (30 fps, 6 s)**](assets/showcase/voxy-houdini22-capability-demo.mp4) |
 
 Pipeline & StageCut features demonstrated:
 
 1. **Modeling (`dcc-mcp-blender` + `dcc-mcp/artwork`)**: **Voxy Classic** and **Voxy Fold** were modeled in Blender 5.1 using `dcc-mcp-blender` from [`dcc-mcp/artwork`](https://github.com/dcc-mcp/artwork) and exported as clean rig-free meshes (`Y=0` / `Z=0`, zero history).
-2. **Cross-DCC 5-Stage Rigging (`dcc-mcp-maya` & Blender Rigify)**: Rigged in Maya 2022 (`dcc-mcp-maya` 5-stage pipeline with zero `nonLinear` deformers, 6 Display Layers, and 5 Selection Sets) and Blender 5.1 (`rigify_generate()` modular metarig with 52 control bones and 11 zero-retargeting `DEF-*` deform bones).
-3. **Finishing with StageCut (`stagecut`)**: Rendered at **30 fps** (default) with StageCut's opt-in non-overlapping top segmented chapter header strip (`edit.chapters`, pixel-aligned outside the software frame so menus and player bottom seek bars are never occluded), auto-clamped labeled highlights, subtle frosted-glass privacy blur (`redaction_style: "frosted"`), optional corner logo/text watermarks (`edit.watermark`), and smooth camera moves.
+2. **Cross-DCC 5-Stage Rigging & Vellum Cloth (`dcc-mcp-maya`, Blender Rigify, Houdini 22 KineFX + Vellum)**: Rigged in Maya 2022 (`dcc-mcp-maya` 5-stage pipeline with zero `nonLinear` deformers, 6 Display Layers, and 5 Selection Sets), Blender 5.1 (`rigify_generate()` modular metarig with 52 control bones and 11 zero-retargeting `DEF-*` deform bones), and Houdini 22.0 (`kinefx::jointcapturebiharmonic` + rigid limb weights + facial blink/wave expressions + `5.2 mm` uniform-remesh Vellum Cloth cape with proxy collider).
+3. **Finishing with StageCut (`stagecut`)**: Rendered at **30 fps** (default) with **broadcast-standard balanced multi-line auto-wrapping captions** (84% title-safe width, CJK/English word-aware, adaptive font-size stepping), **smooth zoom-to-center + linked live Picture-in-Picture insets (`edit.insets`)** so viewers see both focused parameter/node changes and live 3D viewport reactions simultaneously, opt-in non-overlapping top segmented chapter header strip (`edit.chapters`), auto-clamped labeled highlights, subtle frosted-glass privacy blur (`redaction_style: "frosted"`), and optional corner logo/text watermarks (`edit.watermark`).
 
 <details>
 <summary><strong>Prompt used to generate this showcase video</strong></summary>
@@ -49,7 +49,7 @@ Then record and render a part-by-part rig capability showcase with StageCut:
 
 - **Declarative JSON Screenplays (`stagecut render`, `stagecut frame`, `stagecut schema`)**:
   - Multi-clip trimming, speed ramps (`speed > 1` with fast-forward badge), cover frame selection, and optional source audio trimming.
-  - Smooth Catmull-Rom bicubic zoom/pan camera curves, cubic-bezier cursor animation with original geometric dart pointer and click rings, highlight callouts, privacy blur/mask rects, OS-aware keyboard shortcut pills, and bottom captions.
+  - Smooth Catmull-Rom bicubic zoom/pan camera curves, **linked live Picture-in-Picture insets (`edit.insets`)** mirroring a secondary live region (e.g. 3D viewport while zoomed into parameters), cubic-bezier cursor animation with original geometric dart pointer and click rings, highlight callouts, frosted-glass or solid privacy masks, OS-aware keyboard shortcut pills, and **broadcast-standard balanced multi-line adaptive captions**.
   - Timed image and PNG-sequence graphics, recorded dialogue, Edge TTS or local Piper, and multilingual UTF-8 subtitle sidecars.
 - **Native Screen / Window Capture & CDP Browser Capture (`stagecut record`, `stagecut screenshot`, `stagecut encode-capture`)**:
   - Windows (DPI-aware Win32 + GDI), Linux (X11 `x11rb` with `_NET_WM_NAME` + root coordinate translation), and macOS (CoreGraphics + Screen Recording permission flow).
