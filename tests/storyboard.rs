@@ -67,6 +67,21 @@ fn arrowhead_not_tail_is_target_in_either_direction() {
 }
 
 #[test]
+fn arrow_at_the_edge_keeps_its_tip_centered() {
+    let mut img = RgbaImage::new(160, 90);
+    let red = Rgba([255, 0, 0, 255]);
+    for x in 0..90 {
+        img[(x, 40)] = red;
+    }
+    for offset in 0..12 {
+        img[(offset, 40 + offset)] = red;
+        img[(offset, 40 - offset)] = red;
+    }
+    let aim = board(&img, json!({"kind":"arrow"})).unwrap();
+    assert_eq!(aim["shots"][0]["center"]["x"], 1.0);
+}
+
+#[test]
 fn inconsistent_references_and_impossible_focus_fail_closed() {
     assert!(board(&RgbaImage::new(100, 100), json!({"kind":"arrow"})).is_err());
     let dir = tempdir().unwrap();
@@ -104,4 +119,11 @@ fn apply_preserves_input_and_compiles_camera_without_overwriting() {
     assert_eq!(out.edit.highlights.len(), 1);
     assert_eq!(out.recording.events.len(), 1);
     assert!(process(&board, Some((&sp, &output))).is_err());
+    let mut cropped: Value = serde_json::from_slice(&fs::read(&sp).unwrap()).unwrap();
+    cropped["edit"]["crop"] = json!({"x":0,"y":0,"width":160,"height":90});
+    fs::write(&sp, cropped.to_string()).unwrap();
+    let invalid = dir.path().join("outside.json");
+    let err = process(&board, Some((&sp, &invalid))).unwrap_err();
+    assert!(err.to_string().contains("outside edit.crop"));
+    assert!(!invalid.exists());
 }

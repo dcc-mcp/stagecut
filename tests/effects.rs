@@ -319,6 +319,42 @@ fn hand_pulses_twice_and_key_holds_follow_the_edited_timeline() {
 }
 
 #[test]
+fn redaction_restoration_respects_the_rounded_window() {
+    let mut data = script();
+    data["edit"]["backdrop"] = json!({
+        "source":{"kind":"solid","color":"#113355"},"padding":0,"radius":32,"shadow":0
+    });
+    data["edit"]["redactions"] = json!([{
+        "start_ms":0,"end_ms":1000,"style":"solid_black",
+        "rect":{"x":0,"y":0,"width":64,"height":64}
+    }]);
+    let s = story(data);
+    let frame = Compositor::new(&s).compose_frame(&s, &stripes(), 300.0);
+    assert_eq!(frame[(0, 0)], Rgba([17, 51, 85, 255]));
+    assert_eq!(frame[(10, 10)], Rgba([0, 0, 0, 255]));
+}
+
+#[test]
+fn cuts_take_the_incoming_frame_and_keep_precise_key_intervals() {
+    let mut data = script();
+    data["edit"]["clips"] = json!([
+        {"start_ms":0,"end_ms":300,"speed":3},
+        {"start_ms":600,"end_ms":900}
+    ]);
+    data["recording"]["platform"] = json!("windows");
+    data["recording"]["events"] = json!([
+        {"type":"shortcut","source_ms":2,"key":"W","duration_ms":1},
+        {"type":"shortcut","source_ms":900,"key":"D"}
+    ]);
+    let s = story(data);
+    assert_eq!(s.story_to_source_ms(100.0), 600.0);
+    assert_eq!(s.story_to_source_ms(400.0), 900.0);
+    assert_eq!(s.input_events[0].start_ms, 2.0 / 3.0);
+    assert_eq!(s.input_events[0].release_ms, Some(1.0));
+    assert_eq!(s.input_events[1].at_ms, 400);
+}
+
+#[test]
 fn invalid_effects_fail_at_compile_time() {
     let rect = json!({"x":1,"y":1,"width":20,"height":20});
     for bad in [

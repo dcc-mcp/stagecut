@@ -99,13 +99,13 @@ pub(super) fn marker(
 
 pub(super) fn badge_end(ev: &MappedInputEvent) -> f64 {
     ev.release_ms
-        .map_or(ev.at_ms as f64 + INPUT_BADGE_DURATION_MS, |end| end + 320.0)
+        .map_or(ev.start_ms + INPUT_BADGE_DURATION_MS, |end| end + 320.0)
 }
 
 pub(super) fn keycaps(img: &mut RgbaImage, story: &CompiledStory, now: f64, y: f32, scale: f32) {
     let mut keys: Vec<(&str, f64, f64)> = Vec::new();
     for ev in story.input_events.iter().rev() {
-        let start = ev.at_ms as f64;
+        let start = ev.start_ms;
         let end = badge_end(ev);
         if start > now || end <= now {
             continue;

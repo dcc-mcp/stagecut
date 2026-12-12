@@ -97,6 +97,9 @@ impl MappedPointerEvent {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MappedInputEvent {
+    /// Preserve sub-millisecond clip positions while reporting rounded at_ms.
+    #[serde(skip)]
+    pub start_ms: f64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -555,22 +558,29 @@ impl CompiledStory {
                     if *duration_ms == Some(0) {
                         bail!("Shortcut duration_ms must be positive");
                     }
-                    // Intersect held keys with each retained clip, including cuts mid-press.
-                    for clip in &clips {
-                        let start = ms.max(clip.source_start_ms);
-                        let end = ms.saturating_add(i64::from(duration_ms.unwrap_or(1))).min(clip.source_end_ms);
-                        if start >= end {
-                            continue;
-                        }
-                        let map = |t| clip.story_start_ms + (t - clip.source_start_ms) as f64 / clip.speed;
+                    let mut press = |source_ms, start_ms: f64, release_ms| {
                         input_events.push(MappedInputEvent {
                             keys: keys.clone(),
-                            release_ms: duration_ms.map(|_| map(end)),
+                            start_ms,
+                            release_ms,
                             action: "press_key".to_string(),
-                            at_ms: map(start).round() as i64,
+                            at_ms: start_ms.round() as i64,
                             label: label.clone(),
-                            source_ms: start,
+                            source_ms,
                         });
+                    };
+                    if let Some(duration) = duration_ms {
+                        // Split held intervals at cuts. A tap can also land on the final endpoint.
+                        for clip in &clips {
+                            let start = ms.max(clip.source_start_ms);
+                            let end = ms.saturating_add(i64::from(*duration)).min(clip.source_end_ms);
+                            if start < end {
+                                let map = |t| clip.story_start_ms + (t - clip.source_start_ms) as f64 / clip.speed;
+                                press(start, map(start), Some(map(end)));
+                            }
+                        }
+                    } else if let Some(at) = map_source_to_story(&clips, ms) {
+                        press(ms, at, None);
                     }
                 }
                 Event::Typing { display, .. } => {
@@ -596,6 +606,7 @@ impl CompiledStory {
                     if let Some(at_ms) = map_source_to_story(&clips, ms) {
                         input_events.push(MappedInputEvent {
                             keys: Vec::new(),
+                            start_ms: at_ms,
                             release_ms: None,
                             action: "type_text".to_string(),
                             at_ms: at_ms.round() as i64,
@@ -607,7 +618,7 @@ impl CompiledStory {
             }
         }
 
-        input_events.sort_by_key(|ev| ev.at_ms);
+        input_events.sort_by(|a, b| a.start_ms.total_cmp(&b.start_ms));
         if pointer_events.is_empty() && screenplay.edit.spotlights.iter().any(|s| s.follow_cursor) {
             bail!("edit.spotlights: follow_cursor requires a pointer event in the edited clips");
         }
@@ -713,7 +724,7 @@ impl CompiledStory {
     pub fn story_to_source_ms(&self, story_ms: f64) -> f64 {
         let t = story_ms.clamp(0.0, self.story_duration_ms);
         for c in &self.clips {
-            if t <= c.story_end_ms || std::ptr::eq(c, self.clips.last().unwrap()) {
+            if t < c.story_end_ms {
                 let local = (t - c.story_start_ms).max(0.0);
                 let src = c.source_start_ms as f64 + local * c.speed;
                 return src.min(c.source_end_ms as f64);
