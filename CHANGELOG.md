@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.6.0](https://github.com/dcc-mcp/stagecut/compare/v0.5.0...v0.6.0) (2026-12-12)
+
+
+### Features
+
+* **compositor:** add balanced multi-line captions, live PiP insets, and Houdini 22 GUI showcase ([cac7755](https://github.com/dcc-mcp/stagecut/commit/cac7755c5135252f9683f484ded3943966876e0b))
+* **compositor:** balanced multi-line captions, live PiP insets (edit.insets), and Houdini 22 GUI showcase ([487de9d](https://github.com/dcc-mcp/stagecut/commit/487de9d0b5e203a295abdd81e43cb491db411980))
+
+
+### Bug Fixes
+
+* **compositor:** avoid fast-forward pill overlap in top-right watermark ([a1be416](https://github.com/dcc-mcp/stagecut/commit/a1be4167b93fd614393fd3f2586649b1855d61ed))
+* **compositor:** harden watermark layout on small and wide canvases ([d66d2b4](https://github.com/dcc-mcp/stagecut/commit/d66d2b4b16473230292b268202f94f8b75f864f6))
+* **compositor:** keep top-right watermark clear of bottom chapter bar ([66cfc29](https://github.com/dcc-mcp/stagecut/commit/66cfc2915e2a5ab5e90e39d57e33f09e60c01360))
+* **compositor:** prevent inset panic and caption overlap on small canvases ([54c980e](https://github.com/dcc-mcp/stagecut/commit/54c980e544f2790e9e2ec7c9eb1f291673453dd9))
+
 ## [0.5.0](https://github.com/dcc-mcp/stagecut/compare/v0.4.0...v0.5.0) (2026-12-11)
 
 
