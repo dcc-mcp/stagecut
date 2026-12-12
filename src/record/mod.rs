@@ -67,6 +67,7 @@ pub struct RecordRequest {
     pub screen: Option<String>,
     pub window: Option<String>,
     pub system_audio: bool,
+    pub show_keys: bool,
     pub output: Option<PathBuf>,
     pub fps: Option<u32>,
     pub duration_ms: Option<u64>,
@@ -104,6 +105,8 @@ pub struct RecordReport {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RecordRecordingMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<crate::screenplay::Platform>,
     pub dimensions: Dimensions,
     pub events: Vec<serde_json::Value>,
     pub path: String,
@@ -185,6 +188,9 @@ pub fn run_screenshot(req: &ScreenshotRequest) -> Result<ScreenshotReport> {
 }
 
 pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
+    if req.show_keys && (!cfg!(windows) || req.window.is_none()) {
+        bail!("--show-keys requires a Windows --window target");
+    }
     if req.list {
         let listing = list_sources(req.request_permission)?;
         return Ok(serde_json::to_value(listing)?);
@@ -238,10 +244,12 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
     }
 
     let mut session = start_capture_session(&source, cursor, fps, req.system_audio)?;
+    #[cfg(windows)]
+    let mut keys = req.show_keys.then(windows::TutorialKeys::default);
 
     // Wait for first frame up to 15 seconds.
     let wait_start = Instant::now();
-    let first_img = loop {
+    let first_img = {
         if interrupted.load(Ordering::SeqCst) {
             bail!("Capture ended before its first frame");
         }
@@ -249,7 +257,7 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
             bail!("No capture frame within 15 seconds");
         }
         match session.next_frame()? {
-            CapturedFrame::Image(img) => break img,
+            CapturedFrame::Image(img) => img,
             CapturedFrame::SourceEnded => bail!("Capture ended before its first frame"),
         }
     };
@@ -274,6 +282,10 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
     let max_duration = req.duration_ms.map(Duration::from_millis);
 
     let first_even = crop_to_even(&first_img, enc_w, enc_h);
+    #[cfg(windows)]
+    if let Some(keys) = &mut keys {
+        keys.sample(&source, 0)?;
+    }
     encoder.encode_rgba(&first_even, 0)?;
 
     let mut encoded_frames: usize = 1;
@@ -320,6 +332,10 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
             }
         };
 
+        #[cfg(windows)]
+        if let Some(keys) = &mut keys {
+            keys.sample(&source, (encoded_frames as u64 * 1000) / u64::from(fps))?;
+        }
         encoder.encode_rgba(&next_even, encoded_frames as i64)?;
         encoded_frames += 1;
     }
@@ -345,14 +361,19 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| output.to_string_lossy().into_owned());
 
+    #[cfg(windows)]
+    let events = keys.map(|k| k.finish(verified.duration_ms.round() as u64)).unwrap_or_default();
+    #[cfg(not(windows))]
+    let events = Vec::new();
     let report = RecordReport {
         recording: RecordRecordingMeta {
+            platform: req.show_keys.then_some(crate::screenplay::Platform::Windows),
             path: rel_name,
             dimensions: Dimensions {
                 width: verified.width,
                 height: verified.height,
             },
-            events: Vec::new(),
+            events,
         },
         capture: RecordCaptureMeta {
             backend: listing.backend,

@@ -88,6 +88,10 @@ enum Command {
         #[arg(long)]
         system_audio: bool,
 
+        /// Include WASD, arrows, Space and Ctrl+F press durations (Windows window only)
+        #[arg(long, requires = "window")]
+        show_keys: bool,
+
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
 
@@ -249,6 +253,7 @@ fn run(cli: Cli) -> Result<()> {
             screen,
             window,
             system_audio,
+            show_keys,
             output,
             fps,
             duration_ms,
@@ -260,6 +265,7 @@ fn run(cli: Cli) -> Result<()> {
                 screen,
                 window,
                 system_audio,
+                show_keys,
                 output,
                 fps,
                 duration_ms,
