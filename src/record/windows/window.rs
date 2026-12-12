@@ -1,7 +1,7 @@
 //! Capture a single HWND through Windows Graphics Capture. Never substitute
 //! desktop pixels when the item, texture, or client geometry cannot be verified.
 use super::{
-    check_focus, current_source_rect, CapturedFrame, CursorMode, PlatformCaptureSession, Source,
+    current_source_rect, CapturedFrame, CursorMode, PlatformCaptureSession, Source, WindowOwner,
 };
 use anyhow::{ensure, Context, Result};
 use image::RgbaImage;
@@ -27,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
 pub(super) struct WindowCapture {
     source: Source,
+    owner: WindowOwner,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     item: GraphicsCaptureItem,
@@ -39,7 +40,7 @@ pub(super) struct WindowCapture {
 
 impl WindowCapture {
     pub fn open(source: Source, cursor: CursorMode) -> Result<Self> {
-        check_focus(&source)?;
+        let owner = WindowOwner::bind(&source)?;
         let hwnd = HWND(source.id.parse::<usize>()? as *mut _);
         ensure!(
             GraphicsCaptureSession::IsSupported()?,
@@ -101,6 +102,7 @@ impl WindowCapture {
         }))?;
         let capture = Self {
             source,
+            owner,
             pool,
             session,
             item,
@@ -188,7 +190,12 @@ impl WindowCapture {
                 let src = unsafe {
                     std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(row * pitch), width)
                 };
-                for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                for (s, d) in src
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0)
+                {
                     d.copy_from_slice(&[s[2], s[1], s[0], 255]);
                 }
             }
@@ -205,14 +212,14 @@ impl PlatformCaptureSession for WindowCapture {
         let Some(region) = current_source_rect(&self.source)? else {
             return Ok(CapturedFrame::SourceEnded);
         };
-        check_focus(&self.source)?;
+        ensure!(self.owner.current(), "Capture window identity changed");
         match self.ready.recv_timeout(Duration::from_millis(12)) {
             Err(RecvTimeoutError::Timeout) => return Ok(CapturedFrame::Pending),
             Err(RecvTimeoutError::Disconnected) => return Ok(CapturedFrame::SourceEnded),
             Ok(()) => {}
         }
         let img = self.read(region)?;
-        check_focus(&self.source)?;
+        ensure!(self.owner.current(), "Capture window identity changed");
         ensure!(
             current_source_rect(&self.source)? == Some(region),
             "Window moved during capture"

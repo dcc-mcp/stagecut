@@ -102,7 +102,7 @@ Set `edit.style.cursor_style` to `arrow` (default), `hand`, or `auto` to switch 
 ]
 ```
 
-Omit `duration_ms` for a tap. Held intervals use recording time and follow trims and playback speed. On Windows, `stagecut record --window WINDOW_ID --show-keys --duration-ms 10000 -o ./raw.mp4` samples W/A/S/D, arrows, Space and Ctrl+F during capture. Copy the resulting sidecar's `recording` object into the screenplay. Sampling runs independently of encoding at about 8 ms intervals. Very short taps or scheduling delays may still cause missed presses. The option is off by default. Enable it only during an intended demonstration and stop before entering private text. Windows window capture checks foreground ownership and aborts on focus loss.
+Omit `duration_ms` for a tap. Held intervals use recording time and follow trims and playback speed. On Windows, `stagecut record --window WINDOW_ID --show-keys --duration-ms 10000 -o ./raw.mp4` samples W/A/S/D, arrows, Space and Ctrl+F during capture. Copy the resulting sidecar's `recording` object into the screenplay. Sampling runs independently of encoding at about 8 ms intervals. Very short taps or scheduling delays may still cause missed presses. The option is off by default. Enable it only during an intended demonstration and stop before entering private text. The video continues in the background. Key sampling pauses whenever the target loses focus and ends any active holds. Keys already down when focus returns are ignored until released and pressed again.
 
 ## Redactions and local filters
 

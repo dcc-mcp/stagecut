@@ -104,7 +104,7 @@ stagecut screenshot --window WINDOW_ID -o /abs/path/raw.png --json
 ```
 
 - Record silently unless audio is part of the demonstrated behavior (`--system-audio` on macOS).
-- Prefer a bound window for application walkthroughs. On Windows, `--window` uses Windows Graphics Capture for the selected client area. Bring the host forward, keep it focused and check a sample frame before recording. Use separate evidence for menus hosted in a different window.
+- Prefer a bound window for application walkthroughs. On Windows, `--window` uses Windows Graphics Capture for the selected client area. Capture passively first and verify a sample frame. Leave focus unchanged for browser and native semantic actions that support background delivery. Reserve foreground work for controls that require physical input. Never repeat an action with an uncertain result. Use separate evidence for menus hosted in a different window.
 
 ### Browser recordings and existing capture manifests
 

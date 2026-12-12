@@ -247,7 +247,10 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
     }
 
     #[cfg(windows)]
-    windows::wait_for_focus(&source, &interrupted)?;
+    let key_owner = req
+        .show_keys
+        .then(|| windows::WindowOwner::bind(&source))
+        .transpose()?;
     let mut session = start_capture_session(&source, cursor, fps, req.system_audio)?;
 
     // Wait for first frame up to 15 seconds.
@@ -285,9 +288,7 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
     let mut last_frame = crop_to_even(first_img, enc_w, enc_h);
     let rec_start = Instant::now();
     #[cfg(windows)]
-    let keys = req
-        .show_keys
-        .then(|| windows::KeySampler::start(source.clone(), rec_start));
+    let keys = key_owner.map(|owner| windows::KeySampler::start(owner, rec_start));
     let mut points = vec![0i64];
     encoder.encode_rgba(&last_frame, 0)?;
 
