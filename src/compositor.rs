@@ -288,11 +288,11 @@ impl Compositor {
         }
 
         let active_input = story.input_events.iter().rev().find(|ev| {
-            let start = ev.at_ms as f64;
+            let start = ev.start_ms;
             story_ms >= start && story_ms < feedback::badge_end(ev)
         });
         if let Some(ev) = active_input {
-            let start = ev.at_ms as f64;
+            let start = ev.start_ms;
             let opacity = interval_fade(story_ms, start, feedback::badge_end(ev));
             let pill_h = 44.0 * scale_ui;
             let font_sz = 21.0 * scale_ui;
@@ -324,7 +324,19 @@ impl Compositor {
         // 6. Restore opaque masks over annotations, without drawing outside the camera view.
         // Source filters are already baked in. Repeating them would also blur the captions.
         let region = story.output_region;
-        for mask in active_masks(story, story_ms).filter(|m| m.style.opaque()) {
+        let mut opaque = active_masks(story, story_ms).filter(|m| m.style.opaque()).peekable();
+        let mut corners = Vec::new();
+        if opaque.peek().is_some() {
+            if let Some(bg) = &story.backdrop {
+                // These pixels already contain masked content composited with the
+                // wallpaper. Painting an opaque box here would square off the frame.
+                bg.for_each_corner(region, |x, y, _| {
+                    let at = (region.x + x, region.y + y);
+                    corners.push((at, out[at]));
+                });
+            }
+        }
+        for mask in opaque {
             let r = mask.rect;
             let [x, y, w, h] = view.map_rect(r.x, r.y, r.width, r.height);
             let left = x.max(region.x as f64);
@@ -335,6 +347,10 @@ impl Compositor {
                 let rect = Rect { x: left, y: top, width: right - left, height: bottom - top };
                 apply_redaction(&mut out, rect, mask.style);
             }
+        }
+
+        for (at, pixel) in corners {
+            out[at] = pixel;
         }
 
         // 7. Draw top-right fast-forward indicator pill if active.

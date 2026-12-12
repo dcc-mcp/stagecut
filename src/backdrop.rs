@@ -122,6 +122,29 @@ impl CompiledBackdrop {
         }
     }
 
+    /// Iterate just the four corner tiles, in content-local coordinates.
+    pub fn for_each_corner(&self, region: Crop, mut visit: impl FnMut(u32, u32, f32)) {
+        let (w, h) = (region.width, region.height);
+        let radius = self.radius.min(w.min(h) as f32 * 0.5);
+        for y in 0..radius.ceil() as u32 {
+            for x in 0..radius.ceil() as u32 {
+                let d =
+                    ((radius - x as f32 - 0.5).powi(2) + (radius - y as f32 - 0.5).powi(2)).sqrt();
+                let coverage = (radius - d + 0.5).clamp(0.0, 1.0);
+                for (ix, iy) in [
+                    (x, y),
+                    (w - 1 - x, y),
+                    (x, h - 1 - y),
+                    (w - 1 - x, h - 1 - y),
+                ] {
+                    if coverage < 1.0 {
+                        visit(ix, iy, coverage);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn composite(
         &self,
         cached: Option<&RgbaImage>,
@@ -146,28 +169,13 @@ impl CompiledBackdrop {
         };
 
         // Only corner pixels need alpha blending. Copy the rest at full precision.
-        let (w, h) = content.dimensions();
-        let radius = self.radius.min(w.min(h) as f32 * 0.5);
-        for y in 0..radius.ceil() as u32 {
-            for x in 0..radius.ceil() as u32 {
-                let d =
-                    ((radius - x as f32 - 0.5).powi(2) + (radius - y as f32 - 0.5).powi(2)).sqrt();
-                let coverage = (radius - d + 0.5).clamp(0.0, 1.0);
-                for (ix, iy) in [
-                    (x, y),
-                    (w - 1 - x, y),
-                    (x, h - 1 - y),
-                    (w - 1 - x, h - 1 - y),
-                ] {
-                    let bg = canvas[(region.x + ix, region.y + iy)];
-                    let fg = &mut content[(ix, iy)];
-                    for c in 0..3 {
-                        fg[c] =
-                            (bg[c] as f32 + (fg[c] as f32 - bg[c] as f32) * coverage).round() as u8;
-                    }
-                }
+        self.for_each_corner(region, |ix, iy, coverage| {
+            let bg = canvas[(region.x + ix, region.y + iy)];
+            let fg = &mut content[(ix, iy)];
+            for c in 0..3 {
+                fg[c] = (bg[c] as f32 + (fg[c] as f32 - bg[c] as f32) * coverage).round() as u8;
             }
-        }
+        });
         imageops::replace(&mut canvas, &content, region.x.into(), region.y.into());
         canvas
     }

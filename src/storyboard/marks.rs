@@ -77,13 +77,15 @@ pub(super) fn locate(img: &RgbaImage, color: Option<[u8; 3]>, arrow: bool) -> Re
             });
         } else if arrow && !is_box {
             let Some((x, y)) = tip(&points) else { continue };
-            let l = x.saturating_sub(22);
-            let t = y.saturating_sub(16);
+            // Reference coordinates describe pixel edges. Clip symmetrically
+            // around the tip pixel center, even in the first or last column.
+            let dx = 22.min(x).min(w - 1 - x);
+            let dy = 16.min(y).min(h - 1 - y);
             found.push(Rect {
-                x: l as f64,
-                y: t as f64,
-                width: ((x + 23).min(w) - l) as f64,
-                height: ((y + 17).min(h) - t) as f64,
+                x: (x - dx) as f64,
+                y: (y - dy) as f64,
+                width: (2 * dx + 1) as f64,
+                height: (2 * dy + 1) as f64,
             });
         }
     }

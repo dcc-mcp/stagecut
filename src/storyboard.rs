@@ -246,7 +246,15 @@ pub fn process(board_path: &Path, apply: Option<(&Path, &Path)>) -> Result<serde
                 zoom: 1.0,
             });
         }
-        for a in &aims {
+        for (i, a) in aims.iter().enumerate() {
+            let r = a.target;
+            ensure!(
+                r.x < (crop.x + crop.width) as f64
+                    && r.x + r.width > crop.x as f64
+                    && r.y < (crop.y + crop.height) as f64
+                    && r.y + r.height > crop.y as f64,
+                "shots[{i}] target is outside edit.crop"
+            );
             sp.edit.highlights.push(Overlay {
                 start_ms: a.start_ms,
                 end_ms: a.end_ms,
