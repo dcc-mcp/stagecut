@@ -1,4 +1,5 @@
 mod cua;
+mod update;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -50,6 +51,18 @@ enum Command {
     },
 
     Doctor,
+
+    /// Check for a release, manage update policy, or install the verified runtime and Skills
+    Update {
+        #[command(subcommand)]
+        action: Option<UpdateAction>,
+        /// Check for the latest published version
+        #[arg(long, conflicts_with = "apply")]
+        check: bool,
+        /// Authorize download and replacement of the runtime and official Skills
+        #[arg(long)]
+        apply: bool,
+    },
 
     /// Check or start the shared project-owned DCC-CUA runtime
     EnsureCua {
@@ -181,6 +194,30 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum UpdateAction {
+    /// Read or update the StageCut automatic update policy
+    Policy {
+        #[command(subcommand)]
+        action: Option<PolicyAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PolicyAction {
+    /// Show the persisted update policy (default)
+    Show,
+    /// Set the update policy (`ask`, `auto`, or `off`)
+    Set {
+        /// Policy mode (`ask` default, `auto` same-major with `--yes`, or `off`)
+        #[arg(value_enum)]
+        policy: update::UpdatePolicy,
+        /// Confirm opting into automatic same-major updates
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
 #[derive(Serialize)]
 struct DoctorReport {
     ffmpeg_configuration: String,
@@ -190,6 +227,8 @@ struct DoctorReport {
     system_fonts_required: bool,
     version: &'static str,
     video_formats: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    update: Option<update::Status>,
 }
 
 fn emit_json<T: Serialize>(value: &T, compact: bool) -> Result<()> {
@@ -218,7 +257,7 @@ fn load_and_compile(screenplay_path: &PathBuf) -> Result<CompiledStory> {
     CompiledStory::compile(&sp, screenplay_path, &info)
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
     let compact = cli.json;
     match cli.command {
         Command::Storyboard { board, screenplay, output } => {
@@ -231,6 +270,30 @@ fn run(cli: Cli) -> Result<()> {
             let schema = screenplay_schema();
             emit_json(&schema, compact)?;
         }
+        Command::Update {
+            action,
+            check,
+            apply,
+        } => match action {
+            Some(UpdateAction::Policy { action }) => {
+                if check || apply {
+                    bail!("--check and --apply cannot be combined with `update policy`");
+                }
+                match action.unwrap_or(PolicyAction::Show) {
+                    PolicyAction::Show => emit_json(&update::policy::show()?, compact)?,
+                    PolicyAction::Set { policy, yes } => {
+                        emit_json(&update::policy::set(policy, yes)?, compact)?;
+                    }
+                }
+            }
+            None => {
+                if apply {
+                    emit_json(&update::apply()?, compact)?;
+                } else {
+                    emit_json(&update::check()?, compact)?;
+                }
+            }
+        },
         Command::Doctor => {
             let ff = Ffmpeg::get()?;
             let report = DoctorReport {
@@ -241,6 +304,7 @@ fn run(cli: Cli) -> Result<()> {
                 system_fonts_required: false,
                 version: env!("CARGO_PKG_VERSION"),
                 video_formats: available_video_formats()?,
+                update: cached_update.cloned(),
             };
             emit_json(&report, compact)?;
         }
@@ -350,6 +414,9 @@ fn run(cli: Cli) -> Result<()> {
 
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().collect();
+    if update::handle_worker(&raw_args[1..]) {
+        return ExitCode::SUCCESS;
+    }
     let wants_json = raw_args.iter().any(|a| a == "--json");
 
     let cli = match Cli::try_parse() {
@@ -373,8 +440,21 @@ fn main() -> ExitCode {
     };
 
     let json_err = cli.json;
-    match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+    let cached_update = if matches!(&cli.command, Command::Update { .. }) {
+        None
+    } else {
+        update::cached_status()
+    };
+    if !json_err {
+        update::report_notice(cached_update.as_ref(), false);
+    }
+    match run(cli, cached_update.as_ref()) {
+        Ok(()) => {
+            if json_err {
+                update::report_notice(cached_update.as_ref(), true);
+            }
+            ExitCode::SUCCESS
+        }
         Err(err) => {
             let msg = format!("{err:#}");
             if json_err {
@@ -387,5 +467,72 @@ fn main() -> ExitCode {
             }
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_update_and_policy_commands() {
+        let cli = Cli::try_parse_from(["stagecut", "update", "--check", "--json"]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(
+            cli.command,
+            Command::Update {
+                action: None,
+                check: true,
+                apply: false
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["stagecut", "update", "--apply"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Update {
+                action: None,
+                check: false,
+                apply: true
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["stagecut", "update", "policy"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Update {
+                action: Some(UpdateAction::Policy { action: None }),
+                ..
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["stagecut", "update", "policy", "show"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Update {
+                action: Some(UpdateAction::Policy {
+                    action: Some(PolicyAction::Show)
+                }),
+                ..
+            }
+        ));
+
+        let cli =
+            Cli::try_parse_from(["stagecut", "update", "policy", "set", "auto", "--yes"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Update {
+                action: Some(UpdateAction::Policy {
+                    action: Some(PolicyAction::Set {
+                        policy: update::UpdatePolicy::Auto,
+                        yes: true
+                    })
+                }),
+                ..
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["stagecut", "update", "policy", "set", "auto"]).unwrap();
+        assert!(run(cli, None).is_err());
     }
 }
