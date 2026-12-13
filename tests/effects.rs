@@ -379,3 +379,173 @@ fn invalid_effects_fail_at_compile_time() {
         assert!(compile(data, Path::new("sp.json")).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn caption_auto_moves_to_top_when_spotlight_covers_bottom() {
+    let mut data = script();
+    data["render"] = json!({"width": 640, "height": 360});
+    data["edit"]["captions"] = json!([
+        {"start_ms": 0, "end_ms": 1000, "text": "Bottom focus panel stays clear"}
+    ]);
+    // Spotlight covers bottom center where a bottom caption would sit
+    data["edit"]["spotlights"] = json!([
+        {"start_ms": 0, "end_ms": 1000, "rect": {"x": 60, "y": 130, "width": 200, "height": 45}, "dim": 0.35}
+    ]);
+    let s = story(data);
+    let src = RgbaImage::from_pixel(320, 180, Rgba([22, 26, 36, 255]));
+    let frame = Compositor::new(&s).compose_frame(&s, &src, 500.0);
+
+    // Top band should contain the bright caption pill pixels; bottom band stays dark/clear of caption pill
+    let mut top_bright: usize = 0;
+    for y in 6..50 {
+        for x in 220..420 {
+            if frame.get_pixel(x, y).0[0] > 180 {
+                top_bright += 1;
+            }
+        }
+    }
+    let mut bottom_bright: usize = 0;
+    for y in 305..354 {
+        for x in 220..420 {
+            if frame.get_pixel(x, y).0[0] > 180 {
+                bottom_bright += 1;
+            }
+        }
+    }
+    assert!(top_bright > 150, "expected caption pill lifted to top band, got {top_bright}");
+    assert!(bottom_bright < 30, "expected bottom band clear of caption, got {bottom_bright}");
+}
+
+#[test]
+fn caption_theme_auto_adapts_contrast_for_dark_and_light_frames() {
+    let mut data = script();
+    data["render"] = json!({"width": 640, "height": 360});
+    data["edit"]["captions"] = json!([
+        {"start_ms": 0, "end_ms": 1000, "text": "Contrast check"}
+    ]);
+    let s = story(data);
+    let c = Compositor::new(&s);
+
+    // Dark UI -> Light frosted pill (very high luminance center pixel away from glyph ink, around pill top padding)
+    let dark_src = RgbaImage::from_pixel(320, 180, Rgba([16, 20, 28, 255]));
+    let dark_out = c.compose_frame(&s, &dark_src, 500.0);
+    let dark_pill_luma = (318..354)
+        .map(|y| dark_out.get_pixel(320, y).0[0] as u32)
+        .max()
+        .unwrap_or(0);
+    assert!(dark_pill_luma > 210, "expected light caption pill on dark UI, max r={dark_pill_luma}");
+
+    // Light UI -> Dark obsidian pill (low luminance fill surrounded by bright source)
+    let light_src = RgbaImage::from_pixel(320, 180, Rgba([242, 240, 236, 255]));
+    let light_out = c.compose_frame(&s, &light_src, 500.0);
+    let light_pill_min = (318..354)
+        .map(|y| light_out.get_pixel(320, y).0[0] as u32)
+        .min()
+        .unwrap_or(255);
+    assert!(light_pill_min < 70, "expected dark obsidian caption pill on light UI, min r={light_pill_min}");
+}
+
+#[test]
+fn caption_font_scales_proportionally_for_small_and_large_canvases() {
+    let small = stagecut::compositor::layout_caption_lines("Compact Canvas Scale Check", 19.5 * 0.5, 240.0);
+    let hd = stagecut::compositor::layout_caption_lines("Compact Canvas Scale Check", 19.5 * 1.0, 960.0);
+    assert!(small.0 < hd.0, "expected small font {} < HD font {}", small.0, hd.0);
+
+    // Style validation accepts valid caption_scale and rejects out-of-range
+    let mut good = script();
+    good["edit"]["style"] = json!({"caption_scale": 0.85, "caption_position": "top", "caption_theme": "light"});
+    assert!(compile(good, Path::new("ok.json")).is_ok());
+
+    let mut bad = script();
+    bad["edit"]["style"] = json!({"caption_scale": 2.5});
+    assert!(compile(bad, Path::new("bad.json")).is_err());
+}
+
+#[test]
+fn camera_uses_smooth_ease_in_out_and_geometric_zoom() {
+    use stagecut::motion::{cubic_bezier_ease_in_out, evaluate_camera};
+    use stagecut::model::CompiledCameraKeyframe;
+
+    assert_eq!(cubic_bezier_ease_in_out(0.0), 0.0);
+    assert_eq!(cubic_bezier_ease_in_out(1.0), 1.0);
+    let early = cubic_bezier_ease_in_out(0.08);
+    let mid = cubic_bezier_ease_in_out(0.5);
+    let late = cubic_bezier_ease_in_out(0.92);
+    // Gentle ease-in at start, progressive midpoint, long silky settle at end
+    assert!(early > 0.0 && early < 0.08, "expected gentle ease-in, got {early}");
+    assert!(mid > 0.45 && mid < 0.85, "expected smooth mid curve, got {mid}");
+    assert!(late > 0.94 && late < 1.0, "expected silky settle, got {late}");
+
+    let kfs = vec![
+        CompiledCameraKeyframe { at_ms: 0, center_norm: [0.5, 0.5], zoom: 1.0, tilt_x: 0.0, tilt_y: 0.0, perspective: 1200.0 },
+        CompiledCameraKeyframe { at_ms: 1000, center_norm: [0.6, 0.7], zoom: 4.0, tilt_x: 0.0, tilt_y: 0.0, perspective: 1200.0 },
+    ];
+    let cam_t0 = evaluate_camera(&kfs, 0.0, false);
+    assert!((cam_t0.zoom - 1.0).abs() < 1e-9);
+    // At eased = u_eased, zoom should equal 4^eased (geometric interpolation)
+    let cam_mid = evaluate_camera(&kfs, 500.0, false);
+    let expected_zoom = 4.0_f64.powf(mid);
+    assert!((cam_mid.zoom - expected_zoom).abs() < 1e-6);
+}
+
+#[test]
+fn blur_and_frosted_redactions_keep_bounds_and_security_invariants() {
+    let mut data = script();
+    data["edit"]["redactions"] = json!([
+        {"start_ms": 0, "end_ms": 1000, "rect": {"x": 20, "y": 20, "width": 80, "height": 50}, "style": "blur", "strength": 14},
+        {"start_ms": 0, "end_ms": 1000, "rect": {"x": 160, "y": 20, "width": 80, "height": 50}, "style": "frosted"}
+    ]);
+    let s = story(data);
+    let c = Compositor::new(&s);
+    let src_a = stripes();
+    let mut src_b = src_a.clone();
+    for y in 20..70 {
+        for x in 160..240 {
+            src_b.put_pixel(x, y, Rgba([250, 10, 10, 255]));
+        }
+    }
+    let out_a = c.compose_frame(&s, &src_a, 500.0);
+    let out_b = c.compose_frame(&s, &src_b, 500.0);
+    // Frosted region remains 100% source-independent
+    for y in 22..68 {
+        for x in 162..238 {
+            assert_eq!(out_a.get_pixel(x, y), out_b.get_pixel(x, y));
+        }
+    }
+    // Pixels outside blur box remain completely untouched
+    assert_eq!(out_a.get_pixel(19, 20), src_a.get_pixel(19, 20));
+    assert_eq!(out_a.get_pixel(100, 20), src_a.get_pixel(100, 20));
+}
+
+#[test]
+fn dense_horizontal_drag_tracks_continuously_without_stop_start_stutter() {
+    use stagecut::motion::CursorTrack;
+
+    let mut data = script();
+    data["recording"]["events"] = json!((0..10)
+        .map(|i| {
+            json!({
+                "type": "move",
+                "source_ms": i * 30,
+                "position": {"x": 100 + i * 20, "y": 90}
+            })
+        })
+        .collect::<Vec<_>>());
+    let s = story(data);
+    let track = CursorTrack::build(&s);
+
+    let mut xs = Vec::new();
+    for t_step in 0..=27 {
+        let sample = track.sample_at((t_step * 10) as f64).unwrap();
+        assert!((sample.position[1] - 90.0).abs() < 1e-6);
+        xs.push(sample.position[0]);
+    }
+    let deltas: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(deltas.iter().all(|&d| d > 0.0), "expected monotonic drag progress, deltas={deltas:?}");
+    let max_d = deltas.iter().copied().fold(0.0_f64, f64::max);
+    let min_d = deltas.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(
+        max_d / min_d < 2.2,
+        "expected smooth velocity without stop-start stalls, max={max_d} min={min_d} deltas={deltas:?}"
+    );
+}

@@ -203,12 +203,35 @@ fn current_source_rect(source: &Source) -> Result<Option<(i32, i32, u32, u32)>> 
 pub fn capture_frame(source: &Source, cursor: CursorMode) -> Result<RgbaImage> {
     let mut session = start_session(source.clone(), cursor)?;
     let started = std::time::Instant::now();
+    let mut fallback: Option<(std::time::Instant, RgbaImage)> = None;
+    let repaint_grace = std::time::Duration::from_millis(500);
     while started.elapsed() < super::FIRST_FRAME_TIMEOUT {
         match session.next_frame()? {
-            CapturedFrame::Image(img) => return Ok(img),
-            CapturedFrame::Pending => continue,
+            CapturedFrame::Image(img) => {
+                if source.kind != SourceKind::Window || !super::is_uniform_frame(&img) {
+                    return Ok(img);
+                }
+                let seen_at = fallback
+                    .as_ref()
+                    .map(|(t, _)| *t)
+                    .unwrap_or_else(std::time::Instant::now);
+                fallback = Some((seen_at, img));
+                if seen_at.elapsed() >= repaint_grace {
+                    break;
+                }
+            }
+            CapturedFrame::Pending => {
+                if let Some((seen_at, _)) = &fallback {
+                    if seen_at.elapsed() >= repaint_grace {
+                        break;
+                    }
+                }
+            }
             CapturedFrame::SourceEnded => break,
         }
+    }
+    if let Some((_, img)) = fallback {
+        return Ok(img);
     }
     bail!("No frame from the selected capture target")
 }

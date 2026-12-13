@@ -44,7 +44,7 @@ impl Mask {
             RedactionStyle::Blur => {
                 // Include neighbouring pixels for a natural boundary. fast_blur extends
                 // the closest edge sample when the support reaches the image boundary.
-                let sigma = self.strength.unwrap_or(12);
+                let sigma = self.strength.unwrap_or(14);
                 let support = 3 * (sigma + 1);
                 let (left, top) = (x.saturating_sub(support), y.saturating_sub(support));
                 let sw = right.saturating_add(support).min(img.width()) - left;
@@ -53,6 +53,43 @@ impl Mask {
                 let blurred = imageops::fast_blur(&patch, sigma as f32);
                 let inner = imageops::crop_imm(&blurred, x - left, y - top, w, h);
                 imageops::replace(img, &*inner, x.into(), y.into());
+
+                // Subtle spotlight-like frosted glass veil strictly within [x..right, y..bottom]
+                // so soft blur feels intentional rather than a harsh box or rendering bug.
+                let veil = [238.0_f32, 244.0_f32, 255.0_f32];
+                let veil_a = 0.055_f32;
+                let inv_a = 1.0 - veil_a;
+                for py in y..bottom {
+                    for px in x..right {
+                        let p = img.get_pixel_mut(px, py);
+                        p[0] = (p[0] as f32 * inv_a + veil[0] * veil_a).round().clamp(0.0, 255.0) as u8;
+                        p[1] = (p[1] as f32 * inv_a + veil[1] * veil_a).round().clamp(0.0, 255.0) as u8;
+                        p[2] = (p[2] as f32 * inv_a + veil[2] * veil_a).round().clamp(0.0, 255.0) as u8;
+                        p[3] = 255;
+                    }
+                }
+                if w >= 16 && h >= 16 {
+                    if let Some(rim) = crate::compositor::rounded_rect_path(
+                        x as f32 + 1.0,
+                        y as f32 + 1.0,
+                        (w as f32 - 2.0).max(1.0),
+                        (h as f32 - 2.0).max(1.0),
+                        5.0,
+                    ) {
+                        let mut border = tiny_skia::Paint::default();
+                        border.anti_alias = true;
+                        border.set_color_rgba8(255, 255, 255, 26);
+                        let mut stroke = tiny_skia::Stroke::default();
+                        stroke.width = 1.0;
+                        crate::compositor::paint_region(
+                            img,
+                            [x as f32 + 1.0, y as f32 + 1.0, (w as f32 - 2.0).max(1.0), (h as f32 - 2.0).max(1.0)],
+                            |pm, offset| {
+                                pm.stroke_path(&rim, &border, &stroke, offset, None);
+                            },
+                        );
+                    }
+                }
             }
             RedactionStyle::Pixelate => {
                 // Evenly divide the region to avoid a final one-pixel sliver.

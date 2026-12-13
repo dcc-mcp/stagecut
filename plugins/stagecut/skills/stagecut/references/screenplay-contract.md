@@ -47,11 +47,18 @@ events with verified input from your own recording.
       { "start_ms": 5700, "end_ms": 7000, "rect": { "x": 740, "y": 315, "width": 145, "height": 60 }, "label": "Click Validate" }
     ],
     "spotlights": [
-      { "start_ms": 5500, "end_ms": 7200, "rect": { "x": 710, "y": 284, "width": 205, "height": 122 }, "dim": 0.42, "blur": 8 }
+      { "start_ms": 5500, "end_ms": 7200, "rect": { "x": 710, "y": 284, "width": 205, "height": 122 }, "dim": 0.28, "blur": 5, "feather": 48 }
     ],
     "redactions": [
-      { "start_ms": 0, "end_ms": 14000, "rect": { "x": 10, "y": 10, "width": 220, "height": 32 } }
-    ]
+      { "start_ms": 0, "end_ms": 14000, "rect": { "x": 10, "y": 10, "width": 220, "height": 32 }, "style": "blur", "strength": 14 }
+    ],
+    "style": {
+      "cursor_style": "auto",
+      "shortcut_style": "keycaps",
+      "caption_position": "auto",
+      "caption_theme": "auto",
+      "caption_scale": 1.0
+    }
   }
 }
 ```
@@ -60,14 +67,15 @@ events with verified input from your own recording.
 
 - Omit `render` for a 1280×720 canvas at 30 fps, with footage centered at its original aspect ratio. For an explicit canvas, supply an even `render.width` and optionally an even `render.height`. Set `render.fit: true` to fit footage inside explicit dimensions.
 - `edit.clips` use recording time. Camera keyframes, captions, highlights, redactions, graphics, and narration use edited story time. The example’s 2-second clip at `2×` contributes 1 second, so a source click at 7200 ms appears at story time 6200 ms.
-- `recording.events` use `source_ms` and full recording pixels. Recorded `click`, `double_click`, and `drag` events automatically render expanding click ripples and drag trails unless `edit.style.reduced_motion` is true. Camera centers, highlight rectangles, spotlight rectangles and redaction rectangles also use full recording pixels. `edit.highlights` entries accept an optional short `label` rendered as a callout pill beside the box. `edit.graphics` use output canvas pixels.
+- `recording.events` use `source_ms` and full recording pixels. Recorded `click`, `double_click`, and `drag` events automatically render expanding click ripples and drag trails unless `edit.style.reduced_motion` is true. Consecutive dense `move` events (<=110ms apart) follow a continuous 1:1 Catmull-Rom spline for smooth drags; sparse jumps use spring easing. Camera centers, highlight rectangles, spotlight rectangles and redaction rectangles also use full recording pixels. Camera keyframes interpolate with smooth ease-in-out S-curve motion and geometric zoom (`cubic-bezier(0.32, 0.0, 0.16, 1.0)`).
+- `edit.style.caption_position` (`auto` default, `bottom`, or `top`; or per-caption `position`) avoids covering active spotlights/highlights by lifting overlapping captions to the top edge automatically. `edit.style.caption_theme` (`auto` default, `dark`, or `light`) adapts pill contrast to dark vs light underlying UI frames. `edit.style.caption_scale` (`0.6..=1.6`, default `1.0`) scales the proportional 16:9 adaptive font budget.
 - `edit.cover.at_ms` selects the frame prepended to the export. A cover at 0 works for an opening fade. Use `stagecut frame` to export a separate still for a thumbnail.
 - Set `edit.audio.source_track` to keep audio from one zero-based source track. Source audio requires contiguous clips at speed 1. Use `--narration` for timed audio cues with cuts or speed changes. MP4 encodes audio as AAC and WebM uses Opus. [Narration and graphics](narration-and-graphics.md)
 - Validate with `stagecut validate screenplay.json --json` and inspect review frames before rendering. [Tool demo production](tool-demo-production.md)
 
 ## Desktop framing
 
-Omit `edit.backdrop` to keep the original layout. An empty object enables the ocean wallpaper with 40 px of padding, a 16 px corner radius and 0.4 shadow opacity. StageCut fits the recording proportionally inside the padded canvas, reserving space for any chapter bar. Set `padding`, `radius` and `shadow` to zero to fill only the unused edges of a vertical or square export.
+Always include `edit.backdrop` by default for showcase and tutorial videos (`{"source":{"kind":"desktop","preset":"dusk"},"padding":36,"radius":16,"shadow":0.44}`). Omit `edit.backdrop` only when raw unframed footage is explicitly requested. StageCut fits the recording proportionally inside the padded canvas, reserving space for any chapter bar. Set `padding`, `radius` and `shadow` to zero to fill only the unused edges of a vertical or square export.
 
 | `edit.backdrop.source` | Behavior |
 | --- | --- |
@@ -83,9 +91,10 @@ Set `blur` alongside `source` to soften the wallpaper. It defaults to 24 for vid
 
 Each entry in `edit.spotlights` needs a `rect` and a story interval from `start_ms` (inclusive) to `end_ms` (exclusive). Use `shape: "rounded_rect"` (default) for panels or `"ellipse"` for a subject. Set `follow_cursor: true` to center the rectangle on the rendered pointer. This requires a recorded pointer event in a retained clip.
 
-- `dim` removes a fraction of background brightness (0–1, default 0.55). Use 0 with positive `blur` to defocus without darkening.
-- `blur` (0–64, default 0) and `feather` (0–256, default 64) control background softness and the outer transition. Both scale with the shorter edge of the fitted recording relative to 720 px.
-- `vignette` (0–1, default 0) darkens the corners progressively while protecting the focus area. Try `dim: 0.32`, `feather: 100` and `vignette: 0.5` for a large search result. Set `marker: true` on a smaller `edit.highlights` rectangle to sweep translucent yellow over a word and underline it. [Generate these tracks from a storyboard](storyboards.md).
+- Use spotlights **sparingly** (2–4 key focal beats per 30–60s video) and pair bottom/edge targets with `camera` pan/zoom so the spotlighted panel sits cleanly in frame.
+- `dim` removes a fraction of background brightness (0–1, default **0.32**). Recommended gentle range: `0.24–0.34`, or `0` with positive `blur` to defocus without darkening.
+- `blur` (0–64, default 0; recommended `4–6`) and `feather` (0–256, default **48**) control background softness and the outer transition. Both scale with the shorter edge of the fitted recording relative to 720 px.
+- `vignette` (0–1, default 0) darkens the corners progressively while protecting the focus area. Set `marker: true` on a smaller `edit.highlights` rectangle to sweep translucent yellow over a word and underline it. [Generate these tracks from a storyboard](storyboards.md).
 - Overlapping intervals keep all visible focus areas clear and share the strongest active dim and blur. Cues fade in and out unless `edit.style.reduced_motion` is enabled. Graphics, captions, cursor cues and insets remain sharp.
 
 ## Hand cursor and shortcut display

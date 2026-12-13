@@ -12,6 +12,8 @@ import yaml
 from package_skills import iter_packable_files
 
 ROOT = Path(__file__).resolve().parent.parent
+TEXT_NOTICES = {"LICENSE", "LICENCE", "COPYING", "NOTICE"}
+DISALLOWED_EXTENSIONS = {".cmd", ".bat", ".ps1", ".exe", ".dll"}
 
 
 def stage(repo_root: Path, output: Path) -> None:
@@ -36,6 +38,10 @@ def stage(repo_root: Path, output: Path) -> None:
         target = output / slug
         target.mkdir(parents=True, exist_ok=False)
         for src_file, rel in iter_packable_files(source):
+            if rel.suffix.casefold() in DISALLOWED_EXTENSIONS:
+                continue
+            if rel.name.upper() in TEXT_NOTICES:
+                rel = rel.with_name(rel.name + ".txt")
             dst = target / Path(rel.as_posix())
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(src_file.read_bytes())

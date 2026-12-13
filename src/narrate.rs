@@ -197,6 +197,7 @@ pub fn split_caption_chunks(
             start_ms: s_ms,
             end_ms: e_ms,
             text: chunk,
+            position: None,
         });
         cursor = next;
     }

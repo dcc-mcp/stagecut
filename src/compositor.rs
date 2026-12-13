@@ -407,7 +407,31 @@ impl Compositor {
             }
         }
 
-        // 5b. Lay out adaptive caption pill / karaoke / bold-pop first so PiP insets avoid it.
+        // 5b. Compute focal highlight/spotlight rects for automatic top/bottom caption placement.
+        let mut focal_rects: Vec<[f32; 4]> = Vec::new();
+        if let Some(view) = view {
+            let cursor_sample = self.cursor_track.sample_at(story_ms);
+            for spot in &story.spotlights {
+                if is_interval_active(story_ms, spot.start_ms, spot.end_ms) {
+                    let mut rect = spot.rect;
+                    if spot.follow_cursor {
+                        if let Some(sample) = cursor_sample {
+                            rect.x = sample.position[0] - rect.width * 0.5;
+                            rect.y = sample.position[1] - rect.height * 0.5;
+                        }
+                    }
+                    let [sx, sy, sw, sh] = view.map_rect(rect.x, rect.y, rect.width, rect.height);
+                    focal_rects.push([sx as f32, sy as f32, sw as f32, sh as f32]);
+                }
+            }
+            for hl in &story.highlights {
+                if is_interval_active(story_ms, hl.start_ms, hl.end_ms) {
+                    let [hx, hy, hw, hh] =
+                        view.map_rect(hl.rect.x, hl.rect.y, hl.rect.width, hl.rect.height);
+                    focal_rects.push([hx as f32, hy as f32, hw as f32, hh as f32]);
+                }
+            }
+        }
         let active_caption = story
             .captions
             .iter()
@@ -415,6 +439,7 @@ impl Compositor {
             .find(|c| is_interval_active(story_ms, c.start_ms, c.end_ms));
 
         let mut caption_active = false;
+        let mut caption_at_top = false;
         let mut caption_height_px = 0.0_f32;
         let mut caption_layout: Option<CaptionLayout> = None;
         let is_portrait = out.height() > out.width();
@@ -429,7 +454,7 @@ impl Compositor {
                 (w_f * 0.0315).clamp(14.0, 38.0)
             } else {
                 // Proportional broadcast TV/YouTube subtitle sizing (~21px on 720p, ~31px on 1080p).
-                (h_f * 0.029).clamp(14.0, 34.0)
+                (h_f * 0.029).clamp(12.0, 34.0)
             };
             if has_bottom_chapters {
                 base_font_sz *= 0.90;
@@ -438,61 +463,74 @@ impl Compositor {
                 base_font_sz *= 1.07;
             }
             base_font_sz *= story.caption_scale;
-            let h_pad = (base_font_sz * 1.45).clamp(20.0, 44.0);
+            let h_pad = (base_font_sz * 1.45).clamp(16.0, 44.0);
             let mut bottom_margin = if has_bottom_chapters {
-                (short_edge * 0.068).clamp(32.0, 74.0)
+                (crate::model::chapter_bar_band_height(out.height()) as f32 + 10.0)
+                    .max((short_edge * 0.068).clamp(32.0, 74.0))
             } else {
-                (short_edge * 0.038).clamp(18.0, 48.0)
+                (short_edge * 0.038).clamp(16.0, 48.0)
             };
-            if is_portrait && story.caption_position != CaptionPosition::Top {
+            if is_portrait && cap.position.unwrap_or(story.caption_position) != CaptionPosition::Top {
                 // Respect Douyin / TikTok / Shorts bottom ~22% UI dead zone!
                 bottom_margin = bottom_margin.max(h_f * 0.22);
             }
-
-            let place_top = match story.caption_position {
-                CaptionPosition::Top => true,
-                CaptionPosition::Bottom => false,
-                CaptionPosition::Auto => {
-                    !is_portrait
-                        && (lower_third_active || bottom_third_occupied(&out, view, story, story_ms))
-                }
-            };
-
-            let bottom_y = if place_top {
-                let top_pad = if has_top_chapters {
-                    44.0 * scale_ui
-                } else {
-                    18.0 * scale_ui
-                };
-                // Layout first to know pill height, then anchor at `top_pad`
-                let tmp = layout_caption_pill_with_fonts(
-                    out.width(),
-                    &cap.text,
-                    out.height() as f32,
-                    base_font_sz,
-                    h_pad,
-                    &self.fonts,
-                );
-                top_pad + tmp.pill_h
+            let top_margin = if has_top_chapters {
+                crate::model::chapter_bar_band_height(out.height()) as f32 + 12.0 * scale_ui
             } else {
-                (out.height() as f32 - bottom_margin).max(32.0)
+                18.0 * scale_ui
             };
 
-            let layout = layout_caption_pill_with_fonts(
+            let bottom_y = (h_f - bottom_margin).max(32.0);
+            let bottom_cand = layout_caption_pill_with_fonts(
                 out.width(),
                 &cap.text,
                 bottom_y,
                 base_font_sz,
                 h_pad,
                 &self.fonts,
+                false,
             );
-            caption_height_px = layout.pill_h;
-            caption_layout = Some(layout);
+            let top_cand = layout_caption_pill_with_fonts(
+                out.width(),
+                &cap.text,
+                top_margin,
+                base_font_sz,
+                h_pad,
+                &self.fonts,
+                true,
+            );
+
+            let chosen = match cap.position.unwrap_or(story.caption_position) {
+                CaptionPosition::Bottom => bottom_cand,
+                CaptionPosition::Top => top_cand,
+                CaptionPosition::Auto => {
+                    if is_portrait {
+                        bottom_cand
+                    } else if lower_third_active || bottom_third_occupied(&out, view, story, story_ms) {
+                        top_cand
+                    } else {
+                        let b_rect = [bottom_cand.x, bottom_cand.y, bottom_cand.pill_w, bottom_cand.pill_h];
+                        let t_rect = [top_cand.x, top_cand.y, top_cand.pill_w, top_cand.pill_h];
+                        let b_overlap: f32 = focal_rects.iter().map(|r| rect_overlap_area(b_rect, *r)).sum();
+                        let t_overlap: f32 = focal_rects.iter().map(|r| rect_overlap_area(t_rect, *r)).sum();
+                        if b_overlap > 0.0 && t_overlap < b_overlap {
+                            top_cand
+                        } else {
+                            bottom_cand
+                        }
+                    }
+                }
+            };
+            caption_at_top = chosen.at_top;
+            caption_height_px = chosen.pill_h;
+            caption_layout = Some(chosen);
         }
 
-        // 4b. Draw linked live Picture-in-Picture (PiP) insets from redacted `src_work`.
+        // 4b. Draw linked live Picture-in-Picture (PiP) insets from redacted `src_work`,
+        // avoiding whichever edge owns the active caption.
         if let Some(src_img) = src_work {
-            let caption_top = caption_layout.as_ref().map(|l| l.y);
+            let caption_bottom_top = caption_layout.as_ref().filter(|l| !l.at_top).map(|l| l.y);
+            let caption_top_bottom = caption_layout.as_ref().filter(|l| l.at_top).map(|l| l.y + l.pill_h);
             for inset in &story.insets {
                 if is_interval_active(story_ms, inset.start_ms, inset.end_ms) {
                     let opacity = interval_fade(story_ms, inset.start_ms as f64, inset.end_ms as f64);
@@ -505,7 +543,8 @@ impl Compositor {
                         scale_ui,
                         has_top_chapters,
                         has_bottom_chapters,
-                        caption_top,
+                        caption_bottom_top,
+                        caption_top_bottom,
                     );
                 }
             }
@@ -524,7 +563,14 @@ impl Compositor {
             };
             match story.caption_style {
                 CaptionStyle::Pill => {
-                    draw_caption_pill_themed(&mut out, layout, opacity, light_glass, &self.fonts);
+                    draw_caption_pill_themed(
+                        &mut out,
+                        layout,
+                        opacity,
+                        light_glass,
+                        story.accent_rgb,
+                        &self.fonts,
+                    );
                 }
                 CaptionStyle::Karaoke => {
                     draw_caption_karaoke(
@@ -567,7 +613,7 @@ impl Compositor {
             } else {
                 26.0 * scale_ui
             };
-            let stack_gap = if caption_active {
+            let stack_gap = if caption_active && !caption_at_top {
                 caption_height_px + 10.0 * scale_ui
             } else {
                 0.0
@@ -721,17 +767,10 @@ pub fn apply_redaction(img: &mut RgbaImage, rect: Rect, style: RedactionStyle) {
     Mask { rect, style, strength: None }.apply(img);
 }
 
-/// Source-independent opaque base for frosted redactions. Every pixel inside a
-/// redacted region is filled with this value, so no average color or shape from
-/// the private area can leak into the output.
-const FROSTED_REDACTION_BASE: [f32; 3] = [168.0, 176.0, 192.0];
-
 /// Apply a source-independent frosted-glass privacy mask.
 ///
-/// The region is filled with `FROSTED_REDACTION_BASE`, a source-independent
-/// opaque value, then a subtle glass veil and a translucent rim give it a
-/// frosted appearance. The output never depends on the source pixels inside
-/// the region.
+/// The region is filled with a subtle source-independent diagonal frosted gradient
+/// and a translucent rim so no source pixel inside the region leaks into the output.
 pub fn apply_frosted_redaction(img: &mut RgbaImage, rect: Rect) {
     let iw = img.width() as i32;
     let ih = img.height() as i32;
@@ -745,25 +784,32 @@ pub fn apply_frosted_redaction(img: &mut RgbaImage, rect: Rect) {
         return;
     }
 
-    // Blend a subtle frosted-glass veil over the source-independent base so the
-    // panel reads as light glass on dark toolbars and light UIs alike.
+    // Subtle diagonal frosted-glass gradient + rim over the source-independent base
+    // so the panel reads as intentional frosted glass without leaking source pixels.
+    let veil_rgb = [245.0_f32, 248.0_f32, 255.0_f32];
     let veil_a = 0.05_f32;
     let inv_a = 1.0 - veil_a;
-    let veil_rgb = [245.0_f32, 248.0_f32, 255.0_f32];
-    let base_r = (FROSTED_REDACTION_BASE[0] * inv_a + veil_rgb[0] * veil_a).round().clamp(0.0, 255.0) as u8;
-    let base_g = (FROSTED_REDACTION_BASE[1] * inv_a + veil_rgb[1] * veil_a).round().clamp(0.0, 255.0) as u8;
-    let base_b = (FROSTED_REDACTION_BASE[2] * inv_a + veil_rgb[2] * veil_a).round().clamp(0.0, 255.0) as u8;
+    let inv_w = 1.0 / (rw.saturating_sub(1).max(1) as f32);
+    let inv_h = 1.0 / (rh.saturating_sub(1).max(1) as f32);
     for y in 0..rh {
+        let fy = y as f32 * inv_h;
         for x in 0..rw {
-            img.put_pixel((x0 + x as i32) as u32, (y0 + y as i32) as u32, Rgba([base_r, base_g, base_b, 255]));
+            let t = (x as f32 * inv_w + fy) * 0.5;
+            let g0 = 164.0 + (180.0 - 164.0) * t;
+            let g1 = 173.0 + (188.0 - 173.0) * t;
+            let g2 = 190.0 + (204.0 - 190.0) * t;
+            let r = (g0 * inv_a + veil_rgb[0] * veil_a).round().clamp(0.0, 255.0) as u8;
+            let g = (g1 * inv_a + veil_rgb[1] * veil_a).round().clamp(0.0, 255.0) as u8;
+            let b = (g2 * inv_a + veil_rgb[2] * veil_a).round().clamp(0.0, 255.0) as u8;
+            img.put_pixel((x0 + x as i32) as u32, (y0 + y as i32) as u32, Rgba([r, g, b, 255]));
         }
     }
 
-    // Barely-there translucent glass rim around the blurred region
+    // Crisp translucent glass rim around the redacted panel
     if let Some(path) = rounded_rect_path(x0 as f32 + 0.5, y0 as f32 + 0.5, (rw as f32 - 1.0).max(1.0), (rh as f32 - 1.0).max(1.0), 5.0) {
         let mut border = Paint::default();
         border.anti_alias = true;
-        border.set_color_rgba8(255, 255, 255, 18);
+        border.set_color_rgba8(255, 255, 255, 38);
         let mut stroke = Stroke::default();
         stroke.width = 1.0;
         paint_region(img, [x0 as f32, y0 as f32, rw as f32, rh as f32], |pm, offset| {
@@ -1297,189 +1343,7 @@ fn join_tokens(tokens: &[String]) -> String {
 
 /// Wrap `text` into lines that fit `max_width` at `font_size`, balancing 2-line splits
 /// so broadcast subtitles look symmetrical instead of leaving an orphan word on line 2.
-pub fn wrap_text_balanced(text: &str, font_size: f32, max_width: f32) -> Vec<String> {
-    let mut result = Vec::new();
-    for para in text.lines() {
-        let trimmed = para.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if measure_text_width(trimmed, font_size) <= max_width {
-            result.push(trimmed.to_string());
-            continue;
-        }
-        let tokens = tokenize_for_wrap(trimmed);
-        if tokens.len() <= 1 {
-            result.push(trimmed.to_string());
-            continue;
-        }
-
-        // First try a balanced 2-line split (standard Netflix / YouTube broadcast subtitle rule).
-        let mut best_split: Option<(usize, f32)> = None;
-        for split in 1..tokens.len() {
-            let l1 = join_tokens(&tokens[..split]);
-            let l2 = join_tokens(&tokens[split..]);
-            let w1 = measure_text_width(&l1, font_size);
-            let w2 = measure_text_width(&l2, font_size);
-            if w1 <= max_width && w2 <= max_width {
-                let score = w1.max(w2);
-                if best_split.map(|(_, s)| score < s).unwrap_or(true) {
-                    best_split = Some((split, score));
-                }
-            }
-        }
-        if let Some((split, _)) = best_split {
-            result.push(join_tokens(&tokens[..split]));
-            result.push(join_tokens(&tokens[split..]));
-            continue;
-        }
-
-        // Greedy multi-line wrap fallback for 3+ lines.
-        let mut cur: Vec<String> = Vec::new();
-        for tok in tokens {
-            if cur.is_empty() {
-                cur.push(tok);
-            } else {
-                let mut cand = cur.clone();
-                cand.push(tok.clone());
-                let cand_str = join_tokens(&cand);
-                if measure_text_width(&cand_str, font_size) <= max_width {
-                    cur.push(tok);
-                } else {
-                    result.push(join_tokens(&cur));
-                    cur.clear();
-                    cur.push(tok);
-                }
-            }
-        }
-        if !cur.is_empty() {
-            result.push(join_tokens(&cur));
-        }
-    }
-    if result.is_empty() {
-        result.push(text.trim().to_string());
-    }
-    result
-}
-
-/// Broadcast-standard adaptive caption layout:
-/// - Keeps width within 84% of canvas width.
-/// - Prefers <= 2 balanced lines; steps font size down smoothly (down to 72%) before allowing 3 lines.
-/// - Ellipsis-clips the final line only as a last resort so text never overflows the pill.
-pub fn layout_caption_lines(
-    text: &str,
-    base_font_size: f32,
-    max_text_w: f32,
-) -> (f32, Vec<String>) {
-    let steps = [1.0_f32, 0.92, 0.85, 0.78, 0.72];
-    for &scale in &steps {
-        let fsz = (base_font_size * scale).max(12.0);
-        let lines = wrap_text_balanced(text, fsz, max_text_w);
-        let all_fit = lines.iter().all(|l| measure_text_width(l, fsz) <= max_text_w);
-        if lines.len() <= 2 && all_fit {
-            return (fsz, lines);
-        }
-    }
-    // Fallback at 72% font size: cap at 3 lines and fit the last line cleanly.
-    let fsz = (base_font_size * 0.72).max(12.0);
-    let mut lines = wrap_text_balanced(text, fsz, max_text_w);
-    if lines.len() > 3 {
-        let tail = lines[2..].join(" ");
-        lines.truncate(2);
-        lines.push(fit_text_width(&tail, fsz, max_text_w).into_owned());
-    }
-    for line in &mut lines {
-        if measure_text_width(line, fsz) > max_text_w {
-            *line = fit_text_width(line, fsz, max_text_w).into_owned();
-        }
-    }
-    (fsz, lines)
-}
-
-/// Geometry of a bottom-anchored, multi-line broadcast caption pill.
-/// Computed before overlays are drawn so other elements (e.g. PiP insets) can avoid it.
-struct CaptionLayout {
-    font_size: f32,
-    lines: Vec<String>,
-    pill_w: f32,
-    pill_h: f32,
-    x: f32,
-    y: f32,
-}
-
-/// Compute the caption pill layout without drawing it, using `fonts`.
-fn layout_caption_pill_with_fonts(
-    canvas_w: u32,
-    text: &str,
-    bottom_y: f32,
-    base_font_size: f32,
-    h_pad: f32,
-    fonts: &FontChain,
-) -> CaptionLayout {
-    let max_pill_w = canvas_w as f32 * 0.78;
-    let max_text_w = (max_pill_w - h_pad).max(1.0);
-    let (mut font_size, mut lines) =
-        layout_caption_lines_with_fonts(text, base_font_size, max_text_w, fonts);
-    if lines.len() >= 2 {
-        let shrunk = (font_size * 0.90).max(13.0);
-        let relayout = wrap_text_balanced_with_fonts(text, shrunk, max_text_w, fonts);
-        if relayout.len() <= lines.len() {
-            font_size = shrunk;
-            lines = relayout;
-        }
-    }
-
-    let max_line_w = lines
-        .iter()
-        .map(|l| fonts.measure_text_width(l, font_size))
-        .fold(0.0_f32, f32::max);
-    let pill_w = (max_line_w + h_pad).min(max_pill_w);
-    let line_h = font_size * 1.28;
-    let v_pad = (font_size * 0.62).clamp(10.0, 22.0);
-    let pill_h = (lines.len() as f32 * line_h + v_pad).ceil();
-    let x = (canvas_w as f32 - pill_w) * 0.5;
-    let y = (bottom_y - pill_h).max(8.0);
-    CaptionLayout {
-        font_size,
-        lines,
-        pill_w,
-        pill_h,
-        x,
-        y,
-    }
-}
-
-fn layout_caption_lines_with_fonts(
-    text: &str,
-    base_font_size: f32,
-    max_text_w: f32,
-    fonts: &FontChain,
-) -> (f32, Vec<String>) {
-    let steps = [1.0_f32, 0.92, 0.85, 0.78, 0.72];
-    for &scale in &steps {
-        let fsz = (base_font_size * scale).max(12.0);
-        let lines = wrap_text_balanced_with_fonts(text, fsz, max_text_w, fonts);
-        let all_fit = lines.iter().all(|l| fonts.measure_text_width(l, fsz) <= max_text_w);
-        if lines.len() <= 2 && all_fit {
-            return (fsz, lines);
-        }
-    }
-    let fsz = (base_font_size * 0.72).max(12.0);
-    let mut lines = wrap_text_balanced_with_fonts(text, fsz, max_text_w, fonts);
-    if lines.len() > 3 {
-        let tail = lines[2..].join(" ");
-        lines.truncate(2);
-        lines.push(fonts.fit_text_width(&tail, fsz, max_text_w).into_owned());
-    }
-    for line in &mut lines {
-        if fonts.measure_text_width(line, fsz) > max_text_w {
-            *line = fonts.fit_text_width(line, fsz, max_text_w).into_owned();
-        }
-    }
-    (fsz, lines)
-}
-
-fn wrap_text_balanced_with_fonts(
+pub fn wrap_text_balanced_with_fonts(
     text: &str,
     font_size: f32,
     max_width: f32,
@@ -1500,6 +1364,8 @@ fn wrap_text_balanced_with_fonts(
             result.push(trimmed.to_string());
             continue;
         }
+
+        // First try a balanced 2-line split (standard Netflix / YouTube broadcast subtitle rule).
         let mut best_split: Option<(usize, f32)> = None;
         for split in 1..tokens.len() {
             let l1 = join_tokens(&tokens[..split]);
@@ -1518,6 +1384,8 @@ fn wrap_text_balanced_with_fonts(
             result.push(join_tokens(&tokens[split..]));
             continue;
         }
+
+        // Greedy multi-line wrap fallback for 3+ lines.
         let mut cur: Vec<String> = Vec::new();
         for tok in tokens {
             if cur.is_empty() {
@@ -1545,37 +1413,154 @@ fn wrap_text_balanced_with_fonts(
     result
 }
 
+pub fn wrap_text_balanced(text: &str, font_size: f32, max_width: f32) -> Vec<String> {
+    wrap_text_balanced_with_fonts(text, font_size, max_width, FontChain::default_ui())
+}
+
+/// Broadcast-standard adaptive caption layout using `fonts`.
+pub fn layout_caption_lines_with_fonts(
+    text: &str,
+    base_font_size: f32,
+    max_text_w: f32,
+    fonts: &FontChain,
+) -> (f32, Vec<String>) {
+    let steps = [1.0_f32, 0.92, 0.85, 0.78, 0.72];
+    for &scale in &steps {
+        let fsz = (base_font_size * scale).max(10.0);
+        let lines = wrap_text_balanced_with_fonts(text, fsz, max_text_w, fonts);
+        let all_fit = lines
+            .iter()
+            .all(|l| fonts.measure_text_width(l, fsz) <= max_text_w);
+        if lines.len() <= 2 && all_fit {
+            return (fsz, lines);
+        }
+    }
+    // Fallback at 72% font size: cap at 3 lines and fit the last line cleanly.
+    let fsz = (base_font_size * 0.72).max(10.0);
+    let mut lines = wrap_text_balanced_with_fonts(text, fsz, max_text_w, fonts);
+    if lines.len() > 3 {
+        let tail = lines[2..].join(" ");
+        lines.truncate(2);
+        lines.push(fonts.fit_text_width(&tail, fsz, max_text_w).into_owned());
+    }
+    for line in &mut lines {
+        if fonts.measure_text_width(line, fsz) > max_text_w {
+            *line = fonts.fit_text_width(line, fsz, max_text_w).into_owned();
+        }
+    }
+    (fsz, lines)
+}
+
+/// Broadcast-standard adaptive caption layout:
+/// - Keeps width within 84% of canvas width.
+/// - Prefers <= 2 balanced lines; steps font size down smoothly (down to 72%) before allowing 3 lines.
+/// - Ellipsis-clips the final line only as a last resort so text never overflows the pill.
+pub fn layout_caption_lines(
+    text: &str,
+    base_font_size: f32,
+    max_text_w: f32,
+) -> (f32, Vec<String>) {
+    layout_caption_lines_with_fonts(text, base_font_size, max_text_w, FontChain::default_ui())
+}
+
+fn rect_overlap_area(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+    let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+    (x1 - x0).max(0.0) * (y1 - y0).max(0.0)
+}
+
+/// Geometry of a top- or bottom-anchored, multi-line broadcast caption pill.
+/// Computed before overlays are drawn so other elements (e.g. PiP insets) can avoid it.
+struct CaptionLayout {
+    font_size: f32,
+    lines: Vec<String>,
+    pill_w: f32,
+    pill_h: f32,
+    x: f32,
+    y: f32,
+    at_top: bool,
+}
+
+/// Compute the caption pill layout without drawing it, using `fonts`.
+/// When `anchor_top` is true, `anchor_y` is the pill's top Y; otherwise it is the pill's bottom Y.
+fn layout_caption_pill_with_fonts(
+    canvas_w: u32,
+    text: &str,
+    anchor_y: f32,
+    base_font_size: f32,
+    h_pad: f32,
+    fonts: &FontChain,
+    anchor_top: bool,
+) -> CaptionLayout {
+    let max_pill_w = canvas_w as f32 * 0.78;
+    let max_text_w = (max_pill_w - h_pad).max(1.0);
+    let (mut font_size, mut lines) =
+        layout_caption_lines_with_fonts(text, base_font_size, max_text_w, fonts);
+    if lines.len() >= 2 {
+        let shrunk = (font_size * 0.90).max(13.0);
+        let relayout = wrap_text_balanced_with_fonts(text, shrunk, max_text_w, fonts);
+        if relayout.len() <= lines.len() {
+            font_size = shrunk;
+            lines = relayout;
+        }
+    }
+
+    let max_line_w = lines
+        .iter()
+        .map(|l| fonts.measure_text_width(l, font_size))
+        .fold(0.0_f32, f32::max);
+    let pill_w = (max_line_w + h_pad).min(max_pill_w);
+    let line_h = font_size * 1.28;
+    let v_pad = (font_size * 0.62).clamp(10.0, 22.0);
+    let pill_h = (lines.len() as f32 * line_h + v_pad).ceil();
+    let x = (canvas_w as f32 - pill_w) * 0.5;
+    let y = if anchor_top {
+        anchor_y.max(8.0)
+    } else {
+        (anchor_y - pill_h).max(8.0)
+    };
+    CaptionLayout {
+        font_size,
+        lines,
+        pill_w,
+        pill_h,
+        x,
+        y,
+        at_top: anchor_top,
+    }
+}
+
 /// Draw a bottom/top-anchored multi-line broadcast caption pill (dark obsidian or light frosted glass).
 fn draw_caption_pill_themed(
     img: &mut RgbaImage,
     layout: &CaptionLayout,
     opacity: f64,
     light_glass: bool,
+    accent: [u8; 3],
     fonts: &FontChain,
 ) -> f32 {
-    let font_size = layout.font_size;
-    let lines = &layout.lines;
-    let pill_w = layout.pill_w;
-    let pill_h = layout.pill_h;
-    let x = layout.x;
-    let y = layout.y;
+    let CaptionLayout {
+        font_size,
+        lines,
+        pill_w,
+        pill_h,
+        x,
+        y,
+        ..
+    } = layout;
+    let font_size = *font_size;
+    let pill_w = *pill_w;
+    let pill_h = *pill_h;
+    let x = *x;
+    let y = *y;
     let radius = (pill_h * 0.38).min(20.0);
 
-    // Subtle drop shadow
-    if let Some(sp) = rounded_rect_path(x + 2.0, y + 5.0, pill_w, pill_h, radius + 1.0) {
-        let sa = (65.0 * opacity).round().clamp(0.0, 255.0) as u8;
-        let mut paint = Paint::default();
-        paint.anti_alias = true;
-        paint.set_color_rgba8(0, 0, 0, sa);
-        paint_region(img, [x, y, pill_w + 2.0, pill_h + 5.0], |pm, offset| {
-            pm.fill_path(&sp, &paint, FillRule::Winding, offset, None);
-        });
-    }
-
     let (fill_rgb, fill_base_a, border_rgb, border_base_a, text_rgb) = if light_glass {
-        ([244, 247, 252], 226.0, [255, 255, 255], 130.0, [16, 20, 28])
+        ([244, 247, 255], 230.0, accent, 128.0, [16, 22, 34])
     } else {
-        ([14, 17, 23], 208.0, [255, 255, 255], 42.0, [255, 255, 255])
+        ([15, 19, 28], 222.0, [255, 255, 255], 58.0, [252, 253, 255])
     };
 
     if let Some(path) = rounded_rect_path(x, y, pill_w, pill_h, radius) {
@@ -1591,7 +1576,7 @@ fn draw_caption_pill_themed(
         border_paint.set_color_rgba8(border_rgb[0], border_rgb[1], border_rgb[2], border_a);
 
         let mut stroke = Stroke::default();
-        stroke.width = 1.0;
+        stroke.width = 1.2;
 
         paint_region(img, [x, y, pill_w + 2.0, pill_h + 5.0], |pm, offset| {
             pm.fill_path(&path, &fill_paint, FillRule::Winding, offset, None);
@@ -1599,7 +1584,7 @@ fn draw_caption_pill_themed(
         });
     }
 
-    let line_h = font_size * 1.34;
+    let line_h = font_size * 1.32;
     let text_block_h = lines.len() as f32 * line_h;
     let top_text_y = y + (pill_h - text_block_h) * 0.5;
     for (idx, line) in lines.iter().enumerate() {
@@ -1619,6 +1604,7 @@ fn layout_caption_pill(
     bottom_y: f32,
     base_font_size: f32,
     h_pad: f32,
+    anchor_top: bool,
 ) -> CaptionLayout {
     layout_caption_pill_with_fonts(
         canvas_w,
@@ -1627,12 +1613,26 @@ fn layout_caption_pill(
         base_font_size,
         h_pad,
         FontChain::default_ui(),
+        anchor_top,
     )
 }
 
 #[cfg(test)]
-fn draw_caption_pill(img: &mut RgbaImage, layout: &CaptionLayout, opacity: f64) -> f32 {
-    draw_caption_pill_themed(img, layout, opacity, false, FontChain::default_ui())
+fn draw_caption_pill(
+    img: &mut RgbaImage,
+    layout: &CaptionLayout,
+    opacity: f64,
+    theme: CaptionTheme,
+    accent: [u8; 3],
+) -> f32 {
+    draw_caption_pill_themed(
+        img,
+        layout,
+        opacity,
+        matches!(theme, CaptionTheme::Light),
+        accent,
+        FontChain::default_ui(),
+    )
 }
 
 fn measure_token_line_width(fonts: &FontChain, toks: &[String], font_size: f32) -> f32 {
@@ -1850,7 +1850,8 @@ fn draw_inset(
     scale_ui: f32,
     has_top_chapters: bool,
     has_bottom_chapters: bool,
-    caption_top: Option<f32>,
+    caption_bottom_top: Option<f32>,
+    caption_top_bottom: Option<f32>,
 ) {
     use crate::screenplay::WatermarkPosition;
 
@@ -1875,22 +1876,26 @@ fn draw_inset(
     let margin = 18.0 * scale_ui;
     let extra_top = if has_top_chapters { 40.0 * scale_ui } else { 0.0 };
     let extra_wm_top = 42.0 * scale_ui;
-    // Without a caption, keep the original chapter-driven bottom clearance.
-    let bottom_limit = match caption_top {
+    let min_top = match caption_top_bottom {
+        Some(bot) => (margin + extra_top).max(bot + 10.0 * scale_ui),
+        None => margin + extra_top,
+    };
+    // Without a bottom caption, keep the original chapter-driven bottom clearance.
+    let bottom_limit = match caption_bottom_top {
         // Real caption top plus a small gap, so multi-line subtitles never sit under the PiP.
-        Some(top) => (top - 10.0 * scale_ui).max(margin + extra_top),
+        Some(top) => (top - 10.0 * scale_ui).max(min_top),
         None => ih - if has_bottom_chapters { 104.0 * scale_ui } else { 78.0 * scale_ui },
     };
 
     let bw = target_w as f32;
     let bh = target_h as f32;
     let (bx, by) = match inset.position {
-        WatermarkPosition::TopLeft => (margin, margin + extra_top),
-        WatermarkPosition::TopRight => ((iw - margin - bw).max(4.0), margin + extra_top + extra_wm_top),
-        WatermarkPosition::BottomLeft => (margin, (bottom_limit - bh).max(margin + extra_top)),
+        WatermarkPosition::TopLeft => (margin, min_top),
+        WatermarkPosition::TopRight => ((iw - margin - bw).max(4.0), min_top.max(margin + extra_top + extra_wm_top)),
+        WatermarkPosition::BottomLeft => (margin, (bottom_limit - bh).max(min_top)),
         WatermarkPosition::BottomRight => (
             (iw - margin - bw).max(4.0),
-            (bottom_limit - bh).max(margin + extra_top),
+            (bottom_limit - bh).max(min_top),
         ),
     };
 
@@ -2687,6 +2692,14 @@ pub fn apply_screenshot_highlights(img: &mut RgbaImage, highlights: &[Rect]) -> 
 
 /// Append a dark `#101318` bottom caption bar to a screenshot (`stagecut annotate`).
 pub fn append_screenshot_caption(img: &RgbaImage, caption: &str) -> Result<RgbaImage> {
+    append_screenshot_caption_with_fonts(img, caption, FontChain::default_ui())
+}
+
+pub fn append_screenshot_caption_with_fonts(
+    img: &RgbaImage,
+    caption: &str,
+    fonts: &FontChain,
+) -> Result<RgbaImage> {
     let w = img.width();
     let h = img.height();
     if w == 0 || h == 0 {
@@ -2699,28 +2712,10 @@ pub fn append_screenshot_caption(img: &RgbaImage, caption: &str) -> Result<RgbaI
     let pad_y = (font_size * 1.0).round();
     let max_text_w = (w as f32 - pad_x * 2.0).max(1.0);
 
-    // Word-wrap caption text
-    let mut lines: Vec<String> = Vec::new();
-    for para in caption.lines() {
-        let mut current = String::new();
-        for word in para.split_whitespace() {
-            if measure_text_width(word, font_size) > max_text_w {
-                bail!("Caption contains a word too wide for this screenshot");
-            }
-            if current.is_empty() {
-                current.push_str(word);
-            } else {
-                let candidate = format!("{current} {word}");
-                if measure_text_width(&candidate, font_size) <= max_text_w {
-                    current = candidate;
-                } else {
-                    lines.push(current);
-                    current = word.to_string();
-                }
-            }
-        }
-        if !current.is_empty() {
-            lines.push(current);
+    let lines = wrap_text_balanced_with_fonts(caption, font_size, max_text_w, fonts);
+    for line in &lines {
+        if fonts.measure_text_width(line, font_size) > max_text_w {
+            bail!("Caption contains a word too wide for this screenshot");
         }
     }
     if lines.is_empty() {
@@ -2742,10 +2737,10 @@ pub fn append_screenshot_caption(img: &RgbaImage, caption: &str) -> Result<RgbaI
     }
 
     for (idx, line) in lines.iter().enumerate() {
-        let lw = measure_text_width(line, font_size);
+        let lw = fonts.measure_text_width(line, font_size);
         let lx = (w as f32 - lw) * 0.5;
         let cy = h as f32 + pad_y + (idx as f32 + 0.5) * line_height;
-        draw_text_centered_y(&mut out, line, lx, cy, font_size, [255, 255, 255], 1.0);
+        fonts.draw_text_centered_y(&mut out, line, lx, cy, font_size, [255, 255, 255], 1.0);
     }
 
     Ok(out)
@@ -2758,7 +2753,7 @@ fn paint_on_image<F: FnOnce(&mut Pixmap)>(img: &mut RgbaImage, draw: F) {
 
 /// Rasterize only the affected rectangle. Leave a small guard band for
 /// antialiasing, with the same pixel grid as the destination.
-fn paint_region(
+pub(crate) fn paint_region(
     img: &mut RgbaImage,
     [x, y, w, h]: [f32; 4],
     draw: impl FnOnce(&mut Pixmap, Transform),
@@ -2828,8 +2823,9 @@ mod tests {
             340.0,
             22.0,
             32.0,
+            false,
         );
-        let h = draw_caption_pill(&mut img, &layout, 1.0);
+        let h = draw_caption_pill(&mut img, &layout, 1.0, CaptionTheme::Dark, [74, 143, 255]);
         assert!(h > 30.0 && h < 160.0);
     }
 
@@ -2855,7 +2851,7 @@ mod tests {
             width_ratio: 0.35,
             label: Some("3D Viewport · Live".to_string()),
         };
-        draw_inset(&mut out, &src, &inset, [74, 143, 255], 1.0, 1.0, false, false, None);
+        draw_inset(&mut out, &src, &inset, [74, 143, 255], 1.0, 1.0, false, false, None, None);
         // Verify bottom-left PiP region now contains cyan pixels from src
         let px = out.get_pixel(80, 220).0;
         assert!(px[2] > 150 && px[1] > 120, "expected cyan PiP pixel, got {:?}", px);
@@ -2888,7 +2884,7 @@ mod tests {
     // Regression: the caption pill must respect the 84% safe width on tiny canvases.
     #[test]
     fn caption_pill_respects_safe_width_on_small_canvas() {
-        let layout = layout_caption_pill(160, "A caption that is far too long for a tiny canvas", 80.0, 23.5, 12.0);
+        let layout = layout_caption_pill(160, "A caption that is far too long for a tiny canvas", 80.0, 23.5, 12.0, false);
         assert!(
             layout.pill_w <= 160.0 * 0.84 + 0.5,
             "pill width {} exceeded 84% of 160",
@@ -2919,7 +2915,7 @@ mod tests {
         };
         let caption_top = 240.0_f32;
         let mut out = RgbaImage::from_pixel(640, 360, Rgba([15, 18, 24, 255]));
-        draw_inset(&mut out, &src, &inset, [74, 143, 255], 1.0, 1.0, false, false, Some(caption_top));
+        draw_inset(&mut out, &src, &inset, [74, 143, 255], 1.0, 1.0, false, false, Some(caption_top), None);
 
         // Cyan PiP pixels mark the inset; the accent frame is blue-dominant too. The
         // caption band (>= caption_top) must be free of inset pixels in the PiP column.

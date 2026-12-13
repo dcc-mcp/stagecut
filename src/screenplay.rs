@@ -571,6 +571,42 @@ impl Camera {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptionPosition {
+    /// Automatically lift caption to top when active spotlights/highlights overlap the bottom third.
+    #[default]
+    Auto,
+    Bottom,
+    Top,
+}
+
+fn is_default_caption_position(pos: &CaptionPosition) -> bool {
+    *pos == CaptionPosition::Auto
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptionTheme {
+    /// Automatically choose frosted light-glass on dark UIs and dark obsidian pill on light UIs.
+    #[default]
+    Auto,
+    Dark,
+    Light,
+}
+
+fn is_default_caption_theme(theme: &CaptionTheme) -> bool {
+    *theme == CaptionTheme::Auto
+}
+
+fn default_caption_scale() -> f32 {
+    1.0
+}
+
+fn is_default_caption_scale(scale: &f32) -> bool {
+    (*scale - 1.0).abs() < 1e-6
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Caption {
@@ -582,6 +618,9 @@ pub struct Caption {
     pub end_ms: i64,
     #[schemars(length(min = 1))]
     pub text: String,
+    /// Optional per-caption placement override (`auto`, `bottom`, or `top`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<CaptionPosition>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -643,11 +682,11 @@ pub enum SpotlightShape {
 }
 
 fn default_dim() -> f32 {
-    0.55
+    0.32
 }
 
 fn default_feather() -> f32 {
-    64.0
+    48.0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -769,37 +808,12 @@ pub enum ShortcutStyle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum CaptionPosition {
-    #[default]
-    Bottom,
-    Top,
-    /// Automatically lifts captions to top when active spotlights/insets occupy the bottom third,
-    /// and respects 9:16 portrait social UI safe zones.
-    Auto,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum CaptionTheme {
-    #[default]
-    Dark,
-    Light,
-    /// Samples local background luminance to choose frosted light or dark obsidian glass.
-    Auto,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
-#[serde(rename_all = "snake_case")]
 pub enum CaptionStyle {
     #[default]
     Pill,
     Karaoke,
     /// High-contrast centered bold outlined captions tuned for Douyin / TikTok / YouTube Shorts.
     BoldPop,
-}
-
-fn default_caption_scale() -> f32 {
-    1.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -826,11 +840,14 @@ pub struct Style {
     /// Placement of the optional `edit.chapters` segmented progress bar (default: "top" so native player seek bars never cover it).
     #[serde(default, skip_serializing_if = "is_default_chapter_bar_position")]
     pub chapter_bar_position: ChapterBarPosition,
-    #[serde(default)]
+    /// Caption pill anchor placement (`auto` avoids overlapping bottom spotlights/highlights/lower-thirds, or `bottom`/`top`).
+    #[serde(default, skip_serializing_if = "is_default_caption_position")]
     pub caption_position: CaptionPosition,
-    #[serde(default)]
+    /// Caption pill contrast polarity (`auto` adapts to underlying UI brightness, or `dark`/`light`).
+    #[serde(default, skip_serializing_if = "is_default_caption_theme")]
     pub caption_theme: CaptionTheme,
-    #[serde(default = "default_caption_scale")]
+    /// Caption font size multiplier relative to the canvas-adaptive baseline (0.6..=1.8, default: 1.0).
+    #[serde(default = "default_caption_scale", skip_serializing_if = "is_default_caption_scale")]
     #[schemars(range(min = 0.6, max = 1.8))]
     pub caption_scale: f32,
     #[serde(default)]
@@ -855,9 +872,9 @@ impl Default for Style {
             reduced_motion: false,
             redaction_style: RedactionStyle::Frosted,
             chapter_bar_position: ChapterBarPosition::Top,
-            caption_position: CaptionPosition::Bottom,
-            caption_theme: CaptionTheme::Dark,
-            caption_scale: 1.0,
+            caption_position: CaptionPosition::Auto,
+            caption_theme: CaptionTheme::Auto,
+            caption_scale: default_caption_scale(),
             caption_style: CaptionStyle::Pill,
             font_path: None,
             motion_blur: 0.0,

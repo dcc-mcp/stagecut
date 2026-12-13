@@ -97,6 +97,8 @@ pub struct ScreenshotReport {
     pub dimensions: [u32; 2],
     pub mime_type: String,
     pub output: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -178,6 +180,14 @@ pub fn run_screenshot(req: &ScreenshotRequest) -> Result<ScreenshotReport> {
     let img = capture_single_frame(&source, req.cursor)?;
     save_png_no_overwrite(&img, &req.output)?;
 
+    let mut warnings = Vec::new();
+    if source.kind == SourceKind::Window && is_uniform_frame(&img) {
+        warnings.push(
+            "Target window returned a uniform/blank surface (common when a Chromium, Electron, or WebView2 window is occluded in the background). Bring the window to the foreground (for example via dcc-cua with activate_before: true) before capturing."
+                .to_string(),
+        );
+    }
+
     Ok(ScreenshotReport {
         output: req.output.to_string_lossy().into_owned(),
         dimensions: [img.width(), img.height()],
@@ -187,6 +197,7 @@ pub fn run_screenshot(req: &ScreenshotRequest) -> Result<ScreenshotReport> {
             source,
             cursor: req.cursor,
         },
+        warnings,
     })
 }
 
@@ -479,6 +490,29 @@ fn start_capture_session(
     }
 }
 
+pub(crate) fn is_uniform_frame(img: &RgbaImage) -> bool {
+    let w = img.width();
+    let h = img.height();
+    if w == 0 || h == 0 {
+        return true;
+    }
+    let step_x = (w / 32).max(1);
+    let step_y = (h / 32).max(1);
+    let first = img.get_pixel(0, 0).0;
+    for y in (0..h).step_by(step_y as usize) {
+        for x in (0..w).step_by(step_x as usize) {
+            let px = img.get_pixel(x, y).0;
+            if first[0].abs_diff(px[0]) > 2
+                || first[1].abs_diff(px[1]) > 2
+                || first[2].abs_diff(px[2]) > 2
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn even_dimensions(w: u32, h: u32) -> Result<(u32, u32)> {
     let ew = w & !1;
     let eh = h & !1;
@@ -503,6 +537,23 @@ fn crop_to_even(img: RgbaImage, ew: u32, eh: u32) -> RgbaImage {
 mod timing_tests {
     use super::*;
     use crate::media::available_video_formats;
+
+    #[test]
+    fn uniform_frame_detector_distinguishes_blank_and_ui_frames() {
+        let white = RgbaImage::from_pixel(320, 200, image::Rgba([255, 255, 255, 255]));
+        assert!(is_uniform_frame(&white));
+
+        let black = RgbaImage::from_pixel(320, 200, image::Rgba([0, 0, 0, 255]));
+        assert!(is_uniform_frame(&black));
+
+        let mut ui = RgbaImage::from_pixel(320, 200, image::Rgba([24, 24, 28, 255]));
+        for y in 40..120 {
+            for x in 60..220 {
+                ui.put_pixel(x, y, image::Rgba([240, 244, 250, 255]));
+            }
+        }
+        assert!(!is_uniform_frame(&ui));
+    }
 
     #[test]
     fn delayed_capture_preserves_wall_clock_duration_and_video_pts() -> Result<()> {

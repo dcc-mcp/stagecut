@@ -37,7 +37,9 @@ object with optional `caption`, `highlights`, and `redactions`. Use pixel
 rectangles with `x`, `y`, `width`, and `height` within the source image.
 Plain redaction rectangles produce opaque frosted panels. To choose a style, use
 `{"rect":{"x":10,"y":12,"width":96,"height":24},"style":"solid_black"}`.
-Use `frosted` or `solid_black` for private information. For cosmetic effects,
-`blur` and `pixelate` accept a `strength` of 4–128 source pixels.
+Use `frosted` or `solid_black` for sensitive credentials/secrets. For cosmetic privacy
+in UI screenshots (emails, usernames, non-secret workspace paths), prefer soft
+spotlight-style `"blur"` (`strength: 12–18`, translucent frosted bokeh veil) so the
+redacted region feels natural rather than looking like a broken black/white box.
 Annotation works without FFmpeg. Open the rendered PNGs and verify legibility
 and every mask before sharing.

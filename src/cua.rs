@@ -17,16 +17,31 @@ fn run(args: &[&str]) -> Result<Output> {
 #[cfg(windows)]
 fn dccmcp_path() -> Result<std::path::PathBuf> {
     // Windows searches the parent process's executable directory ahead of PATH.
-    // Use the DCCMCP installation selected by the caller's PATH.
+    // Use the DCCMCP installation selected by the caller's PATH, then fall back
+    // to standard user installation directories.
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .find_map(|dir| {
-            dir.join("dccmcp.exe")
-                .canonicalize()
-                .ok()
-                .filter(|path| path.is_file())
-        })
-        .context("Cannot find dccmcp.exe on PATH")
+    if let Some(found) = std::env::split_paths(&path).find_map(|dir| {
+        dir.join("dccmcp.exe")
+            .canonicalize()
+            .ok()
+            .filter(|path| path.is_file())
+    }) {
+        return Ok(found);
+    }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let base = std::path::PathBuf::from(local_app_data);
+        for candidate in [
+            base.join("dcc-mcp").join("bin").join("dccmcp.exe"),
+            base.join("DCC Buddy").join("dccmcp.exe"),
+        ] {
+            if let Ok(resolved) = candidate.canonicalize() {
+                if resolved.is_file() {
+                    return Ok(resolved);
+                }
+            }
+        }
+    }
+    anyhow::bail!("Cannot find dccmcp.exe on PATH or in standard installation directories")
 }
 
 #[cfg(not(windows))]
