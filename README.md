@@ -151,6 +151,7 @@ StageCut follows the `dcc-mcp-update-policy/v1` contract (`ask` by default, `aut
 stagecut update policy show --json               # Inspect persisted policy (default: ask)
 stagecut update policy set auto --yes --json     # Opt into automatic same-major updates
 stagecut update apply --json                     # Verify SHA256SUMS and update runtime + Skills
+stagecut update apply --auto --json              # Apply only when policy=auto & same-major
 ```
 
 `stagecut update apply` verifies the platform archive and Skill packages against the published SHA256 list before replacing an official archive installation. Matching older StageCut Skills across installed agent skill directories are refreshed in lockstep with the runtime (`reload_required: true` when refreshed; restart or reload the agent to pick up updated Skills). Package-manager installations should update through their installer.

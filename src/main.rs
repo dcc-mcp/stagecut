@@ -62,6 +62,9 @@ enum Command {
         /// Authorize download and replacement of the runtime and official Skills
         #[arg(long)]
         apply: bool,
+        /// Revalidate `policy == auto` and same-major guard before applying without prompting
+        #[arg(long, requires = "apply", conflicts_with = "check")]
+        auto: bool,
     },
 
     /// Check or start the shared project-owned DCC-CUA runtime
@@ -199,7 +202,11 @@ enum UpdateAction {
     /// Check for the latest published version
     Check,
     /// Authorize download and replacement of the runtime and official Skills
-    Apply,
+    Apply {
+        /// Revalidate `policy == auto` and same-major guard before applying without prompting
+        #[arg(long)]
+        auto: bool,
+    },
     /// Read or update the StageCut automatic update policy
     Policy {
         #[command(subcommand)]
@@ -261,6 +268,19 @@ fn load_and_compile(screenplay_path: &PathBuf) -> Result<CompiledStory> {
     CompiledStory::compile(&sp, screenplay_path, &info)
 }
 
+fn supports_update_notice(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Doctor
+            | Command::Record { .. }
+            | Command::Screenshot { .. }
+            | Command::Annotate { .. }
+            | Command::EncodeCapture { .. }
+            | Command::Render { .. }
+            | Command::EnsureCua { .. }
+    )
+}
+
 fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
     let compact = cli.json;
     match cli.command {
@@ -278,14 +298,15 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             action,
             check,
             apply,
+            auto,
         } => match action {
             Some(action) => {
-                if check || apply {
-                    bail!("--check and --apply cannot be combined with `update` subcommands");
+                if check || apply || auto {
+                    bail!("--check, --apply, and --auto cannot be combined with `update` subcommands");
                 }
                 match action {
                     UpdateAction::Check => emit_json(&update::check()?, compact)?,
-                    UpdateAction::Apply => emit_json(&update::apply()?, compact)?,
+                    UpdateAction::Apply { auto } => emit_json(&update::apply(auto)?, compact)?,
                     UpdateAction::Policy { action } => match action.unwrap_or(PolicyAction::Show) {
                         PolicyAction::Show => emit_json(&update::policy::show()?, compact)?,
                         PolicyAction::Set { policy, yes } => {
@@ -296,7 +317,7 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             }
             None => {
                 if apply {
-                    emit_json(&update::apply()?, compact)?;
+                    emit_json(&update::apply(auto)?, compact)?;
                 } else {
                     emit_json(&update::check()?, compact)?;
                 }
@@ -448,17 +469,18 @@ fn main() -> ExitCode {
     };
 
     let json_err = cli.json;
-    let cached_update = if matches!(&cli.command, Command::Update { .. }) {
-        None
-    } else {
+    let is_doctor = matches!(&cli.command, Command::Doctor);
+    let cached_update = if supports_update_notice(&cli.command) {
         update::cached_status()
+    } else {
+        None
     };
     if !json_err {
         update::report_notice(cached_update.as_ref(), false);
     }
     match run(cli, cached_update.as_ref()) {
         Ok(()) => {
-            if json_err {
+            if json_err && !is_doctor {
                 update::report_notice(cached_update.as_ref(), true);
             }
             ExitCode::SUCCESS
@@ -491,7 +513,8 @@ mod tests {
             Command::Update {
                 action: Some(UpdateAction::Check),
                 check: false,
-                apply: false
+                apply: false,
+                auto: false
             }
         ));
 
@@ -499,9 +522,21 @@ mod tests {
         assert!(matches!(
             cli.command,
             Command::Update {
-                action: Some(UpdateAction::Apply),
+                action: Some(UpdateAction::Apply { auto: false }),
                 check: false,
-                apply: false
+                apply: false,
+                auto: false
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["stagecut", "update", "apply", "--auto"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Update {
+                action: Some(UpdateAction::Apply { auto: true }),
+                check: false,
+                apply: false,
+                auto: false
             }
         ));
 
@@ -512,7 +547,8 @@ mod tests {
             Command::Update {
                 action: None,
                 check: true,
-                apply: false
+                apply: false,
+                auto: false
             }
         ));
 
@@ -522,10 +558,24 @@ mod tests {
             Command::Update {
                 action: None,
                 check: false,
-                apply: true
+                apply: true,
+                auto: false
             }
         ));
 
+        let cli = Cli::try_parse_from(["stagecut", "update", "--apply", "--auto"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Update {
+                action: None,
+                check: false,
+                apply: true,
+                auto: true
+            }
+        ));
+
+        assert!(Cli::try_parse_from(["stagecut", "update", "--auto"]).is_err());
+        assert!(Cli::try_parse_from(["stagecut", "update", "--check", "--auto"]).is_err());
         assert!(Cli::try_parse_from(["stagecut", "update", "--check", "--apply"]).is_err());
         assert!(Cli::try_parse_from(["stagecut", "update", "check", "--check"]).is_err());
         assert!(Cli::try_parse_from(["stagecut", "update", "apply", "--apply"]).is_err());
@@ -536,11 +586,43 @@ mod tests {
             ["stagecut", "update", "--apply", "check"].as_slice(),
             ["stagecut", "update", "--check", "apply"].as_slice(),
             ["stagecut", "update", "--apply", "apply"].as_slice(),
+            ["stagecut", "update", "--apply", "--auto", "apply"].as_slice(),
             ["stagecut", "update", "--check", "policy"].as_slice(),
             ["stagecut", "update", "--apply", "policy"].as_slice(),
         ] {
             let cli = Cli::try_parse_from(bad).unwrap();
             assert!(run(cli, None).is_err(), "expected rejection for {bad:?}");
+        }
+
+        for interactive in [
+            ["stagecut", "doctor"].as_slice(),
+            ["stagecut", "record", "--list"].as_slice(),
+            ["stagecut", "screenshot", "--screen", "0", "-o", "out.png"].as_slice(),
+            ["stagecut", "annotate", "in.png", "ann.json", "-o", "out.png"].as_slice(),
+            ["stagecut", "encode-capture", "manifest.json"].as_slice(),
+            ["stagecut", "render", "sp.json"].as_slice(),
+            ["stagecut", "ensure-cua", "--status"].as_slice(),
+        ] {
+            let cli = Cli::try_parse_from(interactive).unwrap();
+            assert!(
+                supports_update_notice(&cli.command),
+                "expected notice enabled for {interactive:?}"
+            );
+        }
+
+        for bypassed in [
+            ["stagecut", "schema"].as_slice(),
+            ["stagecut", "validate", "sp.json"].as_slice(),
+            ["stagecut", "inspect", "v.mp4"].as_slice(),
+            ["stagecut", "frame", "sp.json", "--at-ms", "0", "-o", "f.png"].as_slice(),
+            ["stagecut", "motion", "sp.json"].as_slice(),
+            ["stagecut", "update", "check"].as_slice(),
+        ] {
+            let cli = Cli::try_parse_from(bypassed).unwrap();
+            assert!(
+                !supports_update_notice(&cli.command),
+                "expected notice bypassed for {bypassed:?}"
+            );
         }
 
         let cli = Cli::try_parse_from(["stagecut", "update", "policy"]).unwrap();

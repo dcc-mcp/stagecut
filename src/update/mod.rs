@@ -37,6 +37,8 @@ pub struct Status {
     update_command: Option<&'static str>,
     policy_command: &'static str,
     refreshes_skills: bool,
+    skills_refreshed: usize,
+    reload_required: bool,
 }
 
 impl Cache {
@@ -125,6 +127,8 @@ fn status(latest: String) -> Result<Status> {
         update_command: update_available.then_some(APPLY),
         policy_command: policy::POLICY_COMMAND,
         refreshes_skills: true,
+        skills_refreshed: 0,
+        reload_required: false,
     })
 }
 
@@ -173,12 +177,21 @@ fn file_lock(path: &Path) -> Result<File> {
     Ok(lock)
 }
 
+fn refresh_cache_with(dir: &Path, latest: Option<String>) -> Result<()> {
+    if latest.is_none()
+        && Cache::load(dir).is_some_and(|cache| cache.fresh() && cache.latest.is_some())
+    {
+        return Ok(());
+    }
+    Cache::write(dir, latest)
+}
+
 fn refresh() -> Result<()> {
     let dir = cache_dir().context("Locate StageCut update cache")?;
     fs::create_dir_all(&dir)?;
     let _lock = file_lock(&dir.join("check.lock"))?;
     if !Cache::load(&dir).is_some_and(|cache| cache.fresh()) {
-        Cache::write(&dir, latest_version().ok())?;
+        refresh_cache_with(&dir, latest_version().ok())?;
     }
     Ok(())
 }
@@ -260,8 +273,33 @@ pub fn check() -> Result<Status> {
     status(latest)
 }
 
-pub fn apply() -> Result<install::Report> {
+fn validate_auto_apply(status: &Status) -> Result<()> {
+    if status.policy != UpdatePolicy::Auto {
+        bail!(
+            "Automatic update refused because update policy is `{}` (not `auto`). Ask the user for approval before running `{APPLY}`.",
+            status.policy
+        );
+    }
+    if status.update_available {
+        let current_ver = stable(CURRENT)?;
+        let latest_ver = stable(&status.latest_version)?;
+        if !policy::allows_auto_apply(status.policy, &current_ver, &latest_ver) {
+            bail!(
+                "Automatic update refused for v{} → v{} (same_major={}). Ask the user for explicit approval and run `{APPLY}` without `--auto`.",
+                CURRENT,
+                status.latest_version,
+                status.same_major
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn apply(auto: bool) -> Result<install::Report> {
     let available = check()?;
+    if auto {
+        validate_auto_apply(&available)?;
+    }
     install::apply(available)
 }
 
@@ -302,6 +340,8 @@ mod tests {
             assert_eq!(major_status.update_command, Some(APPLY));
             assert_eq!(major_status.policy_command, policy::POLICY_COMMAND);
             assert!(major_status.refreshes_skills);
+            assert_eq!(major_status.skills_refreshed, 0);
+            assert!(!major_status.reload_required);
 
             cache.checked_at = 0;
             assert!(!cache.fresh());
@@ -309,6 +349,8 @@ mod tests {
             assert!(!current_status.update_available);
             assert!(current_status.same_major);
             assert!(!current_status.auto_eligible);
+            assert_eq!(current_status.skills_refreshed, 0);
+            assert!(!current_status.reload_required);
         });
     }
 
@@ -323,6 +365,7 @@ mod tests {
             assert!(ask_status.same_major);
             assert!(!ask_status.auto_eligible);
             assert_eq!(ask_status.policy, UpdatePolicy::Ask);
+            assert!(validate_auto_apply(&ask_status).is_err());
 
             policy::set(UpdatePolicy::Auto, true).unwrap();
             let s = status(next_patch).unwrap();
@@ -333,12 +376,29 @@ mod tests {
             assert_eq!(s.update_command, Some("stagecut update apply"));
             assert_eq!(s.policy_command, "stagecut update policy set auto --yes");
             assert!(s.refreshes_skills);
+            assert_eq!(s.skills_refreshed, 0);
+            assert!(!s.reload_required);
+            assert!(validate_auto_apply(&s).is_ok());
+
+            let up_to_date = status(CURRENT.into()).unwrap();
+            assert!(validate_auto_apply(&up_to_date).is_ok());
 
             let cross_major = format!("{}.0.0", cur.major + 1);
             let major_auto = status(cross_major).unwrap();
             assert!(major_auto.update_available);
             assert!(!major_auto.same_major);
             assert!(!major_auto.auto_eligible);
+            let err = validate_auto_apply(&major_auto).unwrap_err();
+            assert!(err.to_string().contains("Ask the user"));
         });
+    }
+
+    #[test]
+    fn failed_worker_refresh_does_not_clobber_fresh_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        Cache::write(dir.path(), Some("0.6.0".into())).unwrap();
+        refresh_cache_with(dir.path(), None).unwrap();
+        let loaded = Cache::load(dir.path()).unwrap();
+        assert_eq!(loaded.latest.as_deref(), Some("0.6.0"));
     }
 }

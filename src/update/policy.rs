@@ -13,6 +13,7 @@ use super::{home, now};
 pub const SCHEMA_VERSION: u32 = 1;
 pub const POLICY_FILE: &str = "update-policy.json";
 pub const POLICY_COMMAND: &str = "stagecut update policy set auto --yes";
+const MAX_POLICY_BYTES: usize = 4096;
 
 #[cfg(test)]
 std::thread_local! {
@@ -115,7 +116,18 @@ pub fn load_from_dir(dir: &Path) -> Result<PolicyState> {
                 .with_context(|| format!("Read StageCut update policy from {}", path.display()))
         }
     };
-    let state: PolicyState = serde_json::from_reader(file.take(4096))
+    let mut buf = Vec::new();
+    file.take((MAX_POLICY_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("Read StageCut update policy from {}", path.display()))?;
+    if buf.len() > MAX_POLICY_BYTES {
+        bail!(
+            "StageCut update policy file {} exceeds {} bytes",
+            path.display(),
+            MAX_POLICY_BYTES
+        );
+    }
+    let state: PolicyState = serde_json::from_slice(&buf)
         .with_context(|| format!("Parse StageCut update policy in {}", path.display()))?;
     if state.schema_version != SCHEMA_VERSION {
         bail!(
@@ -181,7 +193,10 @@ pub fn set(policy: UpdatePolicy, yes: bool) -> Result<PolicyReport> {
 }
 
 fn is_truthy(value: Option<&str>) -> bool {
-    matches!(value.map(str::trim), Some("1" | "true" | "TRUE" | "True"))
+    matches!(
+        value.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
 }
 
 pub fn automatic_enabled_with(
@@ -295,6 +310,18 @@ mod tests {
     }
 
     #[test]
+    fn rejects_oversized_policy_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(POLICY_FILE),
+            vec![b' '; MAX_POLICY_BYTES + 1],
+        )
+        .unwrap();
+        let err = load_from_dir(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("exceeds 4096 bytes"));
+    }
+
+    #[test]
     fn automatic_enabled_honors_env_and_off_policy() {
         assert!(automatic_enabled_with(None, None, None, UpdatePolicy::Ask));
         assert!(automatic_enabled_with(None, None, None, UpdatePolicy::Auto));
@@ -313,15 +340,21 @@ mod tests {
         ));
         assert!(!automatic_enabled_with(
             None,
-            Some("1"),
+            Some("YES"),
             None,
             UpdatePolicy::Auto
         ));
         assert!(!automatic_enabled_with(
             None,
             None,
-            Some("1"),
+            Some("On"),
             UpdatePolicy::Auto
+        ));
+        assert!(automatic_enabled_with(
+            Some("false"),
+            Some("0"),
+            Some("off"),
+            UpdatePolicy::Ask
         ));
     }
 }

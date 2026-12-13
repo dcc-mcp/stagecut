@@ -10,7 +10,7 @@ use flate2::read::GzDecoder;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::{client, file_lock, home, stable, Status, CURRENT, RELEASES};
+use super::{client, file_lock, home, stable, Status, UpdatePolicy, CURRENT, RELEASES};
 
 const SKILLS: [&str; 3] = ["stagecut", "pr-demo-video", "dcc-demo-video"];
 const AGENT_SKILL_DIRS: [&str; 17] = [
@@ -33,6 +33,7 @@ const AGENT_SKILL_DIRS: [&str; 17] = [
     ".openclaw",
 ];
 const BUNDLE_LIMIT: u64 = 128 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 4096;
 const EXECUTABLE: &str = if cfg!(windows) {
     "stagecut.exe"
 } else {
@@ -44,6 +45,10 @@ pub struct Report {
     previous_version: &'static str,
     version: String,
     updated: bool,
+    policy: UpdatePolicy,
+    update_command: Option<&'static str>,
+    policy_command: &'static str,
+    refreshes_skills: bool,
     skills_refreshed: usize,
     reload_required: bool,
     bundled_skills: Option<PathBuf>,
@@ -120,6 +125,9 @@ fn extract_file(dir: &Path, path: &Path, input: &mut impl Read, left: &mut u64) 
 
 fn unpack_zip(archive: &Path, dir: &Path) -> Result<()> {
     let mut bundle = zip::ZipArchive::new(File::open(archive)?)?;
+    if bundle.len() > MAX_ARCHIVE_ENTRIES {
+        bail!("Release ZIP archive exceeds maximum entry count ({MAX_ARCHIVE_ENTRIES})");
+    }
     let mut left = BUNDLE_LIMIT;
     for i in 0..bundle.len() {
         let mut entry = bundle.by_index(i)?;
@@ -144,7 +152,12 @@ fn unpack_tar(archive: &Path, dir: &Path) -> Result<()> {
     let mut left = BUNDLE_LIMIT;
     let mut aliases = BTreeMap::new();
     let mut names = BTreeSet::new();
+    let mut entries = 0usize;
     for entry in bundle.entries()? {
+        entries += 1;
+        if entries > MAX_ARCHIVE_ENTRIES {
+            bail!("Release tar archive exceeds maximum entry count ({MAX_ARCHIVE_ENTRIES})");
+        }
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
         if !safe_path(&path) || !names.insert(path.clone()) {
@@ -273,10 +286,15 @@ impl Transaction {
     }
 
     fn restore(self) -> Result<()> {
+        let mut failures = Vec::new();
         for (dst, saved) in self.files.iter().rev() {
             let result = match saved {
                 Previous::File(file) => write_atomic(file, dst),
-                Previous::Absent => fs::remove_file(dst).map_err(Into::into),
+                Previous::Absent => match fs::remove_file(dst) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(err.into()),
+                },
                 #[cfg(unix)]
                 Previous::Link(target) => (|| {
                     let temp = tempfile::tempdir_in(dst.parent().context("Find link parent")?)?;
@@ -287,13 +305,17 @@ impl Transaction {
                 })(),
             };
             if let Err(error) = result {
-                let saved = self.rollback.keep();
-                bail!(
-                    "Rollback failed for {}: {error}. Backups are in {}",
-                    dst.display(),
-                    saved.display()
-                );
+                failures.push(format!("{}: {error}", dst.display()));
             }
+        }
+        if !failures.is_empty() {
+            let saved = self.rollback.keep();
+            bail!(
+                "Rollback failed for {} file(s) ({}). Backups are in {}",
+                failures.len(),
+                failures.join("; "),
+                saved.display()
+            );
         }
         Ok(())
     }
@@ -314,6 +336,20 @@ fn copy_files(src: &Path, dst: &Path, txn: &mut Transaction) -> Result<()> {
     Ok(())
 }
 
+fn unquote(value: &str) -> &str {
+    let trimmed = value.trim();
+    trimmed
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|v| v.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed)
+        .trim()
+}
+
 fn skill_version(dir: &Path, name: &str) -> Result<Option<String>> {
     let Some(meta) = entry_info(dir)? else {
         return Ok(None);
@@ -332,12 +368,24 @@ fn skill_version(dir: &Path, name: &str) -> Result<Option<String>> {
     let Some(frontmatter) = text.split("---").nth(1) else {
         return Ok(None);
     };
-    let homepage = format!("homepage: https://github.com/dcc-mcp/stagecut/blob/main/plugins/stagecut/skills/{name}/SKILL.md");
-    if !frontmatter.lines().any(|l| l.trim() == homepage) {
+    let has_name = frontmatter.lines().any(|l| {
+        l.trim()
+            .strip_prefix("name:")
+            .is_some_and(|v| unquote(v) == name)
+    });
+    let expected_homepage = format!(
+        "https://github.com/dcc-mcp/stagecut/blob/main/plugins/stagecut/skills/{name}/SKILL.md"
+    );
+    let has_homepage = frontmatter.lines().any(|l| {
+        l.trim()
+            .strip_prefix("homepage:")
+            .is_some_and(|v| unquote(v) == expected_homepage)
+    });
+    if !has_name || !has_homepage {
         return Ok(None);
     }
     Ok(frontmatter.lines().find_map(|l| {
-        let s = l.trim().strip_prefix("version:")?.trim().trim_matches('"');
+        let s = unquote(l.trim().strip_prefix("version:")?);
         stable(s).ok().map(|v| v.to_string())
     }))
 }
@@ -433,11 +481,35 @@ fn smoke(bin: &Path, version: &str) -> Result<()> {
     Ok(())
 }
 
+fn replace_with_backup(
+    exe_path: &Path,
+    backup_path: &Path,
+    replace_fn: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    fs::copy(exe_path, backup_path).context("Back up current StageCut executable")?;
+    if let Err(err) = replace_fn() {
+        if !exe_path.exists() {
+            if let Err(restore_err) = write_atomic(backup_path, exe_path) {
+                return Err(err).context(format!(
+                    "Executable replacement failed and backup restore to {} failed: {restore_err}",
+                    exe_path.display()
+                ));
+            }
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub(super) fn apply(status: Status) -> Result<Report> {
     let mut report = Report {
         previous_version: CURRENT,
         version: CURRENT.into(),
         updated: false,
+        policy: status.policy,
+        update_command: status.update_command,
+        policy_command: status.policy_command,
+        refreshes_skills: true,
         skills_refreshed: 0,
         reload_required: false,
         bundled_skills: None,
@@ -524,6 +596,7 @@ pub(super) fn apply(status: Status) -> Result<Report> {
             .tempdir_in(dir)?,
         files: Vec::new(),
     };
+    let exe_backup = txn.rollback.path().join(format!("{EXECUTABLE}.bak"));
     let commit = (|| -> Result<usize> {
         for entry in fs::read_dir(&staged)? {
             let entry = entry?;
@@ -538,16 +611,19 @@ pub(super) fn apply(status: Status) -> Result<Report> {
             }
         }
         let refreshed = skills_install(&skills, &dest, &status.latest_version, &mut txn)?;
-        self_replace::self_replace(&new_exe)?;
+        replace_with_backup(&path, &exe_backup, || {
+            self_replace::self_replace(&new_exe).map_err(Into::into)
+        })?;
         Ok(refreshed)
     })();
     match commit {
         Ok(refreshed) => {
             report.version = status.latest_version;
             report.updated = true;
-            report.bundled_skills = Some(dest);
+            report.update_command = None;
             report.skills_refreshed = refreshed;
             report.reload_required = refreshed > 0;
+            report.bundled_skills = Some(dest);
             Ok(report)
         }
         Err(error) => {
@@ -664,29 +740,131 @@ mod tests {
         roots.insert(windsurf_skills.clone());
         roots.insert(openclaw_skills.clone());
 
+        let impostor_root = root.path().join("home").join(".cursor").join("skills");
+        let impostor = impostor_root.join("stagecut");
+        fs::create_dir_all(&impostor).unwrap();
+        fs::write(
+            impostor.join("SKILL.md"),
+            "---\nname: impostor-skill\nmetadata:\n  dcc-mcp:\n    version: \"0.5.0\"\n  openclaw:\n    homepage: https://github.com/dcc-mcp/stagecut/blob/main/plugins/stagecut/skills/stagecut/SKILL.md\n---\nimpostor\n",
+        )
+        .unwrap();
+        roots.insert(impostor_root);
+
+        let quoted_root = root.path().join("home").join(".claude").join("skills");
+        let quoted = quoted_root.join("stagecut");
+        fs::create_dir_all(&quoted).unwrap();
+        fs::write(
+            quoted.join("SKILL.md"),
+            "---\nname: 'stagecut'\nmetadata:\n  dcc-mcp:\n    version: '0.5.0'\n  openclaw:\n    homepage: 'https://github.com/dcc-mcp/stagecut/blob/main/plugins/stagecut/skills/stagecut/SKILL.md'\n---\nquoted\n",
+        )
+        .unwrap();
+        roots.insert(quoted_root);
+
         let mut txn = Transaction {
             rollback: tempfile::tempdir().unwrap(),
             files: Vec::new(),
         };
         let refreshed = skills_install_in(&src, &dest, "0.6.0", &roots, &mut txn).unwrap();
-        assert_eq!(refreshed, 1);
+        assert_eq!(refreshed, 2);
         assert!(fs::read_to_string(old_stagecut.join("SKILL.md"))
+            .unwrap()
+            .contains("0.6.0"));
+        assert!(fs::read_to_string(quoted.join("SKILL.md"))
             .unwrap()
             .contains("0.6.0"));
         assert!(fs::read_to_string(unrelated.join("SKILL.md"))
             .unwrap()
             .contains("other"));
+        assert!(fs::read_to_string(impostor.join("SKILL.md"))
+            .unwrap()
+            .contains("impostor"));
 
         let report = Report {
             previous_version: CURRENT,
             version: "0.6.0".into(),
             updated: true,
+            policy: UpdatePolicy::Auto,
+            update_command: None,
+            policy_command: super::super::policy::POLICY_COMMAND,
+            refreshes_skills: true,
             skills_refreshed: refreshed,
             reload_required: refreshed > 0,
             bundled_skills: Some(dest),
         };
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["reload_required"], true);
-        assert_eq!(json["skills_refreshed"], 1);
+        assert_eq!(json["skills_refreshed"], 2);
+        assert_eq!(json["policy"], "auto");
+        assert_eq!(json["refreshes_skills"], true);
+    }
+
+    #[test]
+    fn restore_continues_on_error_and_preserves_backup_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        let third = root.path().join("third");
+        let replacement = root.path().join("replacement");
+        fs::write(&first, "orig-1").unwrap();
+        fs::write(&second, "orig-2").unwrap();
+        fs::write(&third, "orig-3").unwrap();
+        fs::write(&replacement, "new").unwrap();
+
+        let mut txn = Transaction {
+            rollback: tempfile::tempdir().unwrap(),
+            files: Vec::new(),
+        };
+        txn.replace(&replacement, &first).unwrap();
+        txn.replace(&replacement, &second).unwrap();
+        txn.replace(&replacement, &third).unwrap();
+
+        // Break the backup for `second` so restoring `second` fails mid-rollback.
+        if let Previous::File(ref backup_second) = txn.files[1].1 {
+            fs::remove_file(backup_second).unwrap();
+        }
+        let backup_root = txn.rollback.path().to_path_buf();
+        let err = txn.restore().unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("second"), "{msg}");
+        assert!(
+            backup_root.exists(),
+            "rollback directory should be preserved"
+        );
+        assert_eq!(fs::read_to_string(&first).unwrap(), "orig-1");
+        assert_eq!(fs::read_to_string(&third).unwrap(), "orig-3");
+        let _ = fs::remove_dir_all(backup_root);
+    }
+
+    #[test]
+    fn restores_missing_exe_backup_if_self_replace_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join(EXECUTABLE);
+        let backup = root.path().join(format!("{EXECUTABLE}.bak"));
+        fs::write(&exe, b"original-exe").unwrap();
+
+        let err = replace_with_backup(&exe, &backup, || {
+            fs::remove_file(&exe).unwrap();
+            bail!("simulated self_replace failure");
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated self_replace failure"));
+        assert_eq!(fs::read(&exe).unwrap(), b"original-exe");
+    }
+
+    #[test]
+    fn unpack_zip_rejects_archives_exceeding_max_entries() {
+        use std::io::Write as _;
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("many.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&archive).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        for i in 0..=MAX_ARCHIVE_ENTRIES {
+            writer.start_file(format!("f{i}.txt"), opts).unwrap();
+            writer.write_all(b"x").unwrap();
+        }
+        writer.finish().unwrap();
+
+        let err = unpack_zip(&archive, &root.path().join("out")).unwrap_err();
+        assert!(err.to_string().contains("maximum entry count"));
     }
 }
