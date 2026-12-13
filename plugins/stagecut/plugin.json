@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "stagecut",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Record desktop, browser, and DCC-MCP workflows and render declarative JSON screenplays into shareable MP4 demos, VP9 WebM PR videos, and annotated screenshots.",
   "author": {
     "name": "DCC-MCP",
