@@ -100,7 +100,25 @@ Use `cursor_style: "auto"` and `shortcut_style: "keycaps"` under `edit.style` fo
 
 ## Install Agent Skills & Plugins
 
-StageCut ships a canonical multi-platform Agent Plugin under [`plugins/stagecut/`](plugins/stagecut/) and is also integrated into [`dcc-mcp/dcc-mcp-agent-plugins`](https://github.com/dcc-mcp/dcc-mcp-agent-plugins):
+### Offline Skills Bundle Walkthrough · 14 seconds
+
+[![StageCut offline all-in-one skills bundle installation and verification](assets/showcase/install-offline-skills-thumb.png)](assets/showcase/install-offline-skills.mp4)
+
+[▶ Watch the Offline Install Walkthrough (MP4)](assets/showcase/install-offline-skills.mp4)
+
+StageCut provides **three installation paths** so teams can choose between the full DCC-MCP ecosystem, lightweight online registry installs, or **zero-network self-contained release bundles** (with prebuilt CLI + LGPL 2.1 FFmpeg 8.1 runtime included):
+
+### Option 1 · Full DCC-MCP Skills Suite (`dcc-mcp-agent-plugins`)
+
+Install the complete multi-DCC plugin pack (Maya, Blender, Houdini, 3ds Max, Unreal Engine, Photoshop, DCC-CUA, and StageCut) across coding agents:
+
+| Platform | Command |
+| --- | --- |
+| **skills.sh** (Antigravity, Cursor, Windsurf, Gemini CLI, Copilot, OpenCode, Cline) | `npx --yes skills@1.5.22 add dcc-mcp/dcc-mcp-agent-plugins --skill '*' --copy --yes` |
+| **Claude Code** | `/plugin marketplace add dcc-mcp/dcc-mcp-agent-plugins` |
+| **Codex** | `codex plugin marketplace add dcc-mcp/dcc-mcp-agent-plugins` → `codex plugin add dcc-mcp-agent-plugins` |
+
+### Option 2 · Standalone StageCut Skills (Online)
 
 | Platform | Install Command |
 | --- | --- |
@@ -109,8 +127,41 @@ StageCut ships a canonical multi-platform Agent Plugin under [`plugins/stagecut/
 | **Claude Code** | `/plugin marketplace add dcc-mcp/stagecut` → `/plugin install stagecut@stagecut` |
 | **Codex** | `codex plugin marketplace add dcc-mcp/stagecut` → `codex plugin add stagecut@stagecut` |
 | **CodeBuddy** | `codebuddy plugin marketplace add dcc-mcp/stagecut` → `codebuddy plugin install stagecut@stagecut` |
-| **ClawHub / OpenClaw** | `npx --yes clawhub@0.24.1 install @loonghao/stagecut` |
+| **SkillHub / ClawHub / OpenClaw** | Install `@loonghao/stagecut` or search `stagecut` on SkillHub |
 | **npm** | `npm install @dcc-mcp/stagecut-skills` |
+
+> **Zero-binary registry installs (SkillHub / ClawHub / Smithery)**: public Skill registries prohibit `.exe`, `.dll`, and `.cmd` inside Skill archives. Use the included pure-Python bootstrapper (`plugins/stagecut/skills/stagecut/scripts/stagecut.py`) to download the verified GitHub Release binary + LGPL 2.1 FFmpeg 8.1 runtime (`SHA256SUMS.txt`-checked) into `~/.local/stagecut` and configure `STAGECUT_FFMPEG_DIR` automatically:
+>
+> ```bash
+> python scripts/stagecut.py --ensure-runtime --json         # Inspect readiness / print plan
+> python scripts/stagecut.py --ensure-runtime --yes --json   # Download, verify SHA-256, install & doctor
+> python scripts/stagecut.py doctor --json                   # Cross-platform launcher pass-through
+> ```
+
+### Option 3 · Offline / Restricted-Network Self-Contained Bundle (GitHub Releases)
+
+For environments with restricted internet access or air-gapped workstations, download a single **`stagecut-skills-bundle-<version>-<platform>.zip`** archive from [GitHub Releases](https://github.com/dcc-mcp/stagecut/releases) (`windows-x86_64`, `linux-x86_64`, or `macos-arm64`).
+
+Every offline bundle includes:
+- All 9 canonical Agent Skills (`stagecut`, `pr-demo-video`, `dcc-demo-video`, ...)
+- Multi-platform plugin manifests for **Antigravity, Codex, Claude Code, Cursor, and OpenClaw**
+- Prebuilt **`stagecut` CLI + replaceable LGPL 2.1 FFmpeg 8.1 shared libraries** inside `stagecut/runtime/` + `INSTALL.md`
+
+```bash
+# Windows PowerShell — extract directly into your agent skills/plugins folder and verify offline
+Expand-Archive .\stagecut-skills-bundle-0.5.0-windows-x86_64.zip -DestinationPath "$env:USERPROFILE\.gemini\config\plugins" -Force
+.\stagecut\skills\stagecut\scripts\stagecut.cmd doctor --json
+
+# macOS / Linux — extract and verify self-contained FFmpeg runtime offline
+tar -xzf stagecut-skills-bundle-0.5.0-linux-x86_64.zip || unzip stagecut-skills-bundle-0.5.0-linux-x86_64.zip
+./stagecut/skills/stagecut/scripts/stagecut.sh doctor --json
+```
+
+The bundled wrapper scripts (`stagecut.cmd` / `stagecut.sh`) automatically detect the co-located `runtime/` folder and configure `STAGECUT_FFMPEG_DIR` — zero extra downloads or `PATH` edits needed. To build an offline bundle locally from a runtime archive or folder:
+
+```bash
+python scripts/package_skills.py --runtime-dir windows-x86_64=/path/to/stagecut-runtime
+```
 
 ## Included skills
 
@@ -158,7 +209,9 @@ stagecut update apply --auto --json              # Apply only when policy=auto &
 
 Set `STAGECUT_NO_UPDATE_CHECK=1`, `DCC_MCP_DISABLE_UPDATE_CHECK=1`, `CI=1`, or `stagecut update policy set off` to disable automatic checks. Explicit update commands still work.
 
-## Automated PR Demo Videos in Any Repository
+## Automated PR & Release Demo Videos in Any Repository
+
+### Embed Video on Pull Requests (`pr-demo-video.yml`)
 
 Add a workflow calling StageCut's reusable PR demo Action:
 
@@ -170,7 +223,7 @@ on:
 
 jobs:
   pr-demo:
-    uses: dcc-mcp/stagecut/.github/workflows/pr-demo-video.yml@v0.4.0
+    uses: dcc-mcp/stagecut/.github/workflows/pr-demo-video.yml@main
     with:
       screenplay_path: demos/pr-demo/screenplay.json
       cover_at_ms: 2000
@@ -179,6 +232,28 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+```
+
+### Attach & Embed Feature Demo Videos in GitHub Releases (`release-demo-video.yml`)
+
+Automatically upload a pre-rendered demo video (or render a StageCut `screenplay.json` on the fly) as GitHub Release assets and embed the clickable cover preview right inside every Release's changelog notes:
+
+```yaml
+name: Release Demo Video
+on:
+  release:
+    types: [published]
+
+jobs:
+  release-demo:
+    uses: dcc-mcp/stagecut/.github/workflows/release-demo-video.yml@main
+    with:
+      video_path: docs/showcase/feature-showcase.mp4
+      cover_path: docs/showcase/feature-showcase-cover.png
+      asset_prefix: feature-showcase
+      section_title: Feature Showcase Video
+    permissions:
+      contents: write
 ```
 
 ## Build from Source

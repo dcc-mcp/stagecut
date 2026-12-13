@@ -49,6 +49,30 @@ languages, and recordings. Subtitle-only cues can omit `audio`.
   subtitle files. For a chat video that carries captions in its pixels, render
   the selected language in a transparent graphic with a font that supports it.
 
+## Add fitting background music (BGM)
+
+To add ambient or lo-fi background music to a silent screen recording without
+requiring microphone input, place a `"recorded"` cue spanning `[0, story_duration_ms]`
+with gentle linear gain (`0.30`–`0.45`) and smooth fade-in / fade-out inside the WAV file:
+
+~~~json
+{
+  "version": 1,
+  "source_audio_gain": 0.0,
+  "cues": [
+    {
+      "start_ms": 0,
+      "end_ms": 18000,
+      "gain": 0.4,
+      "audio": { "kind": "recorded", "path": "bgm.wav", "offset_ms": 0 }
+    }
+  ]
+}
+~~~
+
+Render with `stagecut render screenplay.json --narration narration.json -o demo-bgm.mp4 --json`,
+then verify `"audio_streams": 1` via `stagecut inspect demo-bgm.mp4 --json`.
+
 ## Add artwork and motion
 
 Use existing approved assets or create original shapes and graphics locally.

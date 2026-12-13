@@ -248,13 +248,35 @@ jobs:
           node-version: "22"
       - run: python -m pip install --no-cache-dir PyYAML==6.0.3
       - run: python scripts/validate_plugin.py
-      - run: python scripts/package_skills.py
-      - run: python scripts/build_npm_package.py && npm pack ./dist/npm --dry-run
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: runtime-*
           path: dist/runtimes
           merge-multiple: true
+      - name: Package skills, plugin, and self-contained offline platform bundles
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          python scripts/package_skills.py \
+            --runtime-archive "linux-x86_64=dist/runtimes/stagecut-$VERSION-linux-x86_64.tar.gz" \
+            --runtime-archive "macos-arm64=dist/runtimes/stagecut-$VERSION-macos-arm64.tar.gz" \
+            --runtime-archive "windows-x86_64=dist/runtimes/stagecut-$VERSION-windows-x86_64.zip"
+          python scripts/build_npm_package.py && npm pack ./dist/npm --dry-run
+      - name: Smoke-test unpacked Linux offline skills bundle
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          smoke="$RUNNER_TEMP/offline-smoke"
+          rm -rf "$smoke"
+          mkdir -p "$smoke"
+          unzip -q "dist/stagecut-skills-bundle-$VERSION-linux-x86_64.zip" -d "$smoke"
+          test -f "$smoke/stagecut/INSTALL.md"
+          test -f "$smoke/stagecut/skills/stagecut/SKILL.md"
+          test -x "$smoke/stagecut/runtime/stagecut"
+          "$smoke/stagecut/skills/stagecut/scripts/stagecut.sh" --version | grep -Fx "stagecut $VERSION"
+          "$smoke/stagecut/skills/stagecut/scripts/stagecut.sh" doctor --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("self_contained") is True, d'
       - name: Require all archives and generate SHA256SUMS
         env:
           VERSION: ${{ needs.source.outputs.version }}
@@ -269,6 +291,10 @@ jobs:
             cp "dist/runtimes/$file" dist/release/
           done
           cp "dist/stagecut-agent-plugin-$VERSION.zip" dist/release/
+          for plat in linux-x86_64 macos-arm64 windows-x86_64; do
+            test -s "dist/stagecut-skills-bundle-$VERSION-$plat.zip"
+            cp "dist/stagecut-skills-bundle-$VERSION-$plat.zip" dist/release/
+          done
           for skill in stagecut pr-demo-video dcc-demo-video; do
             cp "dist/skills/$skill-$VERSION.zip" dist/release/
           done
@@ -320,6 +346,20 @@ jobs:
           printf '%s\n' *.tar.gz *.zip SHA256SUMS.txt | sort > "$RUNNER_TEMP/expected-assets"
           diff -u "$RUNNER_TEMP/expected-assets" "$RUNNER_TEMP/uploaded-assets"
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft=false
+
+  release-demo-video:
+    needs: [source, github-release]
+    if: needs.source.outputs.tag != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-demo-video.yml
+    with:
+      tag: ${{ needs.source.outputs.tag }}
+      video_path: assets/showcase/install-offline-skills.mp4
+      cover_path: assets/showcase/install-offline-skills-thumb.png
+      asset_prefix: stagecut-offline-skills-install-demo
+      section_title: Offline Skills Bundle Installation & Feature Demo
+      summary: "Includes self-contained `stagecut-skills-bundle-<version>-<platform>.zip` archives with prebuilt `stagecut` CLI + LGPL 2.1 FFmpeg 8.1 runtime for zero-download offline installation."
 
   publish-clawhub:
     needs: [source, github-release]

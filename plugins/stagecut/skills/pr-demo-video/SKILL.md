@@ -90,4 +90,5 @@ or explicitly requested attachment. Otherwise return the artifact paths for
 review. Read the host guide matching the git forge:
 
 - **GitHub Pull Requests** (inline H.264 MP4 with `gh pr edit --attach`, or downloadable evidence): [GitHub PR video guide](references/github-pr-video.md)
+- **GitHub Releases** (automatically attach & embed demo MP4s in Release Notes via `dcc-mcp/stagecut/.github/workflows/release-demo-video.yml`): configure `video_path` or `screenplay_path` on `release: [published]`.
 - **GitLab Merge Requests**: [GitLab MR video guide](references/gitlab-mr-video.md)

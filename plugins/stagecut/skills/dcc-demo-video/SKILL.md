@@ -79,9 +79,9 @@ stagecut record --list --json
 
 ## 3. Compose and review
 
-1. Open with a stable view identifying the tool and scene. Caption the real operation as it occurs, using the command, panel, or control name.
-2. Push in when a node or parameter is difficult to see. Hold through the change, then return to the overview for the result. Keep important scene transitions at normal speed and shorten waits with `edit.clips`.
-3. Hold the verified result for 1.5–3 seconds before fading out. Leave a clean opening for the fade-in. Use `edit.redactions` for sensitive regions and keep important labels clear of both transitions.
+1. Open with a stable view framed inside `edit.backdrop` (`desktop` Dusk/Ocean/Dawn preset by default). Caption each real operation concisely with `caption_position: "auto"` and `caption_theme: "auto"` so subtitles stay high-contrast and never cover spotlighted panels.
+2. Push in with silky `camera` pan+zoom (`[hold, arrive, hold, return]`, `zoom: 1.2–1.65`) when a node, bottom control, or parameter is detailed — always center edge/bottom targets rather than leaving them clipped behind captions. Reserve spotlights for 2–4 focal beats (`dim: 0.24–0.34`, `blur: 4–6`, `feather: 44–56`). Keep important scene transitions at normal speed and shorten waits with `edit.clips`.
+3. Hold the verified result for 1.5–3 seconds before fading out. Leave a clean opening for the fade-in. Use soft `blur` redactions for non-secret workspace text (or opaque `frosted`/`solid_black` for secrets) and keep important labels clear of both transitions.
 4. Inspect key frames with `stagecut frame` and watch the full export. For an instructional showcase, demonstrate a recoverable failure with a safe scene and verify the retry.
 
 For 3D deliverables, complete the separate [model and scene review](references/dcc-capture-recipes.md#model-and-scene-review) before refinement. For host framing, see [DCC capture recipes](references/dcc-capture-recipes.md). For the full checklist, load the StageCut skill and read its Tool Demo Production reference.

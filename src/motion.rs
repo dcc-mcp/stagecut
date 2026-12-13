@@ -72,9 +72,17 @@ struct BezierPath {
 }
 
 #[derive(Debug, Clone)]
+enum SegmentMotion {
+    /// Spring-eased jump between sparse waypoints.
+    Spring(Vec<CursorSample>),
+    /// 1:1 timestamp-synced Catmull-Rom track for dense continuous drags/swipes.
+    Continuous(Vec<CursorSample>),
+}
+
+#[derive(Debug, Clone)]
 pub struct CursorTrack {
     waypoints: Vec<Waypoint>,
-    segments: Vec<Vec<CursorSample>>,
+    segments: Vec<SegmentMotion>,
     reduced_motion: bool,
 }
 
@@ -200,11 +208,40 @@ impl CursorTrack {
         if !story.reduced_motion && waypoints.len() >= 2 {
             let w = story.source_width as f64;
             let h = story.source_height as f64;
-            for pair in waypoints.windows(2) {
-                let start = pair[0].pos;
-                let end = pair[1].pos;
-                let samples = build_segment_samples(start, end, w, h);
-                segments.push(samples);
+            for i in 0..waypoints.len() - 1 {
+                let w0 = &waypoints[i];
+                let w1 = &waypoints[i + 1];
+                let dist = hypot(w1.pos[0] - w0.pos[0], w1.pos[1] - w0.pos[1]);
+                let dt_ms = w1.at_ms - w0.at_ms;
+                if !w0.is_click
+                    && !w1.is_click
+                    && dt_ms > 0.0
+                    && dt_ms <= 110.0
+                    && dist >= 0.5
+                    && dist <= SHORT_MOVE_THRESHOLD_PX
+                {
+                    let p_prev = if i > 0
+                        && !waypoints[i - 1].is_click
+                        && (w0.at_ms - waypoints[i - 1].at_ms) <= 110.0
+                    {
+                        waypoints[i - 1].pos
+                    } else {
+                        w0.pos
+                    };
+                    let p_next = if i + 2 < waypoints.len()
+                        && !waypoints[i + 2].is_click
+                        && (waypoints[i + 2].at_ms - w1.at_ms) <= 110.0
+                    {
+                        waypoints[i + 2].pos
+                    } else {
+                        w1.pos
+                    };
+                    segments.push(SegmentMotion::Continuous(build_continuous_catmull_rom_samples(
+                        p_prev, w0.pos, w1.pos, p_next,
+                    )));
+                } else {
+                    segments.push(SegmentMotion::Spring(build_segment_samples(w0.pos, w1.pos, w, h)));
+                }
             }
         }
 
@@ -249,15 +286,26 @@ impl CursorTrack {
             let w0 = &self.waypoints[i];
             let w1 = &self.waypoints[i + 1];
             if at_ms <= w1.at_ms {
-                let samples = &self.segments[i];
-                if samples.len() <= 1 {
-                    return Some(samples[0]);
-                }
                 let seg_dur_s = ((w1.at_ms - w0.at_ms) / 1000.0).max(0.001);
-                let last_idx = (samples.len() - 1) as f64;
-                let anim_dur_s = (last_idx / SIM_HZ).min(seg_dur_s);
                 let elapsed_s = ((at_ms - w0.at_ms) / 1000.0).max(0.0);
-                let fidx = ((elapsed_s / anim_dur_s) * last_idx).min(last_idx);
+                let (samples, fidx) = match &self.segments[i] {
+                    SegmentMotion::Continuous(samples) => {
+                        if samples.len() <= 1 {
+                            return Some(samples[0]);
+                        }
+                        let last_idx = (samples.len() - 1) as f64;
+                        let frac_seg = (elapsed_s / seg_dur_s).clamp(0.0, 1.0);
+                        (samples, frac_seg * last_idx)
+                    }
+                    SegmentMotion::Spring(samples) => {
+                        if samples.len() <= 1 {
+                            return Some(samples[0]);
+                        }
+                        let last_idx = (samples.len() - 1) as f64;
+                        let anim_dur_s = (last_idx / SIM_HZ).min(seg_dur_s);
+                        (samples, ((elapsed_s / anim_dur_s) * last_idx).min(last_idx))
+                    }
+                };
                 let i0 = (fidx.floor() as usize).min(samples.len() - 1);
                 let i1 = (i0 + 1).min(samples.len() - 1);
                 let frac = fidx - i0 as f64;
@@ -401,6 +449,45 @@ fn insert_approach_waypoint(waypoints: &mut Vec<Waypoint>, target_ms: f64, targe
             button: Button::Left,
         });
     }
+}
+
+fn catmull_rom_point(
+    p_prev: [f64; 2],
+    p0: [f64; 2],
+    p1: [f64; 2],
+    p_next: [f64; 2],
+    t: f64,
+) -> [f64; 2] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let interp = |a: f64, b: f64, c: f64, d: f64| {
+        0.5 * ((2.0 * b)
+            + (-a + c) * t
+            + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
+            + (-a + 3.0 * b - 3.0 * c + d) * t3)
+    };
+    [
+        interp(p_prev[0], p0[0], p1[0], p_next[0]),
+        interp(p_prev[1], p0[1], p1[1], p_next[1]),
+    ]
+}
+
+fn build_continuous_catmull_rom_samples(
+    p_prev: [f64; 2],
+    p0: [f64; 2],
+    p1: [f64; 2],
+    p_next: [f64; 2],
+) -> Vec<CursorSample> {
+    const STEPS: usize = 16;
+    let mut out = Vec::with_capacity(STEPS + 1);
+    for step in 0..=STEPS {
+        let t = step as f64 / STEPS as f64;
+        out.push(CursorSample {
+            position: catmull_rom_point(p_prev, p0, p1, p_next, t),
+            rotation: 0.0,
+        });
+    }
+    out
 }
 
 fn build_segment_samples(
@@ -713,7 +800,8 @@ pub fn smootherstep(t: f64) -> f64 {
     t * t * t * (t * (6.0 * t - 15.0) + 10.0)
 }
 
-/// Evaluate camera `(center_norm, zoom)` at `at_ms` using CSS `cubic-bezier(0.16, 1.0, 0.30, 1.0)`.
+/// Evaluate camera `(center_norm, zoom)` at `at_ms` using smooth S-curve easing
+/// `cubic-bezier(0.32, 0.0, 0.16, 1.0)` and perceptually uniform geometric zoom interpolation.
 pub fn evaluate_camera(
     keyframes: &[CompiledCameraKeyframe],
     at_ms: f64,
@@ -744,10 +832,10 @@ pub fn evaluate_camera(
         0.0
     } else {
         let u = ((at_ms - prev.at_ms as f64) / dt as f64).clamp(0.0, 1.0);
-        cubic_bezier_ease_out(u)
+        cubic_bezier_ease_in_out(u)
     };
 
-    let zoom = prev.zoom + (next.zoom - prev.zoom) * eased;
+    let zoom = prev.zoom * (next.zoom / prev.zoom).powf(eased);
     let min_c = 0.5 / zoom;
     let max_c = 1.0 - min_c;
     let cx = (prev.center_norm[0] + (next.center_norm[0] - prev.center_norm[0]) * eased)
@@ -759,6 +847,32 @@ pub fn evaluate_camera(
         center_norm: [cx, cy],
         zoom,
     }
+}
+
+/// Solve `cubic-bezier(0.32, 0.0, 0.16, 1.0)` via 18-iteration binary search
+/// for smooth camera departures and long silky settles.
+pub fn cubic_bezier_ease_in_out(u: f64) -> f64 {
+    if u <= 0.0 {
+        return 0.0;
+    }
+    if u >= 1.0 {
+        return 1.0;
+    }
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    for _ in 0..18 {
+        let mid = 0.5 * (lo + hi);
+        let mt = 1.0 - mid;
+        let x = 3.0 * mt * mt * mid * 0.32 + 3.0 * mt * mid * mid * 0.16 + mid * mid * mid;
+        if x < u {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let s = 0.5 * (lo + hi);
+    let mt = 1.0 - s;
+    3.0 * mt * s * s + s * s * s
 }
 
 /// Solve `cubic-bezier(0.16, 1.0, 0.30, 1.0)` via 18-iteration binary search,

@@ -8,9 +8,10 @@ use crate::graphics::GraphicLayer;
 use crate::media::VideoInfo;
 use crate::scaling::{fitted_region, Crop};
 use crate::screenplay::{
-    parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, Chapter,
-    ChapterBarPosition, Cover, Event, Inset, Overlay, Platform, Point, Rect, Redaction,
-    CursorStyle, RedactionStyle, Screenplay, ShortcutStyle, Spotlight, TypingDisplay, Watermark, WatermarkPosition, MAX_ZOOM,
+    parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, CaptionPosition,
+    CaptionTheme, Chapter, ChapterBarPosition, Cover, CursorStyle, Event, Inset, Overlay,
+    Platform, Point, Rect, Redaction, RedactionStyle, Screenplay, ShortcutStyle, Spotlight,
+    TypingDisplay, Watermark, WatermarkPosition, MAX_ZOOM,
 };
 
 /// Dedicated non-overlapping strip height reserved for `edit.chapters` so the
@@ -166,6 +167,9 @@ pub struct CompiledStory {
     pub reduced_motion: bool,
     pub redaction_style: RedactionStyle,
     pub chapter_bar_position: ChapterBarPosition,
+    pub caption_position: CaptionPosition,
+    pub caption_theme: CaptionTheme,
+    pub caption_scale: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -284,6 +288,10 @@ impl CompiledStory {
         let camera_response_ms = screenplay.edit.style.camera_response_ms;
         if !camera_response_ms.is_finite() || camera_response_ms <= 0.0 {
             bail!("Invalid camera response");
+        }
+        let caption_scale = screenplay.edit.style.caption_scale;
+        if !caption_scale.is_finite() || !(0.6..=1.6).contains(&caption_scale) {
+            bail!("style.caption_scale must be in 0.6..=1.6");
         }
 
         // Clips validation & story timeline mapping
@@ -701,6 +709,9 @@ impl CompiledStory {
             reduced_motion: screenplay.edit.style.reduced_motion,
             redaction_style: screenplay.edit.style.redaction_style,
             chapter_bar_position: screenplay.edit.style.chapter_bar_position,
+            caption_position: screenplay.edit.style.caption_position,
+            caption_theme: screenplay.edit.style.caption_theme,
+            caption_scale,
         })
     }
 
