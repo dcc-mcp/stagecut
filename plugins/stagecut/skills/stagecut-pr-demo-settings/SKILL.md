@@ -10,7 +10,7 @@ metadata:
     layer: infrastructure
     compatibility: Windows, macOS, and Linux.
     # x-release-please-start-version
-    version: "0.5.0"
+    version: "0.6.0"
     # x-release-please-end
     search-hint: "stagecut pr demo settings pull request demo"
     tags: "stagecut, pr-demo, dcc-mcp"

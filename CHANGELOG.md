@@ -4,6 +4,67 @@
 
 StageCut turns marked screenshots and keywords into timed spotlights, camera moves and highlights. The walkthrough shows desktop framing, double-click feedback and shortcut keys using edited Chrome capture frames.
 
+## [0.6.0](https://github.com/dcc-mcp/stagecut/compare/v0.5.0...v0.6.0) (2026-12-13)
+
+
+### Features
+
+* add storyboard highlights, framing and input cues ([watch the demo](https://github.com/dcc-mcp/stagecut/blob/bb397e5c699fa1c1592b4f7b179905271f747026/assets/showcase/browser-tutorial.mp4)) ([ad7a171](https://github.com/dcc-mcp/stagecut/commit/ad7a171a074e85f12360821ddadd954adad9d229))
+* add storyboard highlights, framing and input cues ([watch the demo](https://github.com/dcc-mcp/stagecut/blob/bb397e5c699fa1c1592b4f7b179905271f747026/assets/showcase/browser-tutorial.mp4)) ([bac598e](https://github.com/dcc-mcp/stagecut/commit/bac598e51d655c2c40c78ebb9a8a4d3e82e688e6))
+* add storyboard highlights, framing and input cues ([watch the demo](https://github.com/dcc-mcp/stagecut/blob/bb397e5c699fa1c1592b4f7b179905271f747026/assets/showcase/browser-tutorial.mp4)) ([022bae0](https://github.com/dcc-mcp/stagecut/commit/022bae0235dd21611da876064376bee6581ee86c))
+* add storyboard highlights, framing and input cues ([watch the demo](https://github.com/dcc-mcp/stagecut/blob/bb397e5c699fa1c1592b4f7b179905271f747026/assets/showcase/browser-tutorial.mp4)) ([dffe8d3](https://github.com/dcc-mcp/stagecut/commit/dffe8d3a6713ded0d527fb1c7e43d3e7cf5ed1c0))
+* add storyboard highlights, framing and input cues ([watch the demo](https://github.com/dcc-mcp/stagecut/blob/bb397e5c699fa1c1592b4f7b179905271f747026/assets/showcase/browser-tutorial.mp4)) ([f84f9f9](https://github.com/dcc-mcp/stagecut/commit/f84f9f9afac7427deb80f18e454b8d830ec3ed0e))
+* add storyboard highlights, framing and input cues ([watch the demo](https://github.com/dcc-mcp/stagecut/blob/bb397e5c699fa1c1592b4f7b179905271f747026/assets/showcase/browser-tutorial.mp4)) ([ab5cfd4](https://github.com/dcc-mcp/stagecut/commit/ab5cfd41a72e81407146fc895ee75dd013080550))
+* add storyboard highlights, framing and input cues ([watch the demo](https://github.com/dcc-mcp/stagecut/blob/bb397e5c699fa1c1592b4f7b179905271f747026/assets/showcase/browser-tutorial.mp4)) ([58123bb](https://github.com/dcc-mcp/stagecut/commit/58123bb35867d195026c61d497508ce20e821a67))
+* add storyboard highlights, framing and input cues ([watch the demo](https://github.com/dcc-mcp/stagecut/blob/bb397e5c699fa1c1592b4f7b179905271f747026/assets/showcase/browser-tutorial.mp4)) ([c313a87](https://github.com/dcc-mcp/stagecut/commit/c313a875f43d333912d8a517da9fdefb8c7eef78))
+* add storyboard highlights, framing and input cues ([watch the demo](https://github.com/dcc-mcp/stagecut/blob/bb397e5c699fa1c1592b4f7b179905271f747026/assets/showcase/browser-tutorial.mp4)) ([128e3a8](https://github.com/dcc-mcp/stagecut/commit/128e3a81e5e64e3114397cf151e603dfbafb9f73))
+* add storyboard highlights, framing and input cues ([watch the demo](https://github.com/dcc-mcp/stagecut/blob/bb397e5c699fa1c1592b4f7b179905271f747026/assets/showcase/browser-tutorial.mp4)) ([d30fdf9](https://github.com/dcc-mcp/stagecut/commit/d30fdf9291a965a6064b6240567bc6948862f8c3))
+* **compositor:** add balanced multi-line captions, live PiP insets, and Houdini 22 GUI showcase ([cac7755](https://github.com/dcc-mcp/stagecut/commit/cac7755c5135252f9683f484ded3943966876e0b))
+* **compositor:** balanced multi-line captions, live PiP insets (edit.insets), and Houdini 22 GUI showcase ([487de9d](https://github.com/dcc-mcp/stagecut/commit/487de9d0b5e203a295abdd81e43cb491db411980))
+* **engine,skills:** add multi-scene editor, explainers, vlog assembly, vibe motion, and multi-provider TTS ([#23](https://github.com/dcc-mcp/stagecut/issues/23)) ([7893f68](https://github.com/dcc-mcp/stagecut/commit/7893f6817a25d3793f4a9d2df83747c1a4ce96dd))
+* polish studio effects, offline skills bundles, WGC capture fix & release demos ([#22](https://github.com/dcc-mcp/stagecut/issues/22)) ([99dfecf](https://github.com/dcc-mcp/stagecut/commit/99dfecfb8b475e0cde2836138a51b2551b6d3427))
+* update DCC Buddy design sources ([d32b466](https://github.com/dcc-mcp/stagecut/commit/d32b4665282b0d2e85e4d767d65ed18073eb551d))
+* **update:** add dcc-mcp-update-policy/v1 canonical CLI, policy, and 17-root skill sync ([#21](https://github.com/dcc-mcp/stagecut/issues/21)) ([9cb3890](https://github.com/dcc-mcp/stagecut/commit/9cb3890d7516463755a64435d46d04e85badb644))
+
+
+### Bug Fixes
+
+* align capture guidance and default frame rate evidence ([9341b53](https://github.com/dcc-mcp/stagecut/commit/9341b53e6e62982cf4ded1315d40dca33edbbb9d))
+* **compositor:** avoid fast-forward pill overlap in top-right watermark ([a1be416](https://github.com/dcc-mcp/stagecut/commit/a1be4167b93fd614393fd3f2586649b1855d61ed))
+* **compositor:** harden watermark layout on small and wide canvases ([d66d2b4](https://github.com/dcc-mcp/stagecut/commit/d66d2b4b16473230292b268202f94f8b75f864f6))
+* **compositor:** keep top-right watermark clear of bottom chapter bar ([66cfc29](https://github.com/dcc-mcp/stagecut/commit/66cfc2915e2a5ab5e90e39d57e33f09e60c01360))
+* **compositor:** prevent inset panic and caption overlap on small canvases ([54c980e](https://github.com/dcc-mcp/stagecut/commit/54c980e544f2790e9e2ec7c9eb1f291673453dd9))
+* isolate Windows capture and preserve elapsed time under load ([ad7a171](https://github.com/dcc-mcp/stagecut/commit/ad7a171a074e85f12360821ddadd954adad9d229))
+* isolate Windows capture and preserve elapsed time under load ([bac598e](https://github.com/dcc-mcp/stagecut/commit/bac598e51d655c2c40c78ebb9a8a4d3e82e688e6))
+* isolate Windows capture and preserve elapsed time under load ([022bae0](https://github.com/dcc-mcp/stagecut/commit/022bae0235dd21611da876064376bee6581ee86c))
+* isolate Windows capture and preserve elapsed time under load ([dffe8d3](https://github.com/dcc-mcp/stagecut/commit/dffe8d3a6713ded0d527fb1c7e43d3e7cf5ed1c0))
+* isolate Windows capture and preserve elapsed time under load ([f84f9f9](https://github.com/dcc-mcp/stagecut/commit/f84f9f9afac7427deb80f18e454b8d830ec3ed0e))
+* isolate Windows capture and preserve elapsed time under load ([ab5cfd4](https://github.com/dcc-mcp/stagecut/commit/ab5cfd41a72e81407146fc895ee75dd013080550))
+* isolate Windows capture and preserve elapsed time under load ([58123bb](https://github.com/dcc-mcp/stagecut/commit/58123bb35867d195026c61d497508ce20e821a67))
+* isolate Windows capture and preserve elapsed time under load ([c313a87](https://github.com/dcc-mcp/stagecut/commit/c313a875f43d333912d8a517da9fdefb8c7eef78))
+* isolate Windows capture and preserve elapsed time under load ([128e3a8](https://github.com/dcc-mcp/stagecut/commit/128e3a81e5e64e3114397cf151e603dfbafb9f73))
+* isolate Windows capture and preserve elapsed time under load ([d30fdf9](https://github.com/dcc-mcp/stagecut/commit/d30fdf9291a965a6064b6240567bc6948862f8c3))
+
+
+### Performance
+
+* reuse held frames and bound overlay rasterization ([ad7a171](https://github.com/dcc-mcp/stagecut/commit/ad7a171a074e85f12360821ddadd954adad9d229))
+* reuse held frames and bound overlay rasterization ([bac598e](https://github.com/dcc-mcp/stagecut/commit/bac598e51d655c2c40c78ebb9a8a4d3e82e688e6))
+* reuse held frames and bound overlay rasterization ([022bae0](https://github.com/dcc-mcp/stagecut/commit/022bae0235dd21611da876064376bee6581ee86c))
+* reuse held frames and bound overlay rasterization ([dffe8d3](https://github.com/dcc-mcp/stagecut/commit/dffe8d3a6713ded0d527fb1c7e43d3e7cf5ed1c0))
+* reuse held frames and bound overlay rasterization ([f84f9f9](https://github.com/dcc-mcp/stagecut/commit/f84f9f9afac7427deb80f18e454b8d830ec3ed0e))
+* reuse held frames and bound overlay rasterization ([ab5cfd4](https://github.com/dcc-mcp/stagecut/commit/ab5cfd41a72e81407146fc895ee75dd013080550))
+* reuse held frames and bound overlay rasterization ([58123bb](https://github.com/dcc-mcp/stagecut/commit/58123bb35867d195026c61d497508ce20e821a67))
+* reuse held frames and bound overlay rasterization ([c313a87](https://github.com/dcc-mcp/stagecut/commit/c313a875f43d333912d8a517da9fdefb8c7eef78))
+* reuse held frames and bound overlay rasterization ([128e3a8](https://github.com/dcc-mcp/stagecut/commit/128e3a81e5e64e3114397cf151e603dfbafb9f73))
+* reuse held frames and bound overlay rasterization ([d30fdf9](https://github.com/dcc-mcp/stagecut/commit/d30fdf9291a965a6064b6240567bc6948862f8c3))
+
+
+### Documentation
+
+* align DCC Buddy recording and evidence guidance ([f765b55](https://github.com/dcc-mcp/stagecut/commit/f765b5553742eee676a4d85adf3164df7c27dfaf))
+* align DCC Buddy recording and evidence guidance ([0447e16](https://github.com/dcc-mcp/stagecut/commit/0447e166a96d62232ff4df7241990b5c0e8008c6))
+
 ## [0.5.0](https://github.com/dcc-mcp/stagecut/compare/v0.4.0...v0.5.0) (2026-12-11)
 
 

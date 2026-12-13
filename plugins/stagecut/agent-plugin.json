@@ -2,7 +2,7 @@
   "schema_version": "1",
   "id": "stagecut",
   "name": "StageCut Agent Plugin",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "runtime": {
     "kind": "stagecut-cli",
     "minimum_cli": "0.4.0",
