@@ -24,32 +24,43 @@ metadata:
     homepage: https://github.com/dcc-mcp/stagecut/blob/main/plugins/stagecut/skills/stagecut/SKILL.md
 ---
 
-# StageCut — Demo Video, PR Walkthrough & Screenshot Toolkit
+# StageCut — Demo Video, PR Walkthrough, CLI & Social Vlog Toolkit
 
-Use StageCut (`stagecut`) to turn live desktop, browser, or DCC-MCP workflows into
-compact H.264 MP4 for chat and social sharing, VP9 WebM for PR demos, and annotated PNG screenshots.
+Use StageCut (`stagecut`) to turn live desktop/browser/DCC workflows, CLI installs, PR diffs, and multi-clip travel vlogs into compact **H.264 MP4** (16:9 YouTube/chat or 9:16 Douyin/TikTok/Shorts), **VP9 WebM** PR demos, seamless looping **GIFs**, and annotated **PNG** screenshots.
 
-## Choose the right format first
+## 0. Context Grounding & Intent Router (Always Run First)
 
-| Situation | Format | Commands |
+1. **Read standing preferences**: run `stagecut profile show --json` to inherit the user's preferred backdrop preset, accent color, language, caption theme/position, and SFX defaults.
+2. **Ground in project or media context**:
+   - **Code / Repo / PR task**: inspect `README.md`, `Cargo.toml` / `pyproject.toml` / `package.json`, `git diff`, and any `icon.svg` / brand assets to extract real install commands, changed behavior, and brand accent colors.
+   - **Vlog / Social short task**: inspect the media folder (`stagecut inspect` / image dimensions) and optional `--bgm` audio (`stagecut detect-beats`) before cutting.
+3. **Route user intent to the matching archetype playbook** (load only the matching file):
+
+| User Intent / Expression | Archetype Playbook | Recommended Output |
 | --- | --- | --- |
-| Static UI state, layout tweak, or Before / After comparison | Annotated PNG screenshot | `stagecut screenshot` → `stagecut annotate` |
-| Interactive web, desktop or DCC walkthrough | H.264 yuv420p MP4 (1280×720 at 30 fps by default) | DCC-CUA + `stagecut record` → `frame` → `render` |
-| PR/MR video | VP9 WebM (10–30 s) | `stagecut render screenplay.json -o pr-demo.webm` |
-| DCC-MCP scene edit, viewport modeling, rigging, or shader showcase | DCC showcase video or side-by-side PNG | `dccmcp` + scoped DCC-CUA + `stagecut record --window <HWND>` → `render` |
+| Product reveal, launch film, feature promo ("发推/官网/宣传片") | [Product launch](references/archetypes/product-launch.md) | 16:9 1080p MP4 (+ optional 9:16 cut) |
+| CLI install, SDK setup, README GIF ("安装教程/CLI/动图") | [CLI install](references/archetypes/cli-install.md) | MP4 or looping GIF (`record-cli` + `Terminal`) |
+| PR/MR review evidence ("PR效果/给Reviewer看") | [PR evidence](references/archetypes/pr-evidence.md) | 1280×720 MP4 / VP9 WebM (`DiffCard` + `Compare`) |
+| Step-by-step tool or UI tutorial ("怎么操作/功能演示") | [Tool walkthrough](references/archetypes/tool-walkthrough.md) | 1280×720 MP4 (`auto-camera` + `step`/`arrow` + `insets`) |
+| Before/After visual comparison ("前后对比/优化差异") | [Before/After](references/archetypes/before-after.md) | `Compare` (`wipe_slider` / `side_by_side`) or annotated PNG |
+| Multi-clip travel/life vlog ("出去玩/剪vlog/混剪") | [Vlog montage](references/archetypes/vlog-montage.md) | `vlog-assemble` + `detect-beats` + `ColorGrade` + `VlogStamp` |
+| Douyin, TikTok, Shorts, YouTube cut ("抖音/TikTok/Shorts") | [Social short](references/archetypes/social-short.md) | 9:16 `1080×1920` (`douyin`/`tiktok`/`shorts`) + `BoldPop` captions |
+| Knowledge, science, or architecture explainer ("什么是太阳系/HTTP/TCP/DCC-MCP") | [Knowledge explainer](references/archetypes/knowledge-explainer.md) | **Audio-First**: AI art + Vibe Motion + `Scene::Diagram` + `stagecut narrate` + BGM |
+| Creative poster, AI-image Vibe Motion trailer, or HyperFrames/Remotion/`media-use` hybrid | [Vibe Motion](references/vibe-motion.md) · [Ecosystem interop](references/ecosystem-interop.md) | `vibe` effects (`float_3d`, `beat_pulse`, `kinetic_title`) + custom art |
+| DCC-MCP scene edit, viewport modeling, rigging, shader showcase | [DCC showcase workflow](references/dcc-showcase-workflow.md) | `dccmcp` + scoped DCC-CUA + `stagecut record --window <HWND>` |
 
-## Plan the walkthrough
+## Director Brief, Editing Craft & Pacing Rules
 
-When the user supplies a storyboard, arrow-marked screenshots or words to find, use
-[`stagecut storyboard`](references/storyboards.md) to plan the focus regions before recording. Verify each actual control on the bound window. After capture, apply the shots to the recorded screenplay, preserving the verified input events.
+- **Style Presets (`stagecut preset list`)**: Choose a coordinated preset (`tech_dark`, `kurzgesagt_cosmos`, `apple_clean`, `cyber_terminal`, `cinematic_vlog`, `douyin_viral`, `vibe_poster`) before authoring JSON. See [Editing Craft](references/editing-craft.md).
+- **Director Brief (for >15 s or creative requests)**: Before recording or assembling a multi-scene piece, align on a concise beat table: **Target audience, Hook, Beat-by-beat visual & voiceover script, Audio/BGM plan, Output preset** (skip prompting if the user asked for a quick PR cut or said "just build it").
+- **Value-First Hook & Zero Static Dead Frames**: Open on the outcome, visual question, or crisp `TitleCard` — never on blank loading spinners. Never leave any frame visually static for >3.5 s (use zoom, tilt, micro-zoom, Ken Burns, animated diagrams, or typing).
+- **Audio-First Narration & Beat-First Timing**:
+  - Explainers & tutorials with narration: write conversational `voiceover` per scene, run `stagecut narrate screenplay.json -o narration.json --out-screenplay paced.json` (uses neural Edge TTS / `uvx edge-tts` with offline `SystemTts` fallback) so scene durations auto-fit speech cleanly, then render with `--narration narration.json` (BGM auto-ducks `-14 dB`).
+  - Music-driven vlogs / shorts: detect beats (`stagecut detect-beats`) and assemble on beat boundaries (`stagecut vlog-assemble --bgm`).
+- **Pre-Flight Gap Check**: Scan before delivering — never ship an explainer without spoken voiceover unless requested silent, >12 s narrative/promo reels without ducked BGM, or complex 3D/custom motion segments without offering `/hyperframes` + `/media-use` hybrid composition.
+- **Anti-Robotic Capture**: Wait for UI stabilization before acting, leave a 400–800 ms opening hold, pause 300–500 ms before clicks, sample drags smoothly (~25–35 ms), and hold 1.5–2.5 s on verified outcomes. Use [`stagecut storyboard`](references/storyboards.md) when marked screenshots or words to locate are provided.
 
-Record the actual tool against a safe input. Show what it does, the named operation, and the verified result. Keep the active tool and the affected subject clearly composed together, use real DCC-CUA mouse clicks and drags for interactive rig pulling or UI toggles (never fabricate clicks over blank or unrepainted panels; audit every click frame with `stagecut frame`), pair headless/typed steps with labeled `edit.highlights` or dispatch-only DCC Buddy cues, and for plugin demos show plugin loading, official-doc-aligned usage, and verified output. Hold before the first action and after the result, use a gentle opening and closing fade, and caption visible control names. [Tool demo production](references/tool-demo-production.md)
-
-Choose the story structure for a PR demo, showcase, demo reel, or how-to. [Demo formats](references/demo-formats.md)
-
-Choose the establishing view before recording. Prefer the intended scene camera for a 3D shot. For an object without a usable shot camera, frame its bounds and choose an angle that shows its silhouette and depth. For a tool, establish the complete interface and the content it affects. Rehearse the wide view, the eased move to the detail and the return at the final player size. [Subject and tool framing](references/demo-formats.md#frame-the-subject-and-the-tool)
-
-When the viewer asks to see how an asset was made, stage a **technical showcase**. Record the construction in the real hosts. Plan the meaningful mouse edit, the visible response, and the native result to verify at each handoff. Use a short UI walkthrough for a single control change. [Technical showcase staging](references/demo-formats.md#technical-showcase-staging)
+See [Editing Craft](references/editing-craft.md), [Ecosystem Interop](references/ecosystem-interop.md), [Demo formats](references/demo-formats.md), and [Tool demo production](references/tool-demo-production.md).
 
 ## 1. Preflight & auto-bootstrap the StageCut CLI
 
@@ -168,24 +179,30 @@ stagecut annotate /abs/path/raw.png /abs/path/annotations.json -o /abs/path/anno
    - Default to **30 fps** (`render.fps = 30`, `record --fps 30`, `encode-capture --fps 30`) for smooth real-time playback unless the user explicitly requests a different frame rate or slowdown.
    - Keep burned-in segmented chapter bars **opt-in by default** (omit `edit.chapters` unless the user explicitly requests a chaptered progress bar). When requested, `edit.chapters` renders along the **top edge by default** (`edit.style.chapter_bar_position: "top"` so player bottom controls never cover it).
    - Hold on the outcome before fading out. Use `edit.cover.at_ms = 0` for an opening fade, and export a separate thumbnail from the clearest outcome.
-3. Render and visually inspect 2–4 review PNG frames BEFORE full encoding:
+3. Run the **mandatory QA loop** before final encoding:
 
    ```bash
-   stagecut frame /abs/path/screenplay.json --at-ms 1500 -o /abs/path/review-1.png
+   stagecut validate /abs/path/screenplay.json --json
+   stagecut lint /abs/path/screenplay.json --json        # add --platform douyin for 9:16 social cuts
+   stagecut review-sheet /abs/path/screenplay.json -o /abs/path/review.png --json
    ```
 
-   Inspect review PNGs for clipped controls, legible captions, accurate redactions, and cursor placement. Watch the full render for timing and audio.
-4. Render a compact MP4 for sharing or a GitHub inline player. Use an explicit `.webm` path for VP9 evidence:
+   Fix every `lint` warning (fast captions, short holds, 9:16 safe-zone collisions, leaked tokens/paths; also act on `silent_explainer` advisories for concept videos), visually inspect the 3×3 `review.png` contact sheet (plus any specific `stagecut frame` exports as needed), and confirm legible text, clean framing, and accurate redactions.
+4. Synthesize narration (when using `voiceover` / `--from-captions`) and render to MP4, VP9 WebM, or seamless looping GIF:
 
    ```bash
-   stagecut render /abs/path/screenplay.json -o /abs/path/demo.mp4 --json
+   stagecut narrate /abs/path/screenplay.json -o /abs/path/narration.json --out-screenplay /abs/path/paced.json --json
+   stagecut render /abs/path/paced.json --narration /abs/path/narration.json -o /abs/path/demo.mp4 --json
    ```
 
 ## 4. Specialized workflows
 
 Read the reference matching your task:
 
-- **Narration, subtitles, and graphics** (recorded voices, Edge TTS, Piper, ImageGen and transparent Remotion frame sequences): [Narration and graphics](references/narration-and-graphics.md)
+- **Editing craft & coordinated style presets** (`stagecut preset`, hook timing, motion rhythm, 3-layer sound mix): [Editing craft](references/editing-craft.md)
+- **Vibe Motion & AI-image creative workflows** (model-agnostic image generation + `float_3d`, `beat_pulse`, `light_leak`, particles, kinetic headlines): [Vibe Motion](references/vibe-motion.md)
+- **HyperFrames, Remotion & `media-use` hybrid workflows**: [Ecosystem interop](references/ecosystem-interop.md)
+- **Narration, subtitles, and graphics** (recorded voices, Edge TTS, System TTS, Piper, and transparent frame sequences): [Narration and graphics](references/narration-and-graphics.md)
 
 - **PR submission demo videos** (GitHub PR / GitLab MR preview comment, media branch, reusable CI workflow): [PR demo workflow](references/pr-demo-workflow.md)
 - **DCC-MCP & DCC Buddy showcases** (Maya, Blender, Houdini, 3ds Max, Unreal, Photoshop viewport capture, multi-agent overlay sync, before/after validation): [DCC showcase workflow](references/dcc-showcase-workflow.md)

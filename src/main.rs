@@ -5,19 +5,32 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{bail, Result};
-use clap::{ArgGroup, Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
 use stagecut::annotation::annotate_screenshot;
+use stagecut::auto_camera::{
+    detect_idle_clips, generate_auto_camera, keyframes_to_screenplay_camera,
+};
 use stagecut::capture::encode_capture;
 use stagecut::ffmpeg_ffi::Ffmpeg;
+use stagecut::media::beats::detect_beats;
 use stagecut::media::{
     available_video_formats, inspect_video, render_screenplay_with_narration, render_single_frame,
 };
 use stagecut::model::CompiledStory;
 use stagecut::motion::sample_motion_curve;
+use stagecut::narrate::{synthesize_and_pace, NarrateOptions, TtsEngine};
+use stagecut::presets::{find_preset, list_presets};
+use stagecut::profile::{load_profile, save_profile};
+use stagecut::qa::{lint_screenplay, render_review_sheet};
 use stagecut::record::{run_record, run_screenshot, CursorMode, RecordRequest, ScreenshotRequest};
-use stagecut::screenplay::{load_screenplay, screenplay_schema, DEFAULT_FPS};
+use stagecut::screenplay::{
+    load_screenplay, screenplay_schema, AutoCameraConfig, CaptionPosition, CaptionTheme,
+    ColorPreset, DesktopPreset, RenderPreset, DEFAULT_FPS,
+};
+use stagecut::terminal::record_cli_to_cast;
+use stagecut::vlog::{assemble_vlog, VlogAssembleOptions};
 
 const VERSION_STRING: &str = env!("CARGO_PKG_VERSION");
 
@@ -189,12 +202,196 @@ enum Command {
         video: PathBuf,
     },
 
+    /// Audit a screenplay for pacing, caption readability, social safe zones, and potential leaks
+    Lint {
+        screenplay: PathBuf,
+        #[arg(long, value_enum)]
+        platform: Option<CliPreset>,
+    },
+
+    /// Render a 3x3 labeled review contact-sheet PNG of key moments
+    ReviewSheet {
+        screenplay: PathBuf,
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+    },
+
+    /// Generate click-clustered auto-camera keyframes (and optionally speed up idle gaps)
+    AutoCamera {
+        screenplay: PathBuf,
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 1.6)]
+        zoom: f64,
+        #[arg(long)]
+        trim_idle: bool,
+    },
+
+    /// Record a CLI command execution into an asciinema v2 `.cast` file
+    RecordCli {
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 96)]
+        cols: u16,
+        #[arg(long, default_value_t = 26)]
+        rows: u16,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+
+    /// Detect BPM and rhythmic beat timestamps from an audio or video file
+    DetectBeats {
+        audio: PathBuf,
+    },
+
+    /// Assemble a multi-clip vlog / social short screenplay from media files and optional BGM
+    VlogAssemble {
+        #[arg(long)]
+        input_dir: Option<PathBuf>,
+        #[arg(long = "input")]
+        inputs: Vec<PathBuf>,
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+        #[arg(long)]
+        bgm: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = CliPreset::Youtube)]
+        preset: CliPreset,
+        #[arg(long, value_enum, default_value_t = CliLook::CinematicTealOrange)]
+        look: CliLook,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        location: Option<String>,
+        #[arg(long)]
+        duration_ms: Option<i64>,
+        #[arg(long, default_value_t = DEFAULT_FPS)]
+        fps: u32,
+    },
+
+    /// Read or update standing user creative preferences (~/.stagecut/profile.json)
+    Profile {
+        #[command(subcommand)]
+        action: Option<ProfileAction>,
+    },
+
+    /// Synthesize TTS spoken narration from scene voiceovers/captions and auto-pace scene durations
+    Narrate {
+        screenplay: PathBuf,
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+        #[arg(long)]
+        out_screenplay: Option<PathBuf>,
+        #[arg(long)]
+        voice: Option<String>,
+        #[arg(long, value_enum, default_value_t = TtsEngine::Auto)]
+        engine: TtsEngine,
+        #[arg(long, default_value_t = 0)]
+        rate: i32,
+        #[arg(long, default_value_t = 450)]
+        pad_ms: i64,
+        #[arg(long, default_value_t = 180)]
+        lead_ms: i64,
+        #[arg(long)]
+        from_captions: bool,
+        #[arg(long, default_value = "zh-CN")]
+        lang: String,
+    },
+
+    /// Inspect built-in coordinated director style presets (colors, fonts, backdrop, transitions, voices)
+    Preset {
+        #[command(subcommand)]
+        action: Option<PresetAction>,
+    },
+
     #[command(hide = true)]
     Motion {
         screenplay: PathBuf,
         #[arg(long, default_value_t = 20)]
         step_ms: i64,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliPreset {
+    Youtube,
+    Douyin,
+    Tiktok,
+    Shorts,
+    Square,
+    Pr,
+}
+
+impl From<CliPreset> for RenderPreset {
+    fn from(v: CliPreset) -> Self {
+        match v {
+            CliPreset::Youtube => Self::Youtube,
+            CliPreset::Douyin => Self::Douyin,
+            CliPreset::Tiktok => Self::Tiktok,
+            CliPreset::Shorts => Self::Shorts,
+            CliPreset::Square => Self::Square,
+            CliPreset::Pr => Self::Pr,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliLook {
+    None,
+    CinematicTealOrange,
+    WarmSunset,
+    FujiFilm,
+    VividPop,
+    MoodyDark,
+    BwFilm,
+}
+
+impl From<CliLook> for ColorPreset {
+    fn from(v: CliLook) -> Self {
+        match v {
+            CliLook::None => Self::None,
+            CliLook::CinematicTealOrange => Self::CinematicTealOrange,
+            CliLook::WarmSunset => Self::WarmSunset,
+            CliLook::FujiFilm => Self::FujiFilm,
+            CliLook::VividPop => Self::VividPop,
+            CliLook::MoodyDark => Self::MoodyDark,
+            CliLook::BwFilm => Self::BwFilm,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum ProfileAction {
+    /// Show current creative profile
+    Show,
+    /// Update one or more standing creative preferences
+    Set {
+        #[arg(long)]
+        accent: Option<String>,
+        #[arg(long)]
+        language: Option<String>,
+        #[arg(long)]
+        fps: Option<u32>,
+        #[arg(long)]
+        sfx: Option<bool>,
+        #[arg(long, value_enum)]
+        preset: Option<CliPreset>,
+        #[arg(long)]
+        backdrop: Option<String>,
+        #[arg(long)]
+        caption_position: Option<String>,
+        #[arg(long)]
+        caption_theme: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PresetAction {
+    /// List all available style presets
+    List,
+    /// Show detailed JSON tokens for a named preset
+    Show { name: String },
 }
 
 #[derive(Subcommand)]
@@ -254,18 +451,7 @@ fn emit_json<T: Serialize>(value: &T, compact: bool) -> Result<()> {
 
 fn load_and_compile(screenplay_path: &PathBuf) -> Result<CompiledStory> {
     let sp = load_screenplay(screenplay_path)?;
-    let raw_src = std::path::Path::new(&sp.recording.path);
-    let resolved_src = if raw_src.is_absolute() {
-        raw_src.to_path_buf()
-    } else {
-        screenplay_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .join(raw_src)
-    };
-    let info = inspect_video(&resolved_src)?;
-    CompiledStory::compile(&sp, screenplay_path, &info)
+    CompiledStory::compile_auto(&sp, screenplay_path)
 }
 
 fn supports_update_notice(command: &Command) -> bool {
@@ -426,6 +612,218 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             let info = inspect_video(&video)?;
             emit_json(&info, compact)?;
         }
+        Command::Lint {
+            screenplay,
+            platform,
+        } => {
+            let sp = load_screenplay(&screenplay)?;
+            let story = CompiledStory::compile_auto(&sp, &screenplay)?;
+            let report = lint_screenplay(&story, &sp, platform.map(Into::into));
+            emit_json(&report, compact)?;
+        }
+        Command::ReviewSheet { screenplay, output } => {
+            let story = load_and_compile(&screenplay)?;
+            let report = render_review_sheet(&story, &output)?;
+            emit_json(&report, compact)?;
+        }
+        Command::AutoCamera {
+            screenplay,
+            output,
+            zoom,
+            trim_idle,
+        } => {
+            if output.exists() {
+                bail!("Refusing to overwrite existing output {}", output.display());
+            }
+            let mut sp = load_screenplay(&screenplay)?;
+            if trim_idle && !sp.recording.path.trim().is_empty() {
+                let root = screenplay
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                let vid = root.join(&sp.recording.path);
+                let idle_clips = detect_idle_clips(&vid, &sp.recording.events, 2500, 5.0)?;
+                if !idle_clips.is_empty() {
+                    sp.edit.clips = idle_clips;
+                }
+            }
+            let story = CompiledStory::compile_auto(&sp, &screenplay)?;
+            let cfg = AutoCameraConfig {
+                enabled: true,
+                zoom,
+                cluster_ms: 1400,
+                dwell_ms: 1200,
+                return_ms: 500,
+                deadzone_px: 90.0,
+            };
+            let kfs = generate_auto_camera(
+                &story.pointer_events,
+                story.crop,
+                story.story_duration_ms,
+                &cfg,
+            );
+            if !kfs.is_empty() {
+                sp.edit.camera = keyframes_to_screenplay_camera(&kfs, story.crop);
+            }
+            let out_dir = output
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            if !out_dir.exists() {
+                std::fs::create_dir_all(out_dir)?;
+            }
+            let mut tmp = tempfile::NamedTempFile::new_in(out_dir)?;
+            serde_json::to_writer_pretty(&mut tmp, &sp)?;
+            tmp.persist_noclobber(&output)?;
+            emit_json(
+                &serde_json::json!({
+                    "output": output.to_string_lossy(),
+                    "keyframes": sp.edit.camera.len(),
+                    "clips": sp.edit.clips.len(),
+                }),
+                compact,
+            )?;
+        }
+        Command::RecordCli {
+            output,
+            cols,
+            rows,
+            title,
+            command,
+        } => {
+            let Some((program, args)) = command.split_first() else {
+                bail!("Command must not be empty");
+            };
+            let report = record_cli_to_cast(&output, cols, rows, title.as_deref(), program, args)?;
+            emit_json(&report, compact)?;
+        }
+        Command::DetectBeats { audio } => {
+            let report = detect_beats(&audio)?;
+            emit_json(&report, compact)?;
+        }
+        Command::VlogAssemble {
+            input_dir,
+            inputs,
+            output,
+            bgm,
+            preset,
+            look,
+            title,
+            location,
+            duration_ms,
+            fps,
+        } => {
+            let report = assemble_vlog(&VlogAssembleOptions {
+                input_dir,
+                inputs,
+                output,
+                bgm,
+                preset: preset.into(),
+                look: look.into(),
+                title,
+                location,
+                target_duration_ms: duration_ms,
+                fps,
+            })?;
+            emit_json(&report, compact)?;
+        }
+        Command::Profile { action } => match action.unwrap_or(ProfileAction::Show) {
+            ProfileAction::Show => {
+                let p = load_profile()?;
+                emit_json(&p, compact)?;
+            }
+            ProfileAction::Set {
+                accent,
+                language,
+                fps,
+                sfx,
+                preset,
+                backdrop,
+                caption_position,
+                caption_theme,
+            } => {
+                let mut p = load_profile()?;
+                if let Some(a) = accent {
+                    stagecut::screenplay::parse_hex_color(&a)?;
+                    p.default_accent = a;
+                }
+                if let Some(l) = language {
+                    p.language = l;
+                }
+                if let Some(f) = fps {
+                    p.default_fps = f.clamp(15, 120);
+                }
+                if let Some(s) = sfx {
+                    p.sfx_enabled = s;
+                }
+                if let Some(pr) = preset {
+                    p.default_preset = Some(pr.into());
+                }
+                if let Some(b) = backdrop {
+                    p.default_backdrop = match b.to_ascii_lowercase().as_str() {
+                        "ocean" => DesktopPreset::Ocean,
+                        "dusk" => DesktopPreset::Dusk,
+                        "dawn" => DesktopPreset::Dawn,
+                        other => bail!("Unknown backdrop preset '{other}' (use ocean, dusk, or dawn)"),
+                    };
+                }
+                if let Some(cp) = caption_position {
+                    p.caption_position = match cp.to_ascii_lowercase().as_str() {
+                        "auto" => CaptionPosition::Auto,
+                        "top" => CaptionPosition::Top,
+                        "bottom" => CaptionPosition::Bottom,
+                        other => bail!("Unknown caption_position '{other}'"),
+                    };
+                }
+                if let Some(ct) = caption_theme {
+                    p.caption_theme = match ct.to_ascii_lowercase().as_str() {
+                        "auto" => CaptionTheme::Auto,
+                        "dark" => CaptionTheme::Dark,
+                        "light" => CaptionTheme::Light,
+                        other => bail!("Unknown caption_theme '{other}'"),
+                    };
+                }
+                let saved_at = save_profile(&p)?;
+                emit_json(&serde_json::json!({"path": saved_at, "profile": p}), compact)?;
+            }
+        },
+        Command::Narrate {
+            screenplay,
+            output,
+            out_screenplay,
+            voice,
+            engine,
+            rate,
+            pad_ms,
+            lead_ms,
+            from_captions,
+            lang,
+        } => {
+            let report = synthesize_and_pace(&NarrateOptions {
+                screenplay_path: screenplay,
+                out_narration: output,
+                out_screenplay,
+                voice,
+                engine,
+                rate,
+                pad_ms,
+                lead_ms,
+                from_captions,
+                subtitle_lang: lang,
+            })?;
+            emit_json(&report, compact)?;
+        }
+        Command::Preset { action } => match action.unwrap_or(PresetAction::List) {
+            PresetAction::List => {
+                emit_json(&list_presets(), compact)?;
+            }
+            PresetAction::Show { name } => {
+                let Some(preset) = find_preset(&name) else {
+                    bail!("Unknown preset '{name}'. Run `stagecut preset list` to inspect options.");
+                };
+                emit_json(&preset, compact)?;
+            }
+        },
         Command::Motion {
             screenplay,
             step_ms,

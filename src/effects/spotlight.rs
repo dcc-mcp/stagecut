@@ -1,4 +1,5 @@
 use image::RgbaImage;
+use rayon::prelude::*;
 
 use crate::compositor::{interval_fade, is_interval_active};
 use crate::motion::CursorTrack;
@@ -139,26 +140,38 @@ impl SpotlightPass {
             return;
         }
         let blurred = (mix > 0.0).then(|| soft_blur(content, blur));
-        for (x, y, pixel) in content.enumerate_pixels_mut() {
-            let coverage = apertures
-                .iter()
-                .map(|a| a.coverage(x as f32 + 0.5, y as f32 + 0.5))
-                .fold(0f32, f32::max);
-            let outside = 1.0 - coverage / opacity;
-            if outside <= 0.0 {
-                continue;
-            }
-            // Smooth optical falloff in normalized coordinates, independent of aspect.
-            let u = (2.0 * x as f32 + 1.0) / width as f32 - 1.0;
-            let v = (2.0 * y as f32 + 1.0) / height as f32 - 1.0;
-            let r2 = (u * u + v * v) * 0.5;
-            let gain = (1.0 - dim * outside) * (1.0 - vignette * outside * r2 * (2.0 - r2));
-            let other = blurred.as_ref().map_or(*pixel, |img| img[(x, y)]);
-            for c in 0..3 {
-                let src = pixel[c] as f32;
-                let defocused = src + (other[c] as f32 - src) * mix * outside;
-                pixel[c] = (defocused * gain).round() as u8;
-            }
-        }
+        let stride = width as usize * 4;
+        content
+            .as_mut()
+            .par_chunks_exact_mut(stride)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let v = (2.0 * y as f32 + 1.0) / height as f32 - 1.0;
+                for x in 0..width as usize {
+                    let coverage = apertures
+                        .iter()
+                        .map(|a| a.coverage(x as f32 + 0.5, y as f32 + 0.5))
+                        .fold(0f32, f32::max);
+                    let outside = 1.0 - coverage / opacity;
+                    if outside <= 0.0 {
+                        continue;
+                    }
+                    let u = (2.0 * x as f32 + 1.0) / width as f32 - 1.0;
+                    let r2 = (u * u + v * v) * 0.5;
+                    let gain = (1.0 - dim * outside) * (1.0 - vignette * outside * r2 * (2.0 - r2));
+                    let off = x * 4;
+                    let other = blurred
+                        .as_ref()
+                        .map(|img| img[(x as u32, y as u32)].0);
+                    for c in 0..3 {
+                        let src = row[off + c] as f32;
+                        let defocused = match other {
+                            Some(px) => src + (px[c] as f32 - src) * mix * outside,
+                            None => src,
+                        };
+                        row[off + c] = (defocused * gain).round() as u8;
+                    }
+                }
+            });
     }
 }

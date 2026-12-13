@@ -14,11 +14,11 @@ use crate::ffmpeg_ffi::{
     codec_ctx_set_codec_type, codec_ctx_set_flags, codec_ctx_set_pkt_timebase,
     codec_ctx_set_sample_fmt, codec_ctx_set_sample_rate, codec_ctx_set_time_base,
     codec_ctx_time_base, codecpar_codec_id, codecpar_codec_type, codecpar_initial_padding,
-    fmt_nb_streams, fmt_oformat, fmt_stream, frame_best_effort_timestamp, frame_data,
+    fmt_duration, fmt_nb_streams, fmt_oformat, fmt_stream, frame_best_effort_timestamp, frame_data,
     frame_nb_samples, frame_pts, frame_sample_rate, frame_set_ch_layout, frame_set_format,
     frame_set_nb_samples, frame_set_pts, frame_set_sample_rate, oformat_flags, stream_codecpar,
-    stream_set_time_base, stream_time_base, AVChannelLayout, AVPacketBuf, AVRational, Ffmpeg,
-    AVERROR_EAGAIN, AVERROR_EOF, AVFMT_GLOBALHEADER, AVMEDIA_TYPE_AUDIO,
+    stream_duration, stream_set_time_base, stream_time_base, AVChannelLayout, AVPacketBuf,
+    AVRational, Ffmpeg, AVERROR_EAGAIN, AVERROR_EOF, AVFMT_GLOBALHEADER, AVMEDIA_TYPE_AUDIO,
     AV_CODEC_FLAG_GLOBAL_HEADER, AV_NOPTS_VALUE, AV_SAMPLE_FMT_FLT, AV_SAMPLE_FMT_FLTP,
     AV_SAMPLE_FMT_NONE,
 };
@@ -263,7 +263,7 @@ pub fn extract_filtered_audio_f32(
 
         let filter_desc = CString::new(format!(
             "atrim=start_pts=0:end_pts={},\
-             aresample={AUDIO_SAMPLE_RATE}:async=1:first_pts=0:min_hard_comp=0.002,\
+             aresample={AUDIO_SAMPLE_RATE}:async=1:first_pts=0:min_hard_comp=0.100,\
              aformat=sample_fmts=flt,\
              apad,\
              atrim=end_sample={target_samples}",
@@ -834,6 +834,23 @@ pub(crate) fn verify_rendered_audio_for_codec(
         }
         Ok(total_samples)
     }
+}
+
+/// Return the duration in milliseconds of the primary audio stream in `path`.
+pub fn audio_duration_ms(path: &Path) -> Result<f64> {
+    let dec = SourceAudioDecoder::open(path, 0)?;
+    unsafe {
+        let st = fmt_stream(dec.fmt_ctx, dec.stream_index as usize);
+        let st_dur = stream_duration(st);
+        if st_dur > 0 && st_dur != AV_NOPTS_VALUE && dec.stream_time_base.den > 0 {
+            return Ok(st_dur as f64 * dec.stream_time_base.to_f64() * 1000.0);
+        }
+        let container_dur = fmt_duration(dec.fmt_ctx);
+        if container_dur > 0 && container_dur != AV_NOPTS_VALUE {
+            return Ok(container_dur as f64 / 1000.0);
+        }
+    }
+    bail!("Audio duration unavailable for {}", path.display())
 }
 
 struct FrameGuard(*mut *mut c_void);

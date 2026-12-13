@@ -20,11 +20,15 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
+color_quant = "1.1"
 ctrlc = "3.5"
 flate2 = "1"
+fontdb = "0.23"
 fontdue = "0.9"
+gif = "0.13"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
 libloading = "0.8"
+rayon = "1.10"
 schemars = "1.0"
 self-replace = "1"
 semver = "1"
@@ -36,6 +40,7 @@ tar = "0.4"
 tempfile = "3.19"
 tiny-skia = "0.11"
 ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
+vt100 = "0.15"
 zip = { version = "8", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]

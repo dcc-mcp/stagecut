@@ -477,8 +477,8 @@ fn camera_uses_smooth_ease_in_out_and_geometric_zoom() {
     assert!(late > 0.94 && late < 1.0, "expected silky settle, got {late}");
 
     let kfs = vec![
-        CompiledCameraKeyframe { at_ms: 0, center_norm: [0.5, 0.5], zoom: 1.0 },
-        CompiledCameraKeyframe { at_ms: 1000, center_norm: [0.6, 0.7], zoom: 4.0 },
+        CompiledCameraKeyframe { at_ms: 0, center_norm: [0.5, 0.5], zoom: 1.0, tilt_x: 0.0, tilt_y: 0.0, perspective: 1200.0 },
+        CompiledCameraKeyframe { at_ms: 1000, center_norm: [0.6, 0.7], zoom: 4.0, tilt_x: 0.0, tilt_y: 0.0, perspective: 1200.0 },
     ];
     let cam_t0 = evaluate_camera(&kfs, 0.0, false);
     assert!((cam_t0.zoom - 1.0).abs() < 1e-9);

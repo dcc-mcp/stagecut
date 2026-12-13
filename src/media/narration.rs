@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -56,6 +57,35 @@ enum Voice {
         text: String,
         #[serde(default)]
         rate: i32,
+    },
+    SystemTts {
+        #[serde(default)]
+        voice: Option<String>,
+        text: String,
+        #[serde(default)]
+        rate: i32,
+    },
+    GeminiTts {
+        #[serde(default)]
+        voice: Option<String>,
+        text: String,
+        #[serde(default)]
+        model: Option<String>,
+    },
+    OpenAiTts {
+        #[serde(default)]
+        voice: Option<String>,
+        text: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        instructions: Option<String>,
+    },
+    ElevenLabs {
+        voice_id: String,
+        text: String,
+        #[serde(default)]
+        model_id: Option<String>,
     },
 }
 
@@ -133,6 +163,49 @@ impl Narration {
         }
         plan.cues.sort_by_key(|cue| (cue.start_ms, cue.end_ms));
         Ok(plan)
+    }
+
+    pub(crate) fn source_audio_gain(&self) -> f32 {
+        self.source_audio_gain
+    }
+
+    pub(crate) fn extract_voice_only_pcm(&self, story_samples: i64) -> Result<Option<Vec<f32>>> {
+        if !self.cues.iter().any(|cue| cue.audio.is_some()) {
+            return Ok(None);
+        }
+        let (mut voice_pcm, len) = pcm_buffer(story_samples, 2)?;
+        voice_pcm.resize(len, 0.0);
+        let scratch = tempfile::tempdir().context("Create narration staging directory")?;
+        for (index, cue) in self.cues.iter().enumerate() {
+            let Some(voice) = &cue.audio else { continue };
+            let start = cue
+                .start_ms
+                .saturating_mul(SAMPLES_PER_MS)
+                .min(story_samples);
+            let end = cue.end_ms.saturating_mul(SAMPLES_PER_MS).min(story_samples);
+            let count = end - start;
+            if count <= 0 {
+                continue;
+            }
+            let (file, offset_ms) = voice
+                .prepare(&self.root, scratch.path(), index)
+                .with_context(|| format!("Prepare narration at {} ms", cue.start_ms))?;
+            let (pcm, channels) = extract_filtered_audio_f32(
+                &file,
+                0,
+                offset_ms,
+                offset_ms + (count + SAMPLES_PER_MS - 1) / SAMPLES_PER_MS,
+                count,
+            )
+            .with_context(|| format!("Decode narration at {} ms", cue.start_ms))?;
+            add_stereo(
+                &mut voice_pcm[(start as usize * 2)..(end as usize * 2)],
+                &pcm,
+                channels,
+                cue.gain,
+            );
+        }
+        Ok(Some(voice_pcm))
     }
 
     pub(crate) fn mix_audio(
@@ -239,12 +312,26 @@ impl Narration {
 }
 
 fn add_stereo(dst: &mut [f32], src: &[f32], channels: i32, gain: f32) {
-    for (to, from) in dst
-        .chunks_exact_mut(2)
-        .zip(src.chunks_exact(channels as usize))
-    {
-        to[0] += from[0] * gain;
-        to[1] += from[from.len() - 1] * gain;
+    let total_frames = (dst.len() / 2).min(src.len() / channels.max(1) as usize);
+    let fade_in = ((AUDIO_SAMPLE_RATE as f32 * 0.015).round() as usize).min(total_frames / 3);
+    let fade_out = ((AUDIO_SAMPLE_RATE as f32 * 0.025).round() as usize).min(total_frames / 3);
+    let ch = channels.max(1) as usize;
+
+    for f in 0..total_frames {
+        let mut env = 1.0_f32;
+        if fade_in > 0 && f < fade_in {
+            let t = f as f32 / fade_in as f32;
+            env *= 0.5 * (1.0 - (std::f32::consts::PI * t).cos());
+        }
+        let rem = total_frames.saturating_sub(f + 1);
+        if fade_out > 0 && rem < fade_out {
+            let t = rem as f32 / fade_out as f32;
+            env *= 0.5 * (1.0 - (std::f32::consts::PI * t).cos());
+        }
+        let l = src[f * ch];
+        let r = if ch >= 2 { src[f * ch + 1] } else { l };
+        dst[f * 2] += l * gain * env;
+        dst[f * 2 + 1] += r * gain * env;
     }
 }
 
@@ -277,6 +364,22 @@ impl Voice {
                     || !(-75..=100).contains(rate) =>
             {
                 bail!("Edge TTS needs a voice, non-empty text and a rate in -75..=100 percent")
+            }
+            Self::SystemTts { text, rate, .. }
+                if text.trim().is_empty() || !(-10..=10).contains(rate) =>
+            {
+                bail!("System TTS needs non-empty text and a rate in -10..=10")
+            }
+            Self::GeminiTts { text, .. } if text.trim().is_empty() => {
+                bail!("Gemini TTS needs non-empty text")
+            }
+            Self::OpenAiTts { text, .. } if text.trim().is_empty() => {
+                bail!("OpenAI TTS needs non-empty text")
+            }
+            Self::ElevenLabs { voice_id, text, .. }
+                if voice_id.trim().is_empty() || text.trim().is_empty() =>
+            {
+                bail!("ElevenLabs TTS needs a voice_id and non-empty text")
             }
             _ => Ok(()),
         }
@@ -314,19 +417,324 @@ impl Voice {
             Self::EdgeTts { voice, text, rate } => {
                 let input = scratch.join(format!("{i}.txt"));
                 let audio = scratch.join(format!("{i}.mp3"));
-                fs::write(&input, text)?;
-                let mut command = Command::new("edge-tts");
-                command
-                    .arg(format!("--voice={voice}"))
-                    .arg(format!("--rate={rate:+}%"))
-                    .arg("--file")
-                    .arg(input)
-                    .arg("--write-media")
-                    .arg(&audio);
-                synthesize(command, "Edge TTS", &audio)?;
+                synthesize_edge_tts_to_file(voice, text, *rate, &input, &audio)?;
+                Ok((audio, 0))
+            }
+            Self::SystemTts { voice, text, rate } => {
+                let audio = scratch.join(format!("{i}.wav"));
+                synthesize_system_tts_to_file(voice.as_deref(), text, *rate, &audio)?;
+                Ok((audio, 0))
+            }
+            Self::GeminiTts { voice, text, model } => {
+                let audio = scratch.join(format!("{i}.wav"));
+                synthesize_gemini_tts_to_file(voice.as_deref(), text, model.as_deref(), &audio)?;
+                Ok((audio, 0))
+            }
+            Self::OpenAiTts {
+                voice,
+                text,
+                model,
+                instructions,
+            } => {
+                let audio = scratch.join(format!("{i}.mp3"));
+                synthesize_openai_tts_to_file(
+                    voice.as_deref(),
+                    text,
+                    model.as_deref(),
+                    instructions.as_deref(),
+                    &audio,
+                )?;
+                Ok((audio, 0))
+            }
+            Self::ElevenLabs {
+                voice_id,
+                text,
+                model_id,
+            } => {
+                let audio = scratch.join(format!("{i}.mp3"));
+                synthesize_elevenlabs_tts_to_file(voice_id, text, model_id.as_deref(), &audio)?;
                 Ok((audio, 0))
             }
         }
+    }
+}
+
+fn tts_http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .https_only(true)
+        .timeout_global(Some(Duration::from_secs(60)))
+        .build()
+        .into()
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.len() % 4 != 0 {
+        bail!("Invalid base64 length");
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks_exact(4) {
+        let a = val(chunk[0]).ok_or_else(|| anyhow::anyhow!("Invalid base64 char"))?;
+        let b = val(chunk[1]).ok_or_else(|| anyhow::anyhow!("Invalid base64 char"))?;
+        let pad_c = chunk[2] == b'=';
+        let pad_d = chunk[3] == b'=';
+        let c = if pad_c { 0 } else { val(chunk[2]).ok_or_else(|| anyhow::anyhow!("Invalid base64 char"))? };
+        let d = if pad_d { 0 } else { val(chunk[3]).ok_or_else(|| anyhow::anyhow!("Invalid base64 char"))? };
+        let triple = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((triple >> 16) & 0xff) as u8);
+        if !pad_c {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if !pad_d {
+            out.push((triple & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn write_wav_pcm16_mono(path: &Path, sample_rate: u32, pcm_le_bytes: &[u8]) -> Result<()> {
+    let data_len = pcm_le_bytes.len() as u32;
+    let riff_len = 36_u32.saturating_add(data_len);
+    let byte_rate = sample_rate * 2;
+    let mut out = Vec::with_capacity(44 + pcm_le_bytes.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_len.to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16_u32.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&2_u16.to_le_bytes());
+    out.extend_from_slice(&16_u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(pcm_le_bytes);
+    fs::write(path, out)?;
+    Ok(())
+}
+
+pub(crate) fn synthesize_gemini_tts_to_file(
+    voice: Option<&str>,
+    text: &str,
+    model: Option<&str>,
+    audio_out: &Path,
+) -> Result<()> {
+    let key = std::env::var("GEMINI_API_KEY")
+        .or_else(|_| std::env::var("GOOGLE_API_KEY"))
+        .context("GEMINI_API_KEY / GOOGLE_API_KEY not set")?;
+    let model_name = model.unwrap_or("gemini-2.5-flash-preview-tts");
+    let voice_name = voice.unwrap_or("Kore");
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+    );
+    let body = serde_json::json!({
+        "contents": [{ "parts": [{ "text": text }] }],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": voice_name } }
+            }
+        }
+    })
+    .to_string();
+    let mut resp = tts_http_agent()
+        .post(&url)
+        .header("x-goog-api-key", &key)
+        .header("Content-Type", "application/json")
+        .send(body.as_bytes())
+        .context("Call Gemini TTS API")?;
+    let mut raw = Vec::new();
+    resp.body_mut().with_config().limit(20 * 1024 * 1024).reader().read_to_end(&mut raw)?;
+    let parsed: serde_json::Value = serde_json::from_slice(&raw)?;
+    let part = &parsed["candidates"][0]["content"]["parts"][0]["inlineData"];
+    let b64 = part["data"].as_str().context("Gemini TTS missing audio inlineData.data")?;
+    let pcm_or_wav = decode_base64(b64)?;
+    if pcm_or_wav.starts_with(b"RIFF") {
+        fs::write(audio_out, pcm_or_wav)?;
+    } else {
+        write_wav_pcm16_mono(audio_out, 24_000, &pcm_or_wav)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn synthesize_openai_tts_to_file(
+    voice: Option<&str>,
+    text: &str,
+    model: Option<&str>,
+    instructions: Option<&str>,
+    audio_out: &Path,
+) -> Result<()> {
+    let key = std::env::var("OPENAI_API_KEY").context("OPENAI_API_KEY not set")?;
+    let base = std::env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
+    let url = format!("{}/audio/speech", base.trim_end_matches('/'));
+    let mut payload = serde_json::json!({
+        "model": model.unwrap_or("gpt-4o-mini-tts"),
+        "voice": voice.unwrap_or("marin"),
+        "input": text,
+        "response_format": "mp3"
+    });
+    if let Some(inst) = instructions {
+        payload["instructions"] = serde_json::json!(inst);
+    }
+    let body = payload.to_string();
+    let mut resp = tts_http_agent()
+        .post(&url)
+        .header("Authorization", &format!("Bearer {key}"))
+        .header("Content-Type", "application/json")
+        .send(body.as_bytes())
+        .context("Call OpenAI TTS API")?;
+    let mut bytes = Vec::new();
+    resp.body_mut().with_config().limit(20 * 1024 * 1024).reader().read_to_end(&mut bytes)?;
+    if bytes.is_empty() {
+        bail!("OpenAI TTS returned empty audio");
+    }
+    fs::write(audio_out, bytes)?;
+    Ok(())
+}
+
+pub(crate) fn synthesize_elevenlabs_tts_to_file(
+    voice_id: &str,
+    text: &str,
+    model_id: Option<&str>,
+    audio_out: &Path,
+) -> Result<()> {
+    let key = std::env::var("ELEVENLABS_API_KEY").context("ELEVENLABS_API_KEY not set")?;
+    let vid = if voice_id.trim().is_empty() { "JBFqnCBsd6RMkjVDRZzb" } else { voice_id.trim() };
+    let url = format!("https://api.elevenlabs.io/v1/text-to-speech/{vid}?output_format=mp3_44100_128");
+    let body = serde_json::json!({
+        "text": text,
+        "model_id": model_id.unwrap_or("eleven_multilingual_v2")
+    })
+    .to_string();
+    let mut resp = tts_http_agent()
+        .post(&url)
+        .header("xi-api-key", &key)
+        .header("Content-Type", "application/json")
+        .send(body.as_bytes())
+        .context("Call ElevenLabs TTS API")?;
+    let mut bytes = Vec::new();
+    resp.body_mut().with_config().limit(20 * 1024 * 1024).reader().read_to_end(&mut bytes)?;
+    if bytes.is_empty() {
+        bail!("ElevenLabs returned empty audio");
+    }
+    fs::write(audio_out, bytes)?;
+    Ok(())
+}
+
+pub(crate) fn synthesize_edge_tts_to_file(
+    voice: &str,
+    text: &str,
+    rate: i32,
+    txt_scratch: &Path,
+    audio_out: &Path,
+) -> Result<()> {
+    fs::write(txt_scratch, text)?;
+    let mut direct = Command::new("edge-tts");
+    direct
+        .arg(format!("--voice={voice}"))
+        .arg(format!("--rate={rate:+}%"))
+        .arg("--file")
+        .arg(txt_scratch)
+        .arg("--write-media")
+        .arg(audio_out);
+    match direct.output() {
+        Ok(res) if res.status.success() && fs::metadata(audio_out).map_or(false, |m| m.len() > 0) => {
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let mut uvx = Command::new("uvx");
+    uvx.arg("edge-tts")
+        .arg(format!("--voice={voice}"))
+        .arg(format!("--rate={rate:+}%"))
+        .arg("--file")
+        .arg(txt_scratch)
+        .arg("--write-media")
+        .arg(audio_out);
+    synthesize(uvx, "Edge TTS (uvx)", audio_out)
+}
+
+pub(crate) fn synthesize_system_tts_to_file(
+    voice: Option<&str>,
+    text: &str,
+    rate: i32,
+    audio_out: &Path,
+) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        let txt_path = audio_out.with_extension("txt");
+        fs::write(&txt_path, text)?;
+        let out_escaped = audio_out.to_string_lossy().replace('\'', "''");
+        let txt_escaped = txt_path.to_string_lossy().replace('\'', "''");
+        let prefer_zh = text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+        let voice_selector = if let Some(v) = voice.map(str::trim).filter(|s| !s.is_empty()) {
+            let v_esc = v.replace('\'', "''");
+            format!("try {{ $s.SelectVoice('{v_esc}') }} catch {{}}")
+        } else if prefer_zh {
+            "$v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -like 'zh*' } | Select-Object -First 1; if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }".to_string()
+        } else {
+            String::new()
+        };
+        let ps_rate = rate.clamp(-10, 10);
+        let script = format!(
+            "Add-Type -AssemblyName System.Speech; \
+             $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+             {voice_selector}; \
+             $s.Rate = {ps_rate}; \
+             $s.SetOutputToWaveFile('{out_escaped}'); \
+             $txt = [System.IO.File]::ReadAllText('{txt_escaped}', [System.Text.Encoding]::UTF8); \
+             $s.Speak($txt); \
+             $s.Dispose()"
+        );
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        let res = synthesize(cmd, "Windows System.Speech TTS", audio_out);
+        let _ = fs::remove_file(&txt_path);
+        return res;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let txt_path = audio_out.with_extension("txt");
+        fs::write(&txt_path, text)?;
+        let mut cmd = Command::new("say");
+        if let Some(v) = voice.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.arg("-v").arg(v);
+        }
+        cmd.arg("-f")
+            .arg(&txt_path)
+            .arg("-o")
+            .arg(audio_out)
+            .arg("--data-format=LEI16@48000");
+        let res = synthesize(cmd, "macOS say TTS", audio_out);
+        let _ = fs::remove_file(&txt_path);
+        return res;
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let txt_path = audio_out.with_extension("txt");
+        fs::write(&txt_path, text)?;
+        let mut cmd = Command::new("espeak-ng");
+        if let Some(v) = voice.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.arg("-v").arg(v);
+        }
+        cmd.arg("-f").arg(&txt_path).arg("-w").arg(audio_out);
+        let res = synthesize(cmd, "espeak-ng TTS", audio_out);
+        let _ = fs::remove_file(&txt_path);
+        return res;
     }
 }
 

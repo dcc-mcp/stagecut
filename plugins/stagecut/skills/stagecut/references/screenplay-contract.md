@@ -128,6 +128,30 @@ Blur and pixelation retain information. Use them only for cosmetic softening. St
 
 For `stagecut annotate`, the same `redactions` array accepts plain rectangles for frosted panels or styled masks without timing fields.
 
+## Extended v0.5+ Capabilities (Multi-Scene, Terminal, Cards, Vlog, Social, Audio)
+
+- **Social & Platform Presets (`render.preset`)**: `"youtube"` (`1920×1080`), `"douyin"` / `"tiktok"` / `"shorts"` (`1080×1920`), `"square"` (`1080×1080`), `"pr"` (`1280×720`). Omit `render.width` and `render.height` to inherit preset dimensions. Optional `render.loop_crossfade_ms` creates seamless loop tails for `.gif` exports.
+- **Adaptive & Styled Captions (`edit.style`)**:
+  - `caption_position`: `"bottom"` (default), `"top"`, or `"auto"` (lifts above bottom spotlights/insets on 16:9 and clears the bottom 22% Douyin/TikTok UI zone on 9:16).
+  - `caption_theme`: `"dark"`, `"light"`, or `"auto"` (samples local luma behind the pill).
+  - `caption_style`: `"pill"` (default), `"karaoke"` (progressive token highlight), or `"bold_pop"` (high-contrast centered outlined captions for 9:16 social shorts).
+  - `caption_scale` (`0.6..=1.8`), `font_path` (custom TTF/OTF prepended to embedded DejaVu Sans + system CJK fallback).
+- **2.5D Perspective Tilt & Motion Blur**:
+  - `Camera` keyframes accept `tilt_x`, `tilt_y` (`-15..=15` degrees) and `perspective` (`300..=10000` px).
+  - `edit.style.motion_blur` (`0.0..=1.0`) enables velocity-driven cursor trail and camera pan/zoom blur.
+- **Window Chrome (`edit.backdrop.chrome`)**: `{"kind":"macos","title":"..."}`, `{"kind":"browser","url":"..."}`, `{"kind":"terminal","title":"..."}`, or `{"kind":"phone"}`, paired with `chrome_theme: "dark" | "light"`.
+- **Step Badges & Callout Arrows (`edit.highlights`)**: Add `step` (`1..99`) for a numbered circle badge and `arrow` (`"auto"`, `"top_left"`, `"top_right"`, `"bottom_left"`, `"bottom_right"`) for a curved Bezier pointer arrow.
+- **Color Grading (`edit.color` or per-scene `color`)**: `preset` (`"cinematic_teal_orange"`, `"warm_sunset"`, `"fuji_film"`, `"vivid_pop"`, `"moody_dark"`, `"bw_film"`, `"none"`) plus `exposure`, `contrast`, `saturation`, `temperature`, `vignette`, and `grain`.
+- **Fades & Transitions**: `edit.fade_in_ms` / `edit.fade_out_ms`, `edit.clip_transitions` (`after_clip`, `kind`, `duration_ms`), and `transition_in` on `edit.scenes` supporting `crossfade`, `dip_to_black`, `slide_left`, `slide_right`, `slide_up`, `slide_down`, `whip_pan`, and `zoom_through`.
+- **Multi-Scene Timeline (`edit.sources` + `edit.scenes`)**: Mix `clip` (with `fit_mode: "contain" | "cover" | "blur_fill"`, `ken_burns`, `speed_ramp`, `audio_gain`), `image` (photo with `ken_burns`), `card` (`title_card`, `outro_card`, `lower_third`, `vlog_stamp`, `code_card`, `diff_card`), `terminal` (`.cast` v2 or declarative `script` with 5 themes + `redact_patterns`), `compare` (`side_by_side` or animated `wipe_slider` Before/After), and `diagram` (`flow`, `sequence`, `orbit`, `stats`, `timeline` animated knowledge/architecture visuals with `midnight` / `cosmos` / `blueprint` / `paper` themes + micro-zoom). Every scene also accepts optional `voiceover` text for Audio-First `stagecut narrate` synthesis & automatic duration expansion.
+- **Director Style Presets (`stagecut preset`)**: Built-in coordinated palettes/themes (`tech_dark`, `kurzgesagt_cosmos`, `apple_clean`, `cyber_terminal`, `cinematic_vlog`, `douyin_viral`, `vibe_poster`).
+- **Vibe Motion Post-Processing (`scene.vibe` on `clip`, `image`, `diagram`)**: `float_3d` (2.5D tilt drift), `beat_pulse` + `bpm` (beat-locked zoom thump), `light_leak`, `chromatic_aberration`, `particles` (`dust` / `stars` / `embers` / `snow`), and `kinetic_title` (`word_pop` / `slide_up` / `glitch_split` / `type_reveal`). See [Vibe Motion](vibe-motion.md).
+- **Automated TTS Narration (`stagecut narrate`)**: Synthesizes per-scene `voiceover` or `edit.captions` via neural Edge TTS (`edge-tts` / `uvx edge-tts`) or offline `SystemTts`, auto-expands scene durations to fit spoken audio, syncs `edit.captions`, and outputs standard `Narration` v1 + `.srt` tracks.
+- **Timed Overlay Cards (`edit.cards`)**: Overlay `lower_third`, `vlog_stamp`, `code_card`, or `diff_card` at `[start_ms, end_ms]` over any recording or scene.
+- **Auto-Camera (`edit.camera_auto`)**: Automatically clusters `click`/`double_click`/`drag` events into smooth `[hold, arrive, dwell, return]` camera moves when `edit.camera` is empty (also exposed via `stagecut auto-camera`).
+- **Procedural SFX & Ducked BGM (`edit.sound`)**: Configure `sfx: {"clicks":true,"keystrokes":true,"transitions":true,"gain":0.45}` and `bgm: {"path":"music.mp3","gain":0.4,"duck_db":-14.0,"loop_audio":true,"fade_in_ms":300,"fade_out_ms":500}` (automatically ducks BGM during `--narration` speech).
+
+
 ```json
 {
   "redactions": [

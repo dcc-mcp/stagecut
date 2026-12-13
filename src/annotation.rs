@@ -6,8 +6,9 @@ use image::{ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
 use tempfile::Builder;
 
-use crate::compositor::{append_screenshot_caption, apply_screenshot_highlights};
+use crate::compositor::{append_screenshot_caption_with_fonts, apply_screenshot_highlights};
 use crate::effects::{apply_masks, Mask};
+use crate::fonts::FontChain;
 use crate::screenplay::{parse_hex_color, Rect, RedactionStyle};
 
 const MAX_CAPTION_CHARS: usize = 512;
@@ -23,6 +24,8 @@ pub struct Annotations {
     pub redactions: Vec<ScreenshotRedaction>,
     #[serde(default)]
     pub accent: Option<String>,
+    #[serde(default)]
+    pub font_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -114,7 +117,25 @@ pub fn annotate_screenshot(
             bail!("Caption must be at most 512 characters");
         }
         if !trimmed_cap.is_empty() {
-            append_screenshot_caption(&img, trimmed_cap)?
+            let font_path_buf = ann
+                .font_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|p| {
+                    let path = Path::new(p);
+                    if path.is_absolute() {
+                        path.to_path_buf()
+                    } else {
+                        annotations_path
+                            .parent()
+                            .filter(|d| !d.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."))
+                            .join(path)
+                    }
+                });
+            let fonts = FontChain::with_custom_font(font_path_buf.as_deref())?;
+            append_screenshot_caption_with_fonts(&img, trimmed_cap, &fonts)?
         } else {
             img
         }
@@ -148,6 +169,13 @@ fn validate_screenshot_rect(field: &str, idx: usize, r: Rect, w: u32, h: u32) ->
     Ok(())
 }
 
+fn resolve_png_parent(output: &Path) -> &Path {
+    output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 pub fn validate_png_output_path(output: &Path) -> Result<()> {
     let ext = output
         .extension()
@@ -159,10 +187,7 @@ pub fn validate_png_output_path(output: &Path) -> Result<()> {
     if output.exists() {
         bail!("Output already exists: {}", output.display());
     }
-    let parent = output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| anyhow!("Missing PNG output directory"))?;
+    let parent = resolve_png_parent(output);
     if !parent.is_dir() {
         bail!("Missing PNG output directory");
     }
@@ -170,10 +195,7 @@ pub fn validate_png_output_path(output: &Path) -> Result<()> {
 }
 
 pub fn save_png_no_overwrite(img: &RgbaImage, output: &Path) -> Result<()> {
-    let parent = output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| anyhow!("Missing PNG output directory"))?;
+    let parent = resolve_png_parent(output);
     let tmp = Builder::new()
         .prefix(".stagecut-")
         .suffix(".tmp")

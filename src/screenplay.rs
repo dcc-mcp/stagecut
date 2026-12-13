@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -43,6 +44,8 @@ pub struct Screenplay {
     /// Contract version supported by this executable.
     #[schemars(range(min = 1, max = 1))]
     pub version: u32,
+    /// Primary recording source. Optional when `edit.scenes` supplies all timeline items.
+    #[serde(default)]
     pub recording: Recording,
     pub edit: Edit,
     /// Omit for the 1280 × 720 sharing canvas at 30 fps.
@@ -50,10 +53,11 @@ pub struct Screenplay {
     pub render: Render,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Recording {
     /// Recording path, relative to the screenplay file or absolute.
+    #[serde(default)]
     pub path: String,
     /// Required when displaying a shortcut; determines modifier labels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,12 +224,13 @@ pub struct Edit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backdrop: Option<Backdrop>,
     /// Ordered forward source intervals. Duration is derived from range / speed.
-    #[schemars(length(min = 1))]
+    #[serde(default)]
     pub clips: Vec<Clip>,
     /// Keep one source audio track across the edit. Omit for silent output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<Audio>,
     /// Composed story frame used as the first encoded frame. Must be within story duration.
+    #[serde(default)]
     pub cover: Cover,
     /// Story-time keyframes. Omit for full-frame. Start at zero; last state holds.
     #[serde(default)]
@@ -255,6 +260,35 @@ pub struct Edit {
     pub insets: Vec<Inset>,
     #[serde(default)]
     pub style: Style,
+    /// Optional story opening fade-in from black in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 5000))]
+    pub fade_in_ms: Option<u32>,
+    /// Optional story closing fade-out to black in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 5000))]
+    pub fade_out_ms: Option<u32>,
+    /// Optional transitions between consecutive single-source `edit.clips`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clip_transitions: Vec<ClipTransition>,
+    /// Optional automatic click-clustering zoom/pan generator when `camera` is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_auto: Option<AutoCameraConfig>,
+    /// Global color grading look and tone adjustments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<ColorGrade>,
+    /// Story-time native motion cards (lower thirds, vlog stamps, code/diff cards).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cards: Vec<TimedCard>,
+    /// Procedural SFX and BGM soundtrack with automatic voiceover ducking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<SoundConfig>,
+    /// Named media sources for multi-clip vlogs, multi-app demos, and Before/After compares.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, Recording>,
+    /// Multi-scene timeline (video clips, photos, cards, native terminal, split compare).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scenes: Vec<Scene>,
 }
 
 fn default_padding() -> f32 {
@@ -270,7 +304,7 @@ fn default_shadow() -> f32 {
 }
 
 /// Lengths are scaled relative to a 720 px short canvas edge.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Backdrop {
     #[serde(default)]
@@ -290,9 +324,41 @@ pub struct Backdrop {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0, max = 64.0))]
     pub blur: Option<f32>,
+    /// Optional window or device frame around the recording content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chrome: Option<WindowChrome>,
+    /// Chrome header appearance (`dark` or `light`).
+    #[serde(default)]
+    pub chrome_theme: ChromeTheme,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WindowChrome {
+    Macos {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    Browser {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
+    Terminal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    Phone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChromeTheme {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DesktopPreset {
     #[default]
@@ -301,7 +367,7 @@ pub enum DesktopPreset {
     Dawn,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BackdropSource {
     /// Built-in desktop wallpaper.
@@ -457,11 +523,15 @@ pub struct Audio {
     pub source_track: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Cover {
     #[schemars(range(min = 0))]
     pub at_ms: i64,
+}
+
+fn default_perspective() -> f64 {
+    1200.0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -474,6 +544,31 @@ pub struct Camera {
     /// 1 shows the selected region. Larger values zoom in.
     #[schemars(range(min = 1.0, max = 1000.0))]
     pub zoom: f64,
+    /// Optional 2.5D horizontal tilt angle in degrees (-15..=15).
+    #[serde(default)]
+    #[schemars(range(min = -15.0, max = 15.0))]
+    pub tilt_x: f64,
+    /// Optional 2.5D vertical tilt angle in degrees (-15..=15).
+    #[serde(default)]
+    #[schemars(range(min = -15.0, max = 15.0))]
+    pub tilt_y: f64,
+    /// Virtual camera focal distance in pixels for 2.5D tilt (default: 1200).
+    #[serde(default = "default_perspective")]
+    #[schemars(range(min = 300.0, max = 10000.0))]
+    pub perspective: f64,
+}
+
+impl Camera {
+    pub fn flat(at_ms: i64, center: Point, zoom: f64) -> Self {
+        Self {
+            at_ms,
+            center,
+            zoom,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            perspective: default_perspective(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
@@ -541,6 +636,17 @@ pub struct Chapter {
     pub title: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CalloutAnchor {
+    #[default]
+    Auto,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Overlay {
@@ -558,6 +664,13 @@ pub struct Overlay {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub label: Option<String>,
+    /// Optional numbered step badge (1, 2, 3...) displayed on the callout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 99))]
+    pub step: Option<u32>,
+    /// Optional curved pointer arrow connecting the callout badge to the target rect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrow: Option<CalloutAnchor>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
@@ -693,6 +806,16 @@ pub enum ShortcutStyle {
     Keycaps,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptionStyle {
+    #[default]
+    Pill,
+    Karaoke,
+    /// High-contrast centered bold outlined captions tuned for Douyin / TikTok / YouTube Shorts.
+    BoldPop,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Style {
@@ -717,16 +840,25 @@ pub struct Style {
     /// Placement of the optional `edit.chapters` segmented progress bar (default: "top" so native player seek bars never cover it).
     #[serde(default, skip_serializing_if = "is_default_chapter_bar_position")]
     pub chapter_bar_position: ChapterBarPosition,
-    /// Caption pill anchor placement (`auto` avoids overlapping bottom spotlights/highlights, or `bottom`/`top`).
+    /// Caption pill anchor placement (`auto` avoids overlapping bottom spotlights/highlights/lower-thirds, or `bottom`/`top`).
     #[serde(default, skip_serializing_if = "is_default_caption_position")]
     pub caption_position: CaptionPosition,
     /// Caption pill contrast polarity (`auto` adapts to underlying UI brightness, or `dark`/`light`).
     #[serde(default, skip_serializing_if = "is_default_caption_theme")]
     pub caption_theme: CaptionTheme,
-    /// Caption font size multiplier relative to the canvas-adaptive baseline (0.6..=1.6, default: 1.0).
+    /// Caption font size multiplier relative to the canvas-adaptive baseline (0.6..=1.8, default: 1.0).
     #[serde(default = "default_caption_scale", skip_serializing_if = "is_default_caption_scale")]
-    #[schemars(range(min = 0.6, max = 1.6))]
+    #[schemars(range(min = 0.6, max = 1.8))]
     pub caption_scale: f32,
+    #[serde(default)]
+    pub caption_style: CaptionStyle,
+    /// Optional custom TTF/OTF font file path prepended to the text renderer fallback chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_path: Option<String>,
+    /// Directional motion blur strength during fast cursor moves and camera pans (0.0..=1.0).
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub motion_blur: f32,
 }
 
 impl Default for Style {
@@ -743,16 +875,55 @@ impl Default for Style {
             caption_position: CaptionPosition::Auto,
             caption_theme: CaptionTheme::Auto,
             caption_scale: default_caption_scale(),
+            caption_style: CaptionStyle::Pill,
+            font_path: None,
+            motion_blur: 0.0,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderPreset {
+    /// 1920x1080 landscape (YouTube / launch film).
+    Youtube,
+    /// 1080x1920 vertical 9:16 (Douyin).
+    Douyin,
+    /// 1080x1920 vertical 9:16 (TikTok).
+    Tiktok,
+    /// 1080x1920 vertical 9:16 (YouTube Shorts).
+    Shorts,
+    /// 1080x1080 square social feed.
+    Square,
+    /// 1280x720 PR & README walkthrough.
+    Pr,
+}
+
+impl RenderPreset {
+    pub fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Youtube => (1920, 1080),
+            Self::Douyin | Self::Tiktok | Self::Shorts => (1080, 1920),
+            Self::Square => (1080, 1080),
+            Self::Pr => (1280, 720),
+        }
+    }
+
+    pub fn is_vertical_social(self) -> bool {
+        matches!(self, Self::Douyin | Self::Tiktok | Self::Shorts)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Render {
-    /// Positive even output width.
+    /// Optional platform preset resolving width/height when explicit dimensions are omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<RenderPreset>,
+    /// Positive even output width. Omit to use preset width or 1280.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 2, max = 16384))]
-    pub width: u32,
+    pub width: Option<u32>,
     /// Positive even output height. Omit to size proportionally from width.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 2, max = 16384))]
@@ -763,21 +934,853 @@ pub struct Render {
     /// Center the footage inside the canvas while preserving its proportions.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fit: bool,
+    /// Optional seamless loop crossfade at the end of a GIF or looping video (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 50, max = 3000))]
+    pub loop_crossfade_ms: Option<u32>,
 }
 
 impl Default for Render {
     fn default() -> Self {
         Self {
-            width: 1280,
+            preset: None,
+            width: Some(1280),
             height: Some(720),
             fps: DEFAULT_FPS,
             fit: true,
+            loop_crossfade_ms: None,
         }
+    }
+}
+
+impl Render {
+    pub fn effective_width(&self) -> u32 {
+        self.width
+            .or_else(|| self.preset.map(|p| p.dimensions().0))
+            .unwrap_or(1280)
+    }
+
+    pub fn effective_height(&self) -> Option<u32> {
+        self.height
+            .or_else(|| {
+                if self.width.is_none() {
+                    self.preset.map(|p| p.dimensions().1)
+                } else {
+                    None
+                }
+            })
+    }
+
+    pub fn effective_fit(&self) -> bool {
+        self.fit || (self.width.is_none() && self.preset.is_some())
     }
 }
 
 fn default_fps() -> u32 {
     DEFAULT_FPS
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+fn default_transition_ms() -> u32 {
+    350
+}
+
+fn default_auto_zoom() -> f64 {
+    1.6
+}
+
+fn default_cluster_ms() -> i64 {
+    1400
+}
+
+fn default_dwell_ms() -> i64 {
+    1200
+}
+
+fn default_return_ms() -> i64 {
+    500
+}
+
+fn default_deadzone_px() -> f64 {
+    90.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorPreset {
+    #[default]
+    None,
+    CinematicTealOrange,
+    WarmSunset,
+    FujiFilm,
+    VividPop,
+    MoodyDark,
+    BwFilm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ColorGrade {
+    #[serde(default)]
+    pub preset: ColorPreset,
+    #[serde(default)]
+    #[schemars(range(min = -1.0, max = 1.0))]
+    pub exposure: f32,
+    #[serde(default)]
+    #[schemars(range(min = -1.0, max = 1.0))]
+    pub contrast: f32,
+    #[serde(default)]
+    #[schemars(range(min = -1.0, max = 1.0))]
+    pub saturation: f32,
+    #[serde(default)]
+    #[schemars(range(min = -1.0, max = 1.0))]
+    pub temperature: f32,
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub vignette: f32,
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub grain: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FitMode {
+    /// Center-fit with letterbox/pillarbox or backdrop framing.
+    #[default]
+    Contain,
+    /// Aspect-preserving fill crop with zero black bars (ideal for 9:16 Douyin/TikTok or 16:9 YouTube).
+    Cover,
+    /// Soft-blurred full-bleed copy of the source behind crisp centered footage (classic Douyin/TikTok mixed-aspect vlog).
+    BlurFill,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum KenBurnsSpec {
+    ZoomIn,
+    ZoomOut,
+    PanLeft,
+    PanRight,
+    Custom {
+        start_zoom: f64,
+        end_zoom: f64,
+        start_center: [f64; 2],
+        end_center: [f64; 2],
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpeedRamp {
+    pub start_speed: f64,
+    pub mid_speed: f64,
+    pub end_speed: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionKind {
+    #[default]
+    Crossfade,
+    DipToBlack,
+    SlideLeft,
+    SlideRight,
+    SlideUp,
+    SlideDown,
+    WhipPan,
+    ZoomThrough,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TransitionSpec {
+    #[serde(default)]
+    pub kind: TransitionKind,
+    #[serde(default = "default_transition_ms")]
+    #[schemars(range(min = 50, max = 3000))]
+    pub duration_ms: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClipTransition {
+    /// Zero-based index of the clip after which this transition applies.
+    pub after_clip: usize,
+    #[serde(default)]
+    pub kind: TransitionKind,
+    #[serde(default = "default_transition_ms")]
+    #[schemars(range(min = 50, max = 3000))]
+    pub duration_ms: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AutoCameraConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_auto_zoom")]
+    #[schemars(range(min = 1.05, max = 6.0))]
+    pub zoom: f64,
+    #[serde(default = "default_cluster_ms")]
+    #[schemars(range(min = 200, max = 10000))]
+    pub cluster_ms: i64,
+    #[serde(default = "default_dwell_ms")]
+    #[schemars(range(min = 200, max = 10000))]
+    pub dwell_ms: i64,
+    #[serde(default = "default_return_ms")]
+    #[schemars(range(min = 150, max = 5000))]
+    pub return_ms: i64,
+    #[serde(default = "default_deadzone_px")]
+    #[schemars(range(min = 10.0, max = 1000.0))]
+    pub deadzone_px: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CardSpec {
+    TitleCard {
+        #[schemars(length(min = 1))]
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        eyebrow: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        logo: Option<String>,
+    },
+    OutroCard {
+        #[schemars(length(min = 1))]
+        headline: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cta: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        logo: Option<String>,
+    },
+    LowerThird {
+        #[schemars(length(min = 1))]
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle: Option<String>,
+    },
+    VlogStamp {
+        #[schemars(length(min = 1))]
+        location: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        date: Option<String>,
+        #[serde(default)]
+        rec_badge: bool,
+        #[serde(default)]
+        position: WatermarkPosition,
+    },
+    CodeCard {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[schemars(length(min = 1))]
+        code: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        highlight_lines: Vec<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reveal_ms: Option<u32>,
+    },
+    DiffCard {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[schemars(length(min = 1))]
+        diff: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reveal_ms: Option<u32>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TimedCard {
+    #[schemars(range(min = 0))]
+    pub start_ms: i64,
+    #[schemars(range(min = 1))]
+    pub end_ms: i64,
+    pub card: CardSpec,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalTheme {
+    #[default]
+    CatppuccinMocha,
+    Dracula,
+    OneDark,
+    GithubDark,
+    GithubLight,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TerminalStep {
+    Type {
+        text: String,
+        #[serde(default)]
+        cps: Option<u32>,
+    },
+    Output {
+        text: String,
+        #[serde(default)]
+        delay_ms: u32,
+    },
+    Wait {
+        ms: u32,
+    },
+    Clear,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TerminalInput {
+    Cast {
+        path: String,
+    },
+    Script {
+        #[serde(default = "default_cols")]
+        cols: u16,
+        #[serde(default = "default_rows")]
+        rows: u16,
+        steps: Vec<TerminalStep>,
+    },
+}
+
+fn default_cols() -> u16 {
+    96
+}
+
+fn default_rows() -> u16 {
+    26
+}
+
+fn default_term_font_size() -> f32 {
+    18.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalSpec {
+    pub input: TerminalInput,
+    #[serde(default)]
+    pub theme: TerminalTheme,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default = "default_term_font_size")]
+    #[schemars(range(min = 10.0, max = 40.0))]
+    pub font_size: f32,
+    #[serde(default = "default_true")]
+    pub chrome: bool,
+    #[serde(default = "default_true")]
+    pub cursor_blink: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redact_patterns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CompareMode {
+    SideBySide,
+    #[default]
+    WipeSlider,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CompareSide {
+    Source {
+        source: String,
+        #[serde(default)]
+        at_ms: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backdrop: Option<Backdrop>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<ColorGrade>,
+    },
+    Image {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SfxConfig {
+    #[serde(default = "default_true")]
+    pub clicks: bool,
+    #[serde(default = "default_true")]
+    pub keystrokes: bool,
+    #[serde(default = "default_true")]
+    pub transitions: bool,
+    #[serde(default = "default_sfx_gain")]
+    #[schemars(range(min = 0.0, max = 2.0))]
+    pub gain: f32,
+}
+
+fn default_sfx_gain() -> f32 {
+    0.45
+}
+
+fn default_bgm_gain() -> f32 {
+    0.35
+}
+
+fn default_duck_db() -> f32 {
+    -14.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BgmConfig {
+    pub path: String,
+    #[serde(default = "default_bgm_gain")]
+    #[schemars(range(min = 0.0, max = 2.0))]
+    pub gain: f32,
+    #[serde(default = "default_duck_db")]
+    #[schemars(range(min = -36.0, max = 0.0))]
+    pub duck_db: f32,
+    #[serde(default = "default_true")]
+    pub loop_audio: bool,
+    #[serde(default)]
+    pub fade_in_ms: u32,
+    #[serde(default)]
+    pub fade_out_ms: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SoundConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sfx: Option<SfxConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bgm: Option<BgmConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagramTheme {
+    #[default]
+    Midnight,
+    Cosmos,
+    Blueprint,
+    Paper,
+}
+
+fn default_diagram_cosmos() -> DiagramTheme {
+    DiagramTheme::Cosmos
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeShape {
+    #[default]
+    Rounded,
+    Circle,
+    Pill,
+    Database,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StatsLayout {
+    #[default]
+    Bars,
+    Cards,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FlowNode {
+    #[schemars(length(min = 1))]
+    pub id: String,
+    #[schemars(length(min = 1))]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sublabel: Option<String>,
+    #[schemars(range(min = 0.05, max = 0.95))]
+    pub x: f64,
+    #[schemars(range(min = 0.12, max = 0.90))]
+    pub y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub shape: NodeShape,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FlowEdge {
+    #[schemars(length(min = 1))]
+    pub from: String,
+    #[schemars(length(min = 1))]
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub bidirectional: bool,
+    #[serde(default = "default_true")]
+    pub animated_packet: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SequenceActor {
+    #[schemars(length(min = 1))]
+    pub id: String,
+    #[schemars(length(min = 1))]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sublabel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SequenceMessage {
+    #[schemars(length(min = 1))]
+    pub from: String,
+    #[schemars(length(min = 1))]
+    pub to: String,
+    #[schemars(length(min = 1))]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub dashed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OrbitBody {
+    #[schemars(length(min = 1))]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sublabel: Option<String>,
+    #[schemars(range(min = 0.12, max = 0.96))]
+    pub orbit_radius: f64,
+    #[schemars(range(min = 4.0, max = 64.0))]
+    pub size: f64,
+    #[serde(default = "default_speed")]
+    pub speed: f64,
+    #[serde(default)]
+    pub phase_deg: f64,
+    #[schemars(length(min = 1))]
+    pub color: String,
+    #[serde(default)]
+    pub ring: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StatItem {
+    #[schemars(length(min = 1))]
+    pub label: String,
+    pub value: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TimelineStep {
+    #[schemars(length(min = 1))]
+    pub badge: String,
+    #[schemars(length(min = 1))]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DiagramSpec {
+    Flow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle: Option<String>,
+        #[serde(default)]
+        theme: DiagramTheme,
+        nodes: Vec<FlowNode>,
+        edges: Vec<FlowEdge>,
+    },
+    Sequence {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle: Option<String>,
+        #[serde(default)]
+        theme: DiagramTheme,
+        actors: Vec<SequenceActor>,
+        messages: Vec<SequenceMessage>,
+    },
+    Orbit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle: Option<String>,
+        #[serde(default = "default_diagram_cosmos")]
+        theme: DiagramTheme,
+        #[schemars(length(min = 1))]
+        center_label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        center_color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        center_radius: Option<f64>,
+        bodies: Vec<OrbitBody>,
+    },
+    Stats {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle: Option<String>,
+        #[serde(default)]
+        theme: DiagramTheme,
+        #[serde(default)]
+        layout: StatsLayout,
+        items: Vec<StatItem>,
+    },
+    Timeline {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle: Option<String>,
+        #[serde(default)]
+        theme: DiagramTheme,
+        steps: Vec<TimelineStep>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ParticleStyle {
+    #[default]
+    None,
+    Dust,
+    Stars,
+    Embers,
+    Snow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KineticTextStyle {
+    #[default]
+    WordPop,
+    SlideUp,
+    GlitchSplit,
+    TypeReveal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HeadlinePosition {
+    #[default]
+    Center,
+    LowerLeft,
+    UpperLeft,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KineticHeadline {
+    #[schemars(length(min = 1))]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kicker: Option<String>,
+    #[serde(default)]
+    pub position: HeadlinePosition,
+    #[serde(default)]
+    pub style: KineticTextStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+fn default_vibe_bpm() -> f32 {
+    120.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+pub struct VibeMotion {
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub float_3d: f32,
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub beat_pulse: f32,
+    #[serde(default = "default_vibe_bpm")]
+    #[schemars(range(min = 40.0, max = 220.0))]
+    pub bpm: f32,
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub light_leak: f32,
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub chromatic_aberration: f32,
+    #[serde(default)]
+    pub particles: ParticleStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinetic_title: Option<KineticHeadline>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Scene {
+    Clip {
+        source: String,
+        #[schemars(range(min = 0))]
+        start_ms: i64,
+        #[schemars(range(min = 1))]
+        end_ms: i64,
+        #[serde(default = "default_speed")]
+        speed: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speed_ramp: Option<SpeedRamp>,
+        #[serde(default)]
+        fit_mode: FitMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ken_burns: Option<KenBurnsSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<ColorGrade>,
+        #[serde(default = "default_one_f32")]
+        #[schemars(range(min = 0.0, max = 2.0))]
+        audio_gain: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition_in: Option<TransitionSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voiceover: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vibe: Option<VibeMotion>,
+    },
+    Image {
+        path: String,
+        #[schemars(range(min = 100))]
+        duration_ms: i64,
+        #[serde(default)]
+        fit_mode: FitMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ken_burns: Option<KenBurnsSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<ColorGrade>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition_in: Option<TransitionSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voiceover: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vibe: Option<VibeMotion>,
+    },
+    Card {
+        #[schemars(range(min = 100))]
+        duration_ms: i64,
+        card: CardSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition_in: Option<TransitionSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voiceover: Option<String>,
+    },
+    Terminal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<i64>,
+        terminal: TerminalSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition_in: Option<TransitionSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voiceover: Option<String>,
+    },
+    Compare {
+        #[schemars(range(min = 100))]
+        duration_ms: i64,
+        before: CompareSide,
+        after: CompareSide,
+        #[serde(default)]
+        mode: CompareMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sweep_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition_in: Option<TransitionSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voiceover: Option<String>,
+    },
+    Diagram {
+        #[schemars(range(min = 100))]
+        duration_ms: i64,
+        diagram: DiagramSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition_in: Option<TransitionSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voiceover: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vibe: Option<VibeMotion>,
+    },
+}
+
+impl Scene {
+    pub fn voiceover(&self) -> Option<&str> {
+        match self {
+            Self::Clip { voiceover, .. }
+            | Self::Image { voiceover, .. }
+            | Self::Card { voiceover, .. }
+            | Self::Terminal { voiceover, .. }
+            | Self::Compare { voiceover, .. }
+            | Self::Diagram { voiceover, .. } => voiceover.as_deref().filter(|s| !s.trim().is_empty()),
+        }
+    }
+
+    pub fn set_duration_ms(&mut self, dur_ms: i64) {
+        let clamped = dur_ms.max(100);
+        match self {
+            Self::Image { duration_ms, .. }
+            | Self::Card { duration_ms, .. }
+            | Self::Compare { duration_ms, .. }
+            | Self::Diagram { duration_ms, .. } => *duration_ms = clamped,
+            Self::Terminal { duration_ms, .. } => *duration_ms = Some(clamped),
+            Self::Clip {
+                start_ms,
+                end_ms,
+                speed,
+                speed_ramp,
+                ..
+            } => {
+                // Slow down clip slightly if speech is slightly longer, or leave unchanged if invalid.
+                let base_dur = (*end_ms - *start_ms) as f64;
+                if base_dur > 10.0 && *speed > 0.0 {
+                    let cur_ms = base_dur / *speed;
+                    if (clamped as f64) > cur_ms {
+                        *speed_ramp = None;
+                        *speed = (base_dur / clamped as f64).clamp(0.25, 2.0);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn load_screenplay(path: &Path) -> Result<Screenplay> {
@@ -791,14 +1794,15 @@ pub fn load_screenplay(path: &Path) -> Result<Screenplay> {
 
 /// Resolve output `(width, height)` from source/crop dimensions and `render` spec.
 pub fn resolve_render_dimensions(region_w: u32, region_h: u32, render: &Render) -> Result<(u32, u32)> {
-    if render.width == 0 || render.width % 2 != 0 || render.fps == 0 {
+    let width = render.effective_width();
+    if width == 0 || width % 2 != 0 || render.fps == 0 {
         bail!("Output dimensions must be positive and even and frame rate positive");
     }
-    if render.width > MAX_DIMENSION || render.fps > MAX_FPS {
+    if width > MAX_DIMENSION || render.fps > MAX_FPS {
         bail!("Output exceeds supported rendering limits");
     }
-    let proportional_h = proportional_even_height(render.width, region_w, region_h);
-    let height = match render.height {
+    let proportional_h = proportional_even_height(width, region_w, region_h);
+    let height = match render.effective_height() {
         None => proportional_h,
         Some(h) => {
             if h == 0 || h % 2 != 0 {
@@ -809,16 +1813,16 @@ pub fn resolve_render_dimensions(region_w: u32, region_h: u32, render: &Render) 
             }
             // Check aspect ratio distortion (allow <= 1% or exact proportional even height).
             let src_ratio = region_w as f64 / region_h as f64;
-            let dst_ratio = render.width as f64 / h as f64;
+            let dst_ratio = width as f64 / h as f64;
             let rel_diff = ((dst_ratio - src_ratio) / src_ratio).abs();
-            if !render.fit && h != proportional_h && rel_diff > 0.01 {
+            if !render.effective_fit() && h != proportional_h && rel_diff > 0.01 {
                 bail!(
                     "render: {}x{} would change the proportions of the {}x{} region. Use {}x{} or omit render.height",
-                    render.width,
+                    width,
                     h,
                     region_w,
                     region_h,
-                    render.width,
+                    width,
                     proportional_h
                 );
             }
@@ -828,7 +1832,7 @@ pub fn resolve_render_dimensions(region_w: u32, region_h: u32, render: &Render) 
     if height == 0 || height > MAX_DIMENSION || height % 2 != 0 {
         bail!("Output exceeds supported rendering limits");
     }
-    Ok((render.width, height))
+    Ok((width, height))
 }
 
 pub fn proportional_even_height(width: u32, region_w: u32, region_h: u32) -> u32 {
