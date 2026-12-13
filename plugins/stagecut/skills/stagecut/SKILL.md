@@ -51,21 +51,35 @@ Choose the establishing view before recording. Prefer the intended scene camera 
 
 When the viewer asks to see how an asset was made, stage a **technical showcase**. Record the construction in the real hosts. Plan the meaningful mouse edit, the visible response, and the native result to verify at each handoff. Use a short UI walkthrough for a single control change. [Technical showcase staging](references/demo-formats.md#technical-showcase-staging)
 
-## 1. Preflight the StageCut CLI
+## 1. Preflight & auto-bootstrap the StageCut CLI
 
 Check whether `stagecut` is available on `PATH`, via `STAGECUT_BIN`, or through the
-bundled resolver script (`scripts/stagecut.sh` on macOS/Linux, `scripts/stagecut.cmd` on Windows):
+cross-platform Python resolver `scripts/stagecut.py` (works across Windows/macOS/Linux
+including SkillHub/ClawHub/Smithery text-only installs; `scripts/stagecut.sh` /
+`scripts/stagecut.cmd` remain supported for GitHub and offline bundle installs):
 
 ```bash
-stagecut --version
-stagecut doctor --json
+python scripts/stagecut.py --ensure-runtime --json
+python scripts/stagecut.py --version
+python scripts/stagecut.py doctor --json
 ```
 
 - `stagecut doctor --json` verifies replaceable LGPL 2.1 FFmpeg 8.1 shared libraries
   (`libavutil 60`, `libavcodec 62`, `libavformat 62`, `libavfilter 11`, `libswscale 9`). MP4 needs the current StageCut FFmpeg bundle with OpenH264 and AAC.
 - `stagecut annotate` works standalone without FFmpeg.
 - Use `stagecut --version` to identify the runtime. StageCut follows `dcc-mcp-update-policy/v1` (`ask` default): a cached `stagecut_update` notice may appear on stderr while `--json` stdout stays unchanged. Run `stagecut update check --json` for a fresh check; when `auto_eligible` is `true` (`policy` is `auto` and `same_major` is `true`), run `stagecut update apply --auto` (which revalidates `auto` + same-major before installing); otherwise ask the user before invoking `stagecut update apply`. Users can opt into automatic same-major updates via `stagecut update policy set auto --yes` (or disable checks with `off` / `STAGECUT_NO_UPDATE_CHECK=1` / `DCC_MCP_DISABLE_UPDATE_CHECK=1`). Updates refresh matching StageCut Skills alongside the runtime; when `reload_required` is true, advise the user/agent to reload the StageCut Skill.
-- If `stagecut` is not installed yet, ask user consent before downloading either the standalone runtime archive or the all-in-one offline skills bundle (`stagecut-skills-bundle-<version>-<platform>.zip`, which includes co-located `runtime/` auto-resolved by `scripts/stagecut.cmd` / `scripts/stagecut.sh` with `STAGECUT_FFMPEG_DIR`) from `https://github.com/dcc-mcp/stagecut/releases` (and verifying `SHA256SUMS.txt`), or build locally with `cargo build --release` and `scripts/build-ffmpeg.sh`.
+- If `python scripts/stagecut.py --ensure-runtime --json` reports `"status": "missing"`, ask user consent before bootstrapping the verified StageCut CLI + FFmpeg 8.1 runtime automatically:
+
+```bash
+# Downloads from https://github.com/dcc-mcp/stagecut/releases, verifies SHA256SUMS.txt,
+# extracts safely into ~/.local/stagecut, configures STAGECUT_FFMPEG_DIR, and runs doctor --json
+python scripts/stagecut.py --ensure-runtime --yes --json
+
+# Or install offline from a manually downloaded release archive (.zip / .tar.gz):
+python scripts/stagecut.py --install-archive /abs/path/stagecut-<version>-<platform>.zip --json
+```
+
+- You may also extract an all-in-one offline skills bundle (`stagecut-skills-bundle-<version>-<platform>.zip`, with co-located `runtime/`) or build locally with `cargo build --release` and `scripts/build-ffmpeg.sh`.
 
 ## 2. Capture source footage or screenshots
 

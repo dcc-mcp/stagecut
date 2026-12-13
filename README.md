@@ -127,8 +127,16 @@ Install the complete multi-DCC plugin pack (Maya, Blender, Houdini, 3ds Max, Unr
 | **Claude Code** | `/plugin marketplace add dcc-mcp/stagecut` → `/plugin install stagecut@stagecut` |
 | **Codex** | `codex plugin marketplace add dcc-mcp/stagecut` → `codex plugin add stagecut@stagecut` |
 | **CodeBuddy** | `codebuddy plugin marketplace add dcc-mcp/stagecut` → `codebuddy plugin install stagecut@stagecut` |
-| **ClawHub / OpenClaw** | `npx --yes clawhub@0.24.1 install @loonghao/stagecut` |
+| **SkillHub / ClawHub / OpenClaw** | Install `@loonghao/stagecut` or search `stagecut` on SkillHub |
 | **npm** | `npm install @dcc-mcp/stagecut-skills` |
+
+> **Zero-binary registry installs (SkillHub / ClawHub / Smithery)**: public Skill registries prohibit `.exe`, `.dll`, and `.cmd` inside Skill archives. Use the included pure-Python bootstrapper (`plugins/stagecut/skills/stagecut/scripts/stagecut.py`) to download the verified GitHub Release binary + LGPL 2.1 FFmpeg 8.1 runtime (`SHA256SUMS.txt`-checked) into `~/.local/stagecut` and configure `STAGECUT_FFMPEG_DIR` automatically:
+>
+> ```bash
+> python scripts/stagecut.py --ensure-runtime --json         # Inspect readiness / print plan
+> python scripts/stagecut.py --ensure-runtime --yes --json   # Download, verify SHA-256, install & doctor
+> python scripts/stagecut.py doctor --json                   # Cross-platform launcher pass-through
+> ```
 
 ### Option 3 · Offline / Restricted-Network Self-Contained Bundle (GitHub Releases)
 

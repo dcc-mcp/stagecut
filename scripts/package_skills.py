@@ -46,7 +46,7 @@ def write_deterministic_zip(source_dir: Path, output_zip: Path, prefix: str = ""
     with ZipFile(output_zip, "w", compression=ZIP_DEFLATED, compresslevel=9) as zf:
         for file_path, rel in iter_packable_files(source_dir):
             arcname = f"{prefix}/{rel.as_posix()}" if prefix else rel.as_posix()
-            is_exec = rel.suffix in {".sh", ".cmd"} or (os.name != "nt" and os.access(file_path, os.X_OK))
+            is_exec = rel.suffix in {".sh", ".cmd", ".py"} or (os.name != "nt" and os.access(file_path, os.X_OK))
             write_zip_entry(zf, arcname, file_path.read_bytes(), executable=is_exec)
     return output_zip
 
@@ -145,7 +145,7 @@ def build_offline_bundle(version: str, platform: str, runtime_source: Path, outp
 
     with ZipFile(output_zip, "w", compression=ZIP_DEFLATED, compresslevel=9) as zf:
         for file_path, rel in iter_packable_files(ROOT / "plugins/stagecut"):
-            is_exec = rel.suffix in {".sh", ".cmd"} or (os.name != "nt" and os.access(file_path, os.X_OK))
+            is_exec = rel.suffix in {".sh", ".cmd", ".py"} or (os.name != "nt" and os.access(file_path, os.X_OK))
             write_zip_entry(zf, f"stagecut/{rel.as_posix()}", file_path.read_bytes(), executable=is_exec)
         for rel, data, is_exec in runtime_entries:
             write_zip_entry(zf, f"stagecut/runtime/{rel.as_posix()}", data, executable=is_exec)

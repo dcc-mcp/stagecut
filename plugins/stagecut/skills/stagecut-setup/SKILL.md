@@ -21,12 +21,15 @@ metadata:
 
 # Check StageCut Setup
 
-Run `stagecut --version` and `stagecut doctor --json`. Check `video_formats` for
+Run `stagecut --version` and `stagecut doctor --json` (or `python scripts/stagecut.py --ensure-runtime --json` from the `stagecut` Skill). Check `video_formats` for
 the requested output. If `video_formats` is absent, verify the codec with a
 short test render. In particular, the published v0.4.0 Linux bundle renders
-WebM. Use the published CLI and matching replaceable FFmpeg bundle for the
-current OS and architecture. Verify downloaded assets against
-`SHA256SUMS.txt`. Use the StageCut skill's resolver if it already has a runtime.
+WebM. If the CLI is missing (such as after installing a pure-text SkillHub/ClawHub
+package), ask user consent and run `python scripts/stagecut.py --ensure-runtime --yes --json`
+to download the verified OS/arch archive from GitHub Releases, verify
+`SHA256SUMS.txt`, install into `~/.local/stagecut`, configure `STAGECUT_FFMPEG_DIR`,
+and verify `doctor --json` (or use `--install-archive <path>` offline). Use the
+StageCut skill's resolver if it already has a co-located `runtime/`.
 
 - **Live desktop.** Run `stagecut ensure-cua --status --json`. Bind the
   project-owned DCC-CUA target and report runtime version, PID, and HWND before
