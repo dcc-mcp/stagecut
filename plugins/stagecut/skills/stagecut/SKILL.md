@@ -64,6 +64,7 @@ stagecut doctor --json
 - `stagecut doctor --json` verifies replaceable LGPL 2.1 FFmpeg 8.1 shared libraries
   (`libavutil 60`, `libavcodec 62`, `libavformat 62`, `libavfilter 11`, `libswscale 9`). MP4 needs the current StageCut FFmpeg bundle with OpenH264 and AAC.
 - `stagecut annotate` works standalone without FFmpeg.
+- Use `stagecut --version` to identify the runtime. StageCut follows `dcc-mcp-update-policy/v1` (`ask` default): a cached `stagecut_update` notice may appear on stderr while `--json` stdout stays unchanged. Run `stagecut update check --json` for a fresh check; when `auto_eligible` is `true` (`policy` is `auto` and `same_major` is `true`), run `stagecut update apply --auto` (which revalidates `auto` + same-major before installing); otherwise ask the user before invoking `stagecut update apply`. Users can opt into automatic same-major updates via `stagecut update policy set auto --yes` (or disable checks with `off` / `STAGECUT_NO_UPDATE_CHECK=1` / `DCC_MCP_DISABLE_UPDATE_CHECK=1`). Updates refresh matching StageCut Skills alongside the runtime; when `reload_required` is true, advise the user/agent to reload the StageCut Skill.
 - If `stagecut` is not installed yet, ask user consent before downloading a verified
   release archive from `https://github.com/dcc-mcp/stagecut/releases` (and verifying
   `SHA256SUMS.txt`), or build locally with `cargo build --release` and `scripts/build-ffmpeg.sh`.

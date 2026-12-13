@@ -141,6 +141,23 @@ For tool demos and Skill publishing tutorials, use the [recording and editing ch
 
 Choose a structure for the audience and destination with the [PR, showcase, and demo reel guide](plugins/stagecut/skills/stagecut/references/demo-formats.md).
 
+## Update StageCut
+
+Ordinary StageCut commands report a cached update notice on stderr. The initial check and periodic refresh run in the background. Query `stagecut --version` for the current version, or run `stagecut update check --json` for a fresh check (`--check` / `--apply` remain supported as compatibility aliases).
+
+StageCut follows the `dcc-mcp-update-policy/v1` contract (`ask` by default, `auto` for same-major updates, or `off`):
+
+```bash
+stagecut update policy show --json               # Inspect persisted policy (default: ask)
+stagecut update policy set auto --yes --json     # Opt into automatic same-major updates
+stagecut update apply --json                     # Verify SHA256SUMS and update runtime + Skills
+stagecut update apply --auto --json              # Apply only when policy=auto & same-major
+```
+
+`stagecut update apply` verifies the platform archive and Skill packages against the published SHA256 list before replacing an official archive installation. Matching older StageCut Skills across installed agent skill directories are refreshed in lockstep with the runtime (`reload_required: true` when refreshed; restart or reload the agent to pick up updated Skills). Package-manager installations should update through their installer.
+
+Set `STAGECUT_NO_UPDATE_CHECK=1`, `DCC_MCP_DISABLE_UPDATE_CHECK=1`, `CI=1`, or `stagecut update policy set off` to disable automatic checks. Explicit update commands still work.
+
 ## Automated PR Demo Videos in Any Repository
 
 Add a workflow calling StageCut's reusable PR demo Action:
