@@ -196,6 +196,10 @@ enum Command {
 
 #[derive(Subcommand)]
 enum UpdateAction {
+    /// Check for the latest published version
+    Check,
+    /// Authorize download and replacement of the runtime and official Skills
+    Apply,
     /// Read or update the StageCut automatic update policy
     Policy {
         #[command(subcommand)]
@@ -275,15 +279,19 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             check,
             apply,
         } => match action {
-            Some(UpdateAction::Policy { action }) => {
+            Some(action) => {
                 if check || apply {
-                    bail!("--check and --apply cannot be combined with `update policy`");
+                    bail!("--check and --apply cannot be combined with `update` subcommands");
                 }
-                match action.unwrap_or(PolicyAction::Show) {
-                    PolicyAction::Show => emit_json(&update::policy::show()?, compact)?,
-                    PolicyAction::Set { policy, yes } => {
-                        emit_json(&update::policy::set(policy, yes)?, compact)?;
-                    }
+                match action {
+                    UpdateAction::Check => emit_json(&update::check()?, compact)?,
+                    UpdateAction::Apply => emit_json(&update::apply()?, compact)?,
+                    UpdateAction::Policy { action } => match action.unwrap_or(PolicyAction::Show) {
+                        PolicyAction::Show => emit_json(&update::policy::show()?, compact)?,
+                        PolicyAction::Set { policy, yes } => {
+                            emit_json(&update::policy::set(policy, yes)?, compact)?;
+                        }
+                    },
                 }
             }
             None => {
@@ -476,6 +484,27 @@ mod tests {
 
     #[test]
     fn parses_update_and_policy_commands() {
+        let cli = Cli::try_parse_from(["stagecut", "update", "check", "--json"]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(
+            cli.command,
+            Command::Update {
+                action: Some(UpdateAction::Check),
+                check: false,
+                apply: false
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["stagecut", "update", "apply"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Update {
+                action: Some(UpdateAction::Apply),
+                check: false,
+                apply: false
+            }
+        ));
+
         let cli = Cli::try_parse_from(["stagecut", "update", "--check", "--json"]).unwrap();
         assert!(cli.json);
         assert!(matches!(
@@ -496,6 +525,23 @@ mod tests {
                 apply: true
             }
         ));
+
+        assert!(Cli::try_parse_from(["stagecut", "update", "--check", "--apply"]).is_err());
+        assert!(Cli::try_parse_from(["stagecut", "update", "check", "--check"]).is_err());
+        assert!(Cli::try_parse_from(["stagecut", "update", "apply", "--apply"]).is_err());
+        assert!(Cli::try_parse_from(["stagecut", "update", "policy", "--check"]).is_err());
+
+        for bad in [
+            ["stagecut", "update", "--check", "check"].as_slice(),
+            ["stagecut", "update", "--apply", "check"].as_slice(),
+            ["stagecut", "update", "--check", "apply"].as_slice(),
+            ["stagecut", "update", "--apply", "apply"].as_slice(),
+            ["stagecut", "update", "--check", "policy"].as_slice(),
+            ["stagecut", "update", "--apply", "policy"].as_slice(),
+        ] {
+            let cli = Cli::try_parse_from(bad).unwrap();
+            assert!(run(cli, None).is_err(), "expected rejection for {bad:?}");
+        }
 
         let cli = Cli::try_parse_from(["stagecut", "update", "policy"]).unwrap();
         assert!(matches!(

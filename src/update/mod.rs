@@ -17,7 +17,7 @@ const RELEASES: &str = "https://github.com/dcc-mcp/stagecut/releases";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const WORKER: &str = "__update-check-worker";
 const CACHE: &str = "latest-release.json";
-const APPLY: &str = "stagecut update --apply";
+const APPLY: &str = "stagecut update apply";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -32,6 +32,7 @@ pub struct Status {
     latest_version: String,
     update_available: bool,
     same_major: bool,
+    auto_eligible: bool,
     policy: UpdatePolicy,
     update_command: Option<&'static str>,
     policy_command: &'static str,
@@ -113,11 +114,13 @@ fn status(latest: String) -> Result<Status> {
     let update_available = latest_ver > current_ver;
     let same_major = latest_ver.major == current_ver.major;
     let policy = policy::current();
+    let auto_eligible = policy::allows_auto_apply(policy, &current_ver, &latest_ver);
     Ok(Status {
         current_version: CURRENT,
         latest_version: latest,
         update_available,
         same_major,
+        auto_eligible,
         policy,
         update_command: update_available.then_some(APPLY),
         policy_command: policy::POLICY_COMMAND,
@@ -226,11 +229,7 @@ pub fn report_notice(check: Option<&Status>, json: bool) {
         let _ = writeln!(output, "{}", serde_json::json!({"stagecut_update": check}));
         return;
     }
-    let auto_eligible = stable(CURRENT)
-        .ok()
-        .zip(stable(&check.latest_version).ok())
-        .is_some_and(|(cur, lat)| policy::allows_auto_apply(check.policy, &cur, &lat));
-    if auto_eligible {
+    if check.auto_eligible {
         let _ = writeln!(
             output,
             "StageCut update available: v{} → v{} (policy: auto, same-major). Run `{}` to update the runtime and skills.",
@@ -298,6 +297,7 @@ mod tests {
             let major_status = status(cache.latest.take().unwrap()).unwrap();
             assert!(major_status.update_available);
             assert!(!major_status.same_major);
+            assert!(!major_status.auto_eligible);
             assert_eq!(major_status.policy, UpdatePolicy::Ask);
             assert_eq!(major_status.update_command, Some(APPLY));
             assert_eq!(major_status.policy_command, policy::POLICY_COMMAND);
@@ -308,6 +308,7 @@ mod tests {
             let current_status = status(CURRENT.into()).unwrap();
             assert!(!current_status.update_available);
             assert!(current_status.same_major);
+            assert!(!current_status.auto_eligible);
         });
     }
 
@@ -315,15 +316,29 @@ mod tests {
     fn status_reports_same_major_and_policy() {
         let cfg = tempfile::tempdir().unwrap();
         policy::with_test_config_dir(cfg.path(), || {
-            policy::set(UpdatePolicy::Auto, true).unwrap();
             let cur = stable(CURRENT).unwrap();
             let next_patch = format!("{}.{}.{}", cur.major, cur.minor, cur.patch + 1);
+            let ask_status = status(next_patch.clone()).unwrap();
+            assert!(ask_status.update_available);
+            assert!(ask_status.same_major);
+            assert!(!ask_status.auto_eligible);
+            assert_eq!(ask_status.policy, UpdatePolicy::Ask);
+
+            policy::set(UpdatePolicy::Auto, true).unwrap();
             let s = status(next_patch).unwrap();
             assert!(s.update_available);
             assert!(s.same_major);
+            assert!(s.auto_eligible);
             assert_eq!(s.policy, UpdatePolicy::Auto);
+            assert_eq!(s.update_command, Some("stagecut update apply"));
             assert_eq!(s.policy_command, "stagecut update policy set auto --yes");
             assert!(s.refreshes_skills);
+
+            let cross_major = format!("{}.0.0", cur.major + 1);
+            let major_auto = status(cross_major).unwrap();
+            assert!(major_auto.update_available);
+            assert!(!major_auto.same_major);
+            assert!(!major_auto.auto_eligible);
         });
     }
 }

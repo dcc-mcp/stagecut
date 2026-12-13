@@ -181,10 +181,7 @@ pub fn set(policy: UpdatePolicy, yes: bool) -> Result<PolicyReport> {
 }
 
 fn is_truthy(value: Option<&str>) -> bool {
-    matches!(
-        value.map(str::trim),
-        Some("1" | "true" | "TRUE" | "True")
-    )
+    matches!(value.map(str::trim), Some("1" | "true" | "TRUE" | "True"))
 }
 
 pub fn automatic_enabled_with(
@@ -302,9 +299,29 @@ mod tests {
         assert!(automatic_enabled_with(None, None, None, UpdatePolicy::Ask));
         assert!(automatic_enabled_with(None, None, None, UpdatePolicy::Auto));
         assert!(!automatic_enabled_with(None, None, None, UpdatePolicy::Off));
-        assert!(!automatic_enabled_with(Some("true"), None, None, UpdatePolicy::Auto));
-        assert!(!automatic_enabled_with(Some("1"), None, None, UpdatePolicy::Ask));
-        assert!(!automatic_enabled_with(None, Some("1"), None, UpdatePolicy::Auto));
-        assert!(!automatic_enabled_with(None, None, Some("1"), UpdatePolicy::Auto));
+        assert!(!automatic_enabled_with(
+            Some("true"),
+            None,
+            None,
+            UpdatePolicy::Auto
+        ));
+        assert!(!automatic_enabled_with(
+            Some("1"),
+            None,
+            None,
+            UpdatePolicy::Ask
+        ));
+        assert!(!automatic_enabled_with(
+            None,
+            Some("1"),
+            None,
+            UpdatePolicy::Auto
+        ));
+        assert!(!automatic_enabled_with(
+            None,
+            None,
+            Some("1"),
+            UpdatePolicy::Auto
+        ));
     }
 }

@@ -624,7 +624,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let src = root.path().join("src");
         let dest = root.path().join("bundled");
-        let windsurf_skills = root.path().join("home").join(".codeium").join("windsurf").join("skills");
+        let windsurf_skills = root
+            .path()
+            .join("home")
+            .join(".codeium")
+            .join("windsurf")
+            .join("skills");
         let openclaw_skills = root.path().join("home").join(".openclaw").join("skills");
 
         for skill in SKILLS {
