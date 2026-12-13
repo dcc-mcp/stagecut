@@ -37,9 +37,13 @@ safe fixture data and hold on the outcome long enough for it to be read.
   result, and filename for desktop capture. Report recording as pending.
 
 Check codecs with `stagecut doctor --json` and use `stagecut schema --json` to
-author a screenplay with clips and a cover frame within the edit. Use actual
-source timings, redact sensitive regions, and inspect `stagecut frame` exports
-before encoding. Render H.264 MP4 when the runtime advertises `mp4`. With
+author a screenplay with `edit.backdrop` (Dusk/Ocean/Dawn desktop studio frame by
+default), clips, and a cover frame within the edit. Pair edge/bottom targets with
+silky `camera` pan+zoom before using restrained spotlights (`dim: 0.24–0.34`,
+`blur: 4–6`, 2–4 key beats), keep `caption_position: "auto"` and `caption_theme: "auto"`
+for overlap-free high-contrast adaptive captions, and use soft `"blur"` (`strength: 12–18`)
+for cosmetic UI redactions (`frosted`/`solid_black` strictly for secrets). Use actual
+source timings and inspect `stagecut frame` exports before encoding. Render H.264 MP4 when the runtime advertises `mp4`. With
 the published v0.4.0 Linux bundle, render VP9 WebM. If inline MP4 is needed,
 transcode the verified WebM with an available FFmpeg H.264 encoder. Inspect
 the final output and report its path and revision.

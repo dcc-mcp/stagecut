@@ -1,11 +1,13 @@
-"""Deterministically package StageCut Agent Plugin and individual Skills into ZIP archives."""
+"""Deterministically package StageCut Agent Plugin, individual Skills, and offline self-contained platform bundles."""
 
 from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
-from pathlib import PurePosixPath
+import os
+import posixpath
+import tarfile
+from pathlib import Path, PurePosixPath
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,22 +33,158 @@ def iter_packable_files(root_dir: Path):
         yield path, rel
 
 
+def write_zip_entry(zf: ZipFile, arcname: str, data: bytes, executable: bool = False) -> None:
+    info = ZipInfo(filename=arcname, date_time=ZIP_TIMESTAMP)
+    info.compress_type = ZIP_DEFLATED
+    mode = 0o100755 if executable else 0o100644
+    info.external_attr = mode << 16
+    zf.writestr(info, data)
+
+
 def write_deterministic_zip(source_dir: Path, output_zip: Path, prefix: str = "") -> Path:
     output_zip.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(output_zip, "w", compression=ZIP_DEFLATED, compresslevel=9) as zf:
         for file_path, rel in iter_packable_files(source_dir):
             arcname = f"{prefix}/{rel.as_posix()}" if prefix else rel.as_posix()
-            info = ZipInfo(filename=arcname, date_time=ZIP_TIMESTAMP)
-            info.compress_type = ZIP_DEFLATED
-            mode = 0o100755 if rel.suffix in {".sh", ".cmd"} else 0o100644
-            info.external_attr = mode << 16
-            zf.writestr(info, file_path.read_bytes())
+            is_exec = rel.suffix in {".sh", ".cmd"} or (os.name != "nt" and os.access(file_path, os.X_OK))
+            write_zip_entry(zf, arcname, file_path.read_bytes(), executable=is_exec)
     return output_zip
 
 
+def _is_runtime_executable(rel: PurePosixPath, raw_mode: int = 0) -> bool:
+    if rel.name == "stagecut" or rel.suffix in {".sh", ".cmd"}:
+        return True
+    return bool(raw_mode & 0o111)
+
+
+def _strip_single_root(entries: list[tuple[str, bytes, bool]]) -> list[tuple[PurePosixPath, bytes, bool]]:
+    normalized: list[tuple[PurePosixPath, bytes, bool]] = []
+    for raw_name, data, is_exec in entries:
+        clean = posixpath.normpath(raw_name.replace("\\", "/")).lstrip("/")
+        if clean in {"", "."} or clean.startswith("../") or clean == "..":
+            continue
+        rel = PurePosixPath(clean)
+        if any(part in IGNORED_DIRS for part in rel.parts[:-1]):
+            continue
+        if rel.name in IGNORED_NAMES or rel.suffix.lower() in IGNORED_SUFFIXES:
+            continue
+        normalized.append((rel, data, is_exec))
+    if not normalized:
+        raise ValueError("Runtime source contained no packable files")
+    first_roots = {rel.parts[0] for rel, _, _ in normalized}
+    if len(first_roots) == 1 and all(len(rel.parts) > 1 for rel, _, _ in normalized):
+        normalized = [(PurePosixPath(*rel.parts[1:]), data, is_exec) for rel, data, is_exec in normalized]
+    return sorted(normalized, key=lambda item: item[0].as_posix())
+
+
+def load_runtime_entries(source: Path) -> list[tuple[PurePosixPath, bytes, bool]]:
+    if source.is_dir():
+        raw_entries: list[tuple[str, bytes, bool]] = []
+        for file_path, rel in iter_packable_files(source):
+            is_exec = _is_runtime_executable(rel) or (os.name != "nt" and os.access(file_path, os.X_OK))
+            raw_entries.append((rel.as_posix(), file_path.read_bytes(), is_exec))
+        if not raw_entries:
+            raise ValueError(f"Runtime directory is empty: {source}")
+        return sorted([(PurePosixPath(p), d, e) for p, d, e in raw_entries], key=lambda item: item[0].as_posix())
+
+    lower = source.name.lower()
+    if lower.endswith(".zip"):
+        raw_entries = []
+        with ZipFile(source, "r") as src_zip:
+            for info in src_zip.infolist():
+                if info.is_dir():
+                    continue
+                mode = (info.external_attr >> 16) & 0o7777
+                rel = PurePosixPath(info.filename.replace("\\", "/"))
+                raw_entries.append((info.filename, src_zip.read(info.filename), _is_runtime_executable(rel, mode)))
+        return _strip_single_root(raw_entries)
+
+    if lower.endswith((".tar.gz", ".tgz")):
+        raw_entries = []
+        with tarfile.open(source, "r:gz") as tar:
+            for member in tar.getmembers():
+                if not member.isfile():
+                    continue
+                extracted = tar.extractfile(member)
+                if extracted is None:
+                    continue
+                rel = PurePosixPath(member.name.replace("\\", "/"))
+                raw_entries.append((member.name, extracted.read(), _is_runtime_executable(rel, member.mode)))
+        return _strip_single_root(raw_entries)
+
+    raise ValueError(f"Unsupported runtime source format: {source}")
+
+
+def offline_install_doc(version: str, platform: str) -> str:
+    is_windows = platform.startswith("windows")
+    runner = r"stagecut\skills\stagecut\scripts\stagecut.cmd" if is_windows else "stagecut/skills/stagecut/scripts/stagecut.sh"
+    return (
+        f"# StageCut Offline Self-Contained Skills Bundle ({version} · {platform})\n\n"
+        "This archive contains:\n"
+        "- All canonical multi-platform StageCut Agent Skills (`skills/stagecut`, `skills/pr-demo-video`, `skills/dcc-demo-video`, ...)\n"
+        "- Agent Plugin manifests for Codex, Claude Code, Antigravity, Cursor, and OpenClaw\n"
+        "- Prebuilt `stagecut` CLI + replaceable LGPL 2.1 FFmpeg 8.1 shared libraries under `runtime/`\n\n"
+        "Zero internet access or extra downloads are required.\n\n"
+        "## Quick Verify\n\n"
+        "```sh\n"
+        f"{runner} --version\n"
+        f"{runner} doctor --json\n"
+        "```\n\n"
+        "## Install Into Your Agent\n\n"
+        "- **Codex / Claude Code / Antigravity / Cursor**: extract or copy the entire `stagecut/` directory into your skills/plugins root (keeping `skills/` and `runtime/` together so `stagecut.cmd` / `stagecut.sh` resolves `runtime/` automatically).\n"
+        "- **Individual Skill Copy**: if copying a single skill folder (`skills/stagecut/`), optionally copy `runtime/` beside `skills/stagecut/runtime/` or set `STAGECUT_BIN`.\n"
+    )
+
+
+def build_offline_bundle(version: str, platform: str, runtime_source: Path, output_zip: Path) -> Path:
+    output_zip.parent.mkdir(parents=True, exist_ok=True)
+    runtime_entries = load_runtime_entries(runtime_source)
+    has_cli = any(rel.name in {"stagecut", "stagecut.exe"} for rel, _, _ in runtime_entries)
+    if not has_cli:
+        raise ValueError(f"Runtime source for {platform} is missing stagecut binary: {runtime_source}")
+
+    with ZipFile(output_zip, "w", compression=ZIP_DEFLATED, compresslevel=9) as zf:
+        for file_path, rel in iter_packable_files(ROOT / "plugins/stagecut"):
+            is_exec = rel.suffix in {".sh", ".cmd"} or (os.name != "nt" and os.access(file_path, os.X_OK))
+            write_zip_entry(zf, f"stagecut/{rel.as_posix()}", file_path.read_bytes(), executable=is_exec)
+        for rel, data, is_exec in runtime_entries:
+            write_zip_entry(zf, f"stagecut/runtime/{rel.as_posix()}", data, executable=is_exec)
+        write_zip_entry(zf, "stagecut/INSTALL.md", offline_install_doc(version, platform).encode("utf-8"))
+    return output_zip
+
+
+def parse_platform_arg(raw: str) -> tuple[str, Path]:
+    if "=" not in raw:
+        raise argparse.ArgumentTypeError(f"Expected PLATFORM=PATH, got {raw!r}")
+    platform, path_str = raw.split("=", 1)
+    platform = platform.strip()
+    path = Path(path_str.strip())
+    if not platform or not path.exists():
+        raise argparse.ArgumentTypeError(f"Invalid platform or missing runtime path: {raw!r}")
+    return platform, path
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Package StageCut Agent Plugin and per-Skill ZIPs")
+    parser = argparse.ArgumentParser(description="Package StageCut Agent Plugin, per-Skill ZIPs, and offline platform bundles")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "dist")
+    parser.add_argument(
+        "--runtime-archive",
+        dest="runtimes",
+        action="append",
+        type=parse_platform_arg,
+        default=[],
+        metavar="PLATFORM=ARCHIVE",
+        help="Bundle a prebuilt platform runtime archive (.zip/.tar.gz) into stagecut-skills-bundle-<ver>-<platform>.zip",
+    )
+    parser.add_argument(
+        "--runtime-dir",
+        dest="runtimes",
+        action="append",
+        type=parse_platform_arg,
+        default=[],
+        metavar="PLATFORM=DIR",
+        help="Bundle an unpacked runtime directory into stagecut-skills-bundle-<ver>-<platform>.zip",
+    )
     args = parser.parse_args()
 
     manifest = json.loads((ROOT / ".github/clawhub-skills.json").read_text(encoding="utf-8"))
@@ -58,14 +196,23 @@ def main() -> int:
         args.out_dir / f"stagecut-agent-plugin-{version}.zip",
         prefix="stagecut",
     )
-    print(f"Packaged {plugin_zip.relative_to(ROOT)}")
+    print(f"Packaged {plugin_zip}")
 
     for entry in manifest["skills"]:
         slug = entry["slug"]
         ver = entry["version"]
         src = ROOT / entry["path"]
         out_zip = write_deterministic_zip(src, args.out_dir / "skills" / f"{slug}-{ver}.zip")
-        print(f"Packaged {out_zip.relative_to(ROOT)}")
+        print(f"Packaged {out_zip}")
+
+    for platform, runtime_source in args.runtimes:
+        bundle_zip = build_offline_bundle(
+            version,
+            platform,
+            runtime_source,
+            args.out_dir / f"stagecut-skills-bundle-{version}-{platform}.zip",
+        )
+        print(f"Packaged offline bundle {bundle_zip}")
     return 0
 
 

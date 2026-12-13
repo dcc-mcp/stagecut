@@ -1,0 +1,190 @@
+name: Attach Release Demo Video
+
+# Reusable GitHub Actions workflow that attaches a StageCut feature showcase
+# MP4 + cover PNG to a GitHub Release (from an existing committed/built MP4 or
+# rendered directly from a StageCut screenplay.json) and idempotently embeds
+# the clickable video preview block into the GitHub Release notes.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Target GitHub Release tag (defaults to github.ref_name)
+        required: false
+        type: string
+        default: ""
+      video_path:
+        description: Optional path to a pre-rendered showcase MP4 in the caller repository
+        required: false
+        type: string
+        default: ""
+      cover_path:
+        description: Optional path to a cover PNG thumbnail in the caller repository
+        required: false
+        type: string
+        default: ""
+      screenplay_path:
+        description: StageCut screenplay.json to render into MP4 + cover PNG when video_path is omitted
+        required: false
+        type: string
+        default: ""
+      stagecut_version:
+        description: StageCut release version used when rendering screenplay_path
+        required: false
+        type: string
+        default: "0.5.0"
+      cover_at_ms:
+        description: Cover frame timestamp in story ms when rendering screenplay_path
+        required: false
+        type: number
+        default: 1500
+      asset_prefix:
+        description: Uploaded release asset filename prefix (<prefix>.mp4 and <prefix>-cover.png)
+        required: false
+        type: string
+        default: release-demo
+      section_title:
+        description: Markdown heading for the embedded Release Notes demo section
+        required: false
+        type: string
+        default: Feature Showcase Video
+      summary:
+        description: Optional Markdown description rendered below the embedded video thumbnail
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  publish-release-demo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          persist-credentials: false
+
+      - name: Prepare showcase MP4 & cover PNG
+        id: prepare
+        env:
+          VIDEO_PATH: ${{ inputs.video_path }}
+          COVER_PATH: ${{ inputs.cover_path }}
+          SCREENPLAY_PATH: ${{ inputs.screenplay_path }}
+          STAGECUT_VERSION: ${{ inputs.stagecut_version }}
+          COVER_AT_MS: ${{ inputs.cover_at_ms }}
+          ASSET_PREFIX: ${{ inputs.asset_prefix }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/release-demo-out"
+          mkdir -p "$out"
+          video_file="$out/${ASSET_PREFIX}.mp4"
+          cover_file="$out/${ASSET_PREFIX}-cover.png"
+
+          if [ -n "$VIDEO_PATH" ]; then
+            test -s "$VIDEO_PATH"
+            cp "$VIDEO_PATH" "$video_file"
+            if [ -n "$COVER_PATH" ] && [ -s "$COVER_PATH" ]; then
+              cp "$COVER_PATH" "$cover_file"
+            fi
+          elif [ -n "$SCREENPLAY_PATH" ]; then
+            test -s "$SCREENPLAY_PATH"
+            archive="stagecut-${STAGECUT_VERSION}-linux-x86_64.tar.gz"
+            base="https://github.com/dcc-mcp/stagecut/releases/download/v${STAGECUT_VERSION}"
+            mkdir -p "$RUNNER_TEMP/stagecut"
+            curl -fsSL "$base/$archive" -o "$RUNNER_TEMP/$archive"
+            curl -fsSL "$base/SHA256SUMS.txt" -o "$RUNNER_TEMP/SHA256SUMS.txt"
+            (cd "$RUNNER_TEMP" && grep "  $archive\$" SHA256SUMS.txt | sha256sum -c -)
+            tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/stagecut" --strip-components=1
+            export STAGECUT_FFMPEG_DIR="$RUNNER_TEMP/stagecut/lib"
+            "$RUNNER_TEMP/stagecut/stagecut" doctor --json
+            "$RUNNER_TEMP/stagecut/stagecut" frame --at-ms "$COVER_AT_MS" -o "$cover_file" "$SCREENPLAY_PATH"
+            "$RUNNER_TEMP/stagecut/stagecut" render -o "$video_file" "$SCREENPLAY_PATH" --json | tee "$out/render-report.json"
+          else
+            echo "::error::Either video_path or screenplay_path must be set."
+            exit 1
+          fi
+
+          {
+            echo "video_file=$video_file"
+            echo "video_name=${ASSET_PREFIX}.mp4"
+            if [ -s "$cover_file" ]; then
+              echo "cover_file=$cover_file"
+              echo "cover_name=${ASSET_PREFIX}-cover.png"
+            else
+              echo "cover_file="
+              echo "cover_name="
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload assets and embed showcase video into GitHub Release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          VIDEO_FILE: ${{ steps.prepare.outputs.video_file }}
+          VIDEO_NAME: ${{ steps.prepare.outputs.video_name }}
+          COVER_FILE: ${{ steps.prepare.outputs.cover_file }}
+          COVER_NAME: ${{ steps.prepare.outputs.cover_name }}
+          SECTION_TITLE: ${{ inputs.section_title }}
+          SUMMARY: ${{ inputs.summary }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAG" ]; then
+            echo "::error::Could not determine Release tag."
+            exit 1
+          fi
+
+          assets=("$VIDEO_FILE")
+          if [ -n "$COVER_FILE" ]; then
+            assets+=("$COVER_FILE")
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+
+          python3 - <<'PY'
+          import json, os, re, subprocess, tempfile
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG"]
+          video_name = os.environ["VIDEO_NAME"]
+          cover_name = os.environ.get("COVER_NAME", "")
+          title = os.environ["SECTION_TITLE"].strip() or "Feature Showcase Video"
+          summary = os.environ.get("SUMMARY", "").strip()
+
+          video_url = f"https://github.com/{repo}/releases/download/{tag}/{video_name}"
+          cover_url = f"https://github.com/{repo}/releases/download/{tag}/{cover_name}" if cover_name else ""
+
+          start_marker = "<!-- stagecut-release-demo:start -->"
+          end_marker = "<!-- stagecut-release-demo:end -->"
+          block_lines = [start_marker, f"### {title}", ""]
+          if cover_url:
+              block_lines.append(f"[![{title}]({cover_url})]({video_url})")
+              block_lines.append("")
+          block_lines.append(f"- **Watch / download MP4 showcase**: [{video_name}]({video_url})")
+          if summary:
+              block_lines.extend(["", summary])
+          block_lines.append(end_marker)
+          block = "\n".join(block_lines)
+
+          existing = subprocess.check_output(
+              ["gh", "release", "view", tag, "--repo", repo, "--json", "body", "--jq", ".body"],
+              text=True,
+          ).rstrip()
+
+          pattern = re.compile(rf"{re.escape(start_marker)}.*?{re.escape(end_marker)}", re.S)
+          if pattern.search(existing):
+              updated = pattern.sub(block, existing)
+          elif existing:
+              updated = f"{block}\n\n{existing}\n"
+          else:
+              updated = f"{block}\n"
+
+          with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as f:
+              f.write(updated)
+              body_path = f.name
+
+          subprocess.check_call(
+              ["gh", "release", "edit", tag, "--repo", repo, "--notes-file", body_path]
+          )
+          PY
