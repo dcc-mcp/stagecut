@@ -46,10 +46,11 @@ Choose the evidence from the user-visible impact:
 
 ## 2. Plan the evidence
 
-1. Hold the starting state long enough to identify the tool and change. Leave clean time at the beginning for a brief fade-in.
-2. Show the real action and caption the control name or CLI command. Use one restrained camera move when a detail is hard to read.
-3. Verify the result in the real application or destination. Hold 1.5–3 seconds before fading out. Use cover time 0 for an opening fade and export a separate outcome thumbnail when needed.
-4. If the PR changes an error path, show the error, the corrective step, and the verified retry with safe test data.
+1. Read `stagecut profile show --json` for standing preferences and hold the starting state long enough to identify the tool and change. Use `edit.fade_in_ms` / `edit.fade_out_ms` for clean opening/closing fades.
+2. For code/config changes, optionally open with a brief `DiffCard` (3–8 key lines) before transitioning into the real action; for visual/theme/layout fixes, use `Scene::Compare` (`wipe_slider` or `side_by_side`) so reviewers see the exact Before/After delta.
+3. Show the real action, caption the control name or CLI command (`caption_position: "auto"`, `caption_theme: "auto"`), and use `stagecut auto-camera` or a restrained camera move when a detail is hard to read.
+4. Verify the result in the real application or destination. Hold 1.5–3 seconds before fading out.
+5. If the PR changes an error path, show the error, the corrective step, and the verified retry with safe test data.
 
 For the full checklist, load the StageCut skill and read its Tool Demo Production reference.
 
@@ -62,26 +63,28 @@ revision, fixture, expected result, and required files for a capture handoff.
 For live capture, bind the exact target through project-owned DCC-CUA. Before
 observing or acting, report `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`.
 Use `dccmcp cua --` or the advertised DCC `ui-control` route. Verify the visible
-result before rendering.
+result before rendering. For CLI-only PRs, use `stagecut record-cli -o session.cast -- <cmd>` and render via a native `Terminal` scene.
 
 ```bash
 # Check CLI readiness
 stagecut doctor --json
 
-# Record the bound target window
+# Record the bound target window (or CLI session via record-cli)
 stagecut ensure-cua --status --json
 stagecut record --list --json
 stagecut record --window WINDOW_ID --duration-ms 15000 -o /abs/path/raw.webm --json
 
-# Inspect and compile screenplay.json
+# Inspect, lint, review contact-sheet, and render
 stagecut inspect /abs/path/raw.webm --json
-stagecut frame /abs/path/screenplay.json --at-ms 2500 -o /abs/path/cover.png
+stagecut validate /abs/path/screenplay.json --json
+stagecut lint /abs/path/screenplay.json --json
+stagecut review-sheet /abs/path/screenplay.json -o /abs/path/review.png --json
 # When doctor advertises mp4, use pr-demo.mp4 for inline playback.
 stagecut render /abs/path/screenplay.json -o /abs/path/pr-demo.webm --json
 ```
 
-- Inspect the cover, mid-action review frames, and the rendered clip before publishing.
-- Redact tokens, emails, personal bookmarks, and machine-local paths using `edit.redactions` rectangles (video) or `redactions` (screenshot).
+- Inspect the 3×3 `review.png` contact sheet (plus any specific `stagecut frame` exports) before publishing.
+- Redact tokens, emails, personal bookmarks, and machine-local paths using `edit.redactions` rectangles (video), `terminal.redact_patterns`, or `redactions` (screenshot).
 
 ## 4. Publish to the Pull Request
 

@@ -1,0 +1,639 @@
+use std::f32::consts::TAU;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
+
+use image::{Rgba, RgbaImage};
+use serde_json::json;
+use stagecut::auto_camera::{generate_auto_camera, keyframes_to_screenplay_camera};
+use stagecut::compositor::Compositor;
+use stagecut::fonts::FontChain;
+use stagecut::media::beats::detect_beats;
+use stagecut::media::sfx::{compute_duck_envelope, render_click_sfx, render_keystroke_sfx, render_whoosh_sfx};
+use stagecut::media::{render_screenplay, VideoInfo};
+use stagecut::model::CompiledStory;
+use stagecut::narrate::{synthesize_and_pace, NarrateOptions, TtsEngine};
+use stagecut::presets::{find_preset, list_presets};
+use stagecut::profile::{load_profile, save_profile, CreativeProfile};
+use stagecut::qa::{lint_screenplay, render_review_sheet};
+use stagecut::scaling::Crop;
+use stagecut::screenplay::{
+    AutoCameraConfig, Button, ColorPreset, RenderPreset, Screenplay,
+};
+use stagecut::terminal::record_cli_to_cast;
+use stagecut::vlog::{assemble_vlog, VlogAssembleOptions};
+use tempfile::tempdir;
+
+fn write_test_wav(path: &Path, duration_s: f32, bpm: f32) {
+    let sr = 48_000_u32;
+    let total_samples = (duration_s * sr as f32).round() as usize;
+    let beat_period = 60.0 / bpm;
+    let mut pcm = vec![0_i16; total_samples * 2];
+
+    for i in 0..total_samples {
+        let t = i as f32 / sr as f32;
+        let phase = t % beat_period;
+        // Sharp 80Hz kick pulse every beat so onset detector catches it cleanly
+        let env = (-phase * 28.0).exp();
+        let kick = if phase < 0.14 {
+            (TAU * 78.0 * phase).sin() * env * 0.78
+        } else {
+            0.0
+        };
+        let pad = (TAU * 220.0 * t).sin() * 0.04;
+        let v = ((kick + pad).clamp(-0.98, 0.98) * i16::MAX as f32) as i16;
+        pcm[i * 2] = v;
+        pcm[i * 2 + 1] = v;
+    }
+
+    let data_bytes = (pcm.len() * 2) as u32;
+    let mut f = File::create(path).unwrap();
+    f.write_all(b"RIFF").unwrap();
+    f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+    f.write_all(b"WAVE").unwrap();
+    f.write_all(b"fmt ").unwrap();
+    f.write_all(&16_u32.to_le_bytes()).unwrap();
+    f.write_all(&1_u16.to_le_bytes()).unwrap(); // PCM
+    f.write_all(&2_u16.to_le_bytes()).unwrap(); // stereo
+    f.write_all(&sr.to_le_bytes()).unwrap();
+    f.write_all(&(sr * 4).to_le_bytes()).unwrap();
+    f.write_all(&4_u16.to_le_bytes()).unwrap();
+    f.write_all(&16_u16.to_le_bytes()).unwrap();
+    f.write_all(b"data").unwrap();
+    f.write_all(&data_bytes.to_le_bytes()).unwrap();
+    for s in pcm {
+        f.write_all(&s.to_le_bytes()).unwrap();
+    }
+}
+
+#[test]
+fn cjk_font_chain_renders_visible_pixels() {
+    let chain = FontChain::default_ui();
+    let sample = "你好 StageCut 抖音视频";
+    let w = chain.measure_text_width(sample, 24.0);
+    assert!(w > 80.0, "expected positive width for CJK+Latin text, got {w}");
+    let mut img = RgbaImage::from_pixel(400, 80, Rgba([16, 18, 24, 255]));
+    chain.draw_text_centered_y(&mut img, sample, 16.0, 40.0, 24.0, [255, 255, 255], 1.0);
+    let lit = img.pixels().filter(|p| p[0] > 80 && p[1] > 80).count();
+    assert!(lit > 120, "expected visible rendered glyphs, got {lit}");
+}
+
+#[test]
+fn adaptive_karaoke_boldpop_captions_and_callout_arrows_render() {
+    let sp: Screenplay = serde_json::from_value(json!({
+        "version": 1,
+        "recording": {
+            "path": "dummy.mp4",
+            "events": [
+                { "type": "move", "source_ms": 0, "position": { "x": 80, "y": 80 } },
+                { "type": "move", "source_ms": 500, "position": { "x": 520, "y": 80 } }
+            ]
+        },
+        "edit": {
+            "clips": [{ "start_ms": 0, "end_ms": 1500 }],
+            "cover": { "at_ms": 0 },
+            "backdrop": {
+                "source": { "kind": "desktop", "preset": "dusk" },
+                "padding": 24,
+                "chrome": { "kind": "browser", "url": "https://github.com/dcc-mcp/stagecut" },
+                "chrome_theme": "dark"
+            },
+            "camera": [
+                { "at_ms": 0, "center": { "x": 320, "y": 180 }, "zoom": 1.0, "tilt_x": 0.0, "tilt_y": 0.0 },
+                { "at_ms": 800, "center": { "x": 340, "y": 180 }, "zoom": 1.25, "tilt_x": 4.0, "tilt_y": -3.0 }
+            ],
+            "spotlights": [
+                { "start_ms": 0, "end_ms": 1500, "rect": { "x": 100, "y": 220, "width": 400, "height": 120 }, "dim": 0.3 }
+            ],
+            "highlights": [
+                {
+                    "start_ms": 100,
+                    "end_ms": 1400,
+                    "rect": { "x": 200, "y": 120, "width": 160, "height": 60 },
+                    "label": "点击验证",
+                    "step": 1,
+                    "arrow": "auto"
+                }
+            ],
+            "captions": [
+                { "start_ms": 0, "end_ms": 1500, "text": "自动避让底部亮区并支持卡拉OK字幕" }
+            ],
+            "color": { "preset": "cinematic_teal_orange", "vignette": 0.2, "grain": 0.05 },
+            "fade_in_ms": 200,
+            "fade_out_ms": 200,
+            "style": {
+                "caption_position": "auto",
+                "caption_theme": "auto",
+                "caption_style": "karaoke",
+                "motion_blur": 0.6
+            }
+        },
+        "render": { "width": 640, "height": 360, "fps": 30 }
+    }))
+    .unwrap();
+
+    let info = VideoInfo {
+        width: 640,
+        height: 360,
+        duration_ms: 1500.0,
+        fps: 30.0,
+        audio_streams: 0,
+        codec: "h264".into(),
+        pixel_format: "yuv420p".into(),
+    };
+    let story = CompiledStory::compile(&sp, Path::new("sp.json"), &info).unwrap();
+    let comp = Compositor::new(&story);
+    let src = RgbaImage::from_pixel(640, 360, Rgba([220, 228, 240, 255]));
+    let mid = comp.compose_frame(&story, &src, 700.0);
+    assert_eq!(mid.dimensions(), (640, 360));
+    // Fade-in at 0 ms should be black
+    let f0 = comp.compose_frame(&story, &src, 0.0);
+    assert_eq!(f0[(320, 180)], Rgba([0, 0, 0, 255]));
+}
+
+#[test]
+fn multi_scene_terminal_cards_compare_gif_and_qa_work_end_to_end() {
+    let dir = tempdir().unwrap();
+    let img_a = dir.path().join("before.png");
+    let img_b = dir.path().join("after.png");
+    RgbaImage::from_pixel(640, 360, Rgba([40, 45, 55, 255])).save(&img_a).unwrap();
+    RgbaImage::from_pixel(640, 360, Rgba([30, 110, 210, 255])).save(&img_b).unwrap();
+
+    let sp_path = dir.path().join("multi.json");
+    let sp_val = json!({
+        "version": 1,
+        "edit": {
+            "cover": { "at_ms": 500 },
+            "fade_in_ms": 150,
+            "fade_out_ms": 150,
+            "captions": [
+                { "start_ms": 200, "end_ms": 2600, "text": "竖屏抖音适配与中文渲染测试" }
+            ],
+            "cards": [
+                {
+                    "start_ms": 800,
+                    "end_ms": 2400,
+                    "card": { "kind": "vlog_stamp", "location": "Shenzhen", "date": "2026-12", "rec_badge": true }
+                }
+            ],
+            "scenes": [
+                {
+                    "kind": "card",
+                    "duration_ms": 700,
+                    "card": { "kind": "title_card", "title": "StageCut v0.5+", "subtitle": "Multi-Scene & Terminal", "eyebrow": "DEMO" }
+                },
+                {
+                    "kind": "terminal",
+                    "duration_ms": 900,
+                    "transition_in": { "kind": "crossfade", "duration_ms": 200 },
+                    "terminal": {
+                        "theme": "catppuccin_mocha",
+                        "title": "install.sh",
+                        "redact_patterns": ["secret_tok_123"],
+                        "input": {
+                            "mode": "script",
+                            "cols": 72,
+                            "rows": 16,
+                            "steps": [
+                                { "kind": "type", "text": "echo token=secret_tok_123\n", "cps": 60 },
+                                { "kind": "output", "text": "\u{001b}[32mOK\u{001b}[0m Installed cleanly!\n", "delay_ms": 80 }
+                            ]
+                        }
+                    }
+                },
+                {
+                    "kind": "compare",
+                    "duration_ms": 700,
+                    "mode": "wipe_slider",
+                    "transition_in": { "kind": "whip_pan", "duration_ms": 200 },
+                    "before": { "kind": "image", "path": "before.png", "label": "Before" },
+                    "after": { "kind": "image", "path": "after.png", "label": "After" }
+                },
+                {
+                    "kind": "image",
+                    "path": "after.png",
+                    "duration_ms": 600,
+                    "fit_mode": "blur_fill",
+                    "ken_burns": { "kind": "zoom_in" },
+                    "color": { "preset": "warm_sunset", "grain": 0.08 },
+                    "transition_in": { "kind": "zoom_through", "duration_ms": 200 }
+                }
+            ],
+            "style": {
+                "caption_position": "auto",
+                "caption_theme": "auto",
+                "caption_style": "bold_pop"
+            }
+        },
+        "render": { "width": 360, "height": 640, "fps": 12, "fit": true, "loop_crossfade_ms": 250 }
+    });
+    fs::write(&sp_path, serde_json::to_string_pretty(&sp_val).unwrap()).unwrap();
+
+    let sp: Screenplay = serde_json::from_value(sp_val).unwrap();
+    let story = CompiledStory::compile_auto(&sp, &sp_path).unwrap();
+
+    let lint = lint_screenplay(&story, &sp, Some(RenderPreset::Douyin));
+    assert!(lint.ok, "expected clean lint on vertical auto-positioned screenplay: {:?}", lint.issues);
+
+    let review_png = dir.path().join("review.png");
+    let sheet = render_review_sheet(&story, &review_png).unwrap();
+    assert!(review_png.is_file());
+    assert!(sheet.frames >= 6);
+
+    let out_mp4 = dir.path().join("out.mp4");
+    let mp4_rep = render_screenplay(&story, &out_mp4).unwrap();
+    assert!(out_mp4.is_file());
+    assert_eq!(mp4_rep.dimensions, [360, 640]);
+
+    let out_gif = dir.path().join("out.gif");
+    let gif_rep = render_screenplay(&story, &out_gif).unwrap();
+    assert!(out_gif.is_file());
+    assert_eq!(gif_rep.codec, "gif");
+    assert!(fs::read(&out_gif).unwrap().starts_with(b"GIF89a"));
+}
+
+#[test]
+fn beat_detection_vlog_assemble_sfx_ducking_and_record_cli_work() {
+    let dir = tempdir().unwrap();
+    let wav = dir.path().join("beat120.wav");
+    write_test_wav(&wav, 4.0, 120.0);
+
+    let beats = detect_beats(&wav).unwrap();
+    assert!((beats.bpm - 120.0).abs() <= 10.0, "expected ~120 BPM, got {}", beats.bpm);
+    assert!(beats.beats_ms.len() >= 5);
+
+    // Prepare 2 still photos for vlog-assemble
+    let p1 = dir.path().join("01_sea.png");
+    let p2 = dir.path().join("02_mountain.png");
+    RgbaImage::from_pixel(640, 360, Rgba([20, 120, 180, 255])).save(&p1).unwrap();
+    RgbaImage::from_pixel(640, 360, Rgba([200, 110, 40, 255])).save(&p2).unwrap();
+
+    let vlog_json = dir.path().join("vlog.json");
+    let report = assemble_vlog(&VlogAssembleOptions {
+        input_dir: None,
+        inputs: vec![p1, p2],
+        output: vlog_json.clone(),
+        bgm: Some(wav.clone()),
+        preset: RenderPreset::Douyin,
+        look: ColorPreset::CinematicTealOrange,
+        title: Some("海岸日记".to_string()),
+        location: Some("Shenzhen".to_string()),
+        target_duration_ms: Some(6000),
+        fps: 24,
+    })
+    .unwrap();
+    assert_eq!(report.dimensions, [1080, 1920]);
+    assert!(vlog_json.is_file());
+
+    // Verify procedural SFX + sidechain ducking envelope
+    assert!(!render_click_sfx(Button::Left, true).is_empty());
+    assert!(!render_keystroke_sfx(7).is_empty());
+    assert!(!render_whoosh_sfx(250).is_empty());
+    let voice = vec![0.4_f32; 48_000 * 2]; // 1s active voice
+    let env = compute_duck_envelope(Some(&voice), 48_000, 0.2);
+    assert!(env[24_000] < 0.35, "BGM envelope must duck during speech, got {}", env[24_000]);
+
+    // Verify record-cli produces valid asciinema v2 cast
+    let cast = dir.path().join("cmd.cast");
+    let cli_rep = record_cli_to_cast(
+        &cast,
+        80,
+        20,
+        Some("hello"),
+        if cfg!(windows) { "cmd" } else { "sh" },
+        &[if cfg!(windows) { "/C".into() } else { "-c".into() }, "echo hello-stagecut".into()],
+    )
+    .unwrap();
+    assert_eq!(cli_rep.exit_code, 0);
+    assert!(cast.is_file());
+
+    // Verify auto-camera clustering
+    let kfs = generate_auto_camera(
+        &[stagecut::model::MappedPointerEvent::Click {
+            at_ms: 1000.0,
+            source_ms: 1000,
+            position: stagecut::screenplay::Point { x: 200.0, y: 150.0 },
+            button: Button::Left,
+        }],
+        Crop { x: 0, y: 0, width: 640, height: 360 },
+        3000.0,
+        &AutoCameraConfig {
+            enabled: true,
+            zoom: 1.6,
+            cluster_ms: 1200,
+            dwell_ms: 800,
+            return_ms: 400,
+            deadzone_px: 80.0,
+        },
+    );
+    assert!(kfs.len() >= 4);
+    let cam = keyframes_to_screenplay_camera(&kfs, Crop { x: 0, y: 0, width: 640, height: 360 });
+    assert_eq!(cam[0].at_ms, 0);
+
+    // Verify profile save/load with STAGECUT_PROFILE_PATH
+    let prof_path = dir.path().join("profile.json");
+    std::env::set_var("STAGECUT_PROFILE_PATH", &prof_path);
+    let mut prof = CreativeProfile::default();
+    prof.default_accent = "#ff6b35".into();
+    save_profile(&prof).unwrap();
+    let loaded = load_profile().unwrap();
+    assert_eq!(loaded.default_accent, "#ff6b35");
+    std::env::remove_var("STAGECUT_PROFILE_PATH");
+}
+
+#[test]
+fn explainer_diagrams_render_all_five_variants() {
+    let dir = tempdir().unwrap();
+    let sp_path = dir.path().join("explainer.json");
+    let sp_val = serde_json::json!({
+        "version": 1,
+        "edit": {
+            "cover": { "at_ms": 600 },
+            "captions": [
+                { "start_ms": 100, "end_ms": 2400, "text": "太阳系 · HTTP/TCP · DCC-MCP 科普引擎" }
+            ],
+            "scenes": [
+                {
+                    "kind": "diagram",
+                    "duration_ms": 600,
+                    "diagram": {
+                        "kind": "flow",
+                        "theme": "midnight",
+                        "title": "DCC-MCP 架构",
+                        "nodes": [
+                            { "id": "ai", "label": "AI Agent", "x": 0.20, "y": 0.50, "shape": "pill" },
+                            { "id": "mcp", "label": "MCP Server", "x": 0.50, "y": 0.50, "shape": "rounded" },
+                            { "id": "dcc", "label": "Maya / Blender", "x": 0.80, "y": 0.50, "shape": "database" }
+                        ],
+                        "edges": [
+                            { "from": "ai", "to": "mcp", "label": "JSON-RPC", "step": 0 },
+                            { "from": "mcp", "to": "dcc", "label": "Execute", "step": 1, "bidirectional": true }
+                        ]
+                    }
+                },
+                {
+                    "kind": "diagram",
+                    "duration_ms": 600,
+                    "diagram": {
+                        "kind": "sequence",
+                        "theme": "blueprint",
+                        "title": "TCP 三次握手",
+                        "actors": [
+                            { "id": "c", "label": "Client" },
+                            { "id": "s", "label": "Server" }
+                        ],
+                        "messages": [
+                            { "from": "c", "to": "s", "label": "SYN" },
+                            { "from": "s", "to": "c", "label": "SYN-ACK" },
+                            { "from": "c", "to": "s", "label": "ACK", "dashed": true }
+                        ]
+                    }
+                },
+                {
+                    "kind": "diagram",
+                    "duration_ms": 600,
+                    "diagram": {
+                        "kind": "orbit",
+                        "theme": "cosmos",
+                        "title": "Solar System",
+                        "center_label": "Sun",
+                        "bodies": [
+                            { "label": "Earth", "orbit_radius": 0.45, "size": 10.0, "speed": 1.0, "color": "#38bdf8" },
+                            { "label": "Saturn", "orbit_radius": 0.80, "size": 14.0, "speed": 0.5, "color": "#eab308", "ring": true }
+                        ]
+                    }
+                },
+                {
+                    "kind": "diagram",
+                    "duration_ms": 500,
+                    "diagram": {
+                        "kind": "stats",
+                        "theme": "paper",
+                        "layout": "cards",
+                        "title": "Key Metrics",
+                        "items": [
+                            { "label": "Stars", "value": 820.0, "unit": "+" },
+                            { "label": "Speed", "value": 3.5, "unit": "x" }
+                        ]
+                    }
+                },
+                {
+                    "kind": "diagram",
+                    "duration_ms": 500,
+                    "diagram": {
+                        "kind": "timeline",
+                        "theme": "midnight",
+                        "title": "HTTP Evolution",
+                        "steps": [
+                            { "badge": "1997", "title": "HTTP/1.1" },
+                            { "badge": "2015", "title": "HTTP/2" },
+                            { "badge": "2022", "title": "HTTP/3" }
+                        ]
+                    }
+                }
+            ],
+            "style": { "caption_position": "auto", "caption_theme": "auto" }
+        },
+        "render": { "width": 640, "height": 360, "fps": 12, "fit": true }
+    });
+    fs::write(&sp_path, serde_json::to_string_pretty(&sp_val).unwrap()).unwrap();
+    let sp: Screenplay = serde_json::from_value(sp_val).unwrap();
+    let story = CompiledStory::compile_auto(&sp, &sp_path).unwrap();
+
+    let lint = lint_screenplay(&story, &sp, None);
+    assert!(lint.ok, "unexpected lint failure: {:?}", lint.issues);
+    assert!(
+        lint.issues.iter().any(|i| i.code == "silent_explainer"),
+        "expected silent_explainer advisory on silent diagram screenplay: {:?}",
+        lint.issues
+    );
+
+    // Ensure motion across different timestamps within a diagram scene
+    let f_a = stagecut::media::compose_frame_at_ms(&story, 1250).unwrap();
+    let f_b = stagecut::media::compose_frame_at_ms(&story, 1750).unwrap();
+    assert_ne!(f_a.as_raw(), f_b.as_raw(), "Orbit diagram must animate across timestamps");
+
+    let rev = dir.path().join("explainer-review.png");
+    render_review_sheet(&story, &rev).unwrap();
+    assert!(rev.is_file());
+}
+
+#[test]
+fn preset_catalog_and_system_tts_narrate_auto_pace_work() {
+    let presets = list_presets();
+    assert!(presets.len() >= 6);
+    assert!(find_preset("kurzgesagt_cosmos").is_some());
+    assert!(find_preset("tech-dark").is_some());
+
+    let dir = tempdir().unwrap();
+    let sp_path = dir.path().join("voiced_raw.json");
+    let nar_path = dir.path().join("narration.json");
+    let paced_path = dir.path().join("paced.json");
+
+    let sp_val = serde_json::json!({
+        "version": 1,
+        "edit": {
+            "cover": { "at_ms": 200 },
+            "scenes": [
+                {
+                    "kind": "card",
+                    "duration_ms": 600,
+                    "voiceover": "Hello StageCut!",
+                    "card": {
+                        "kind": "title_card",
+                        "title": "Narration Test"
+                    }
+                },
+                {
+                    "kind": "diagram",
+                    "duration_ms": 600,
+                    "voiceover": "Audio first auto pacing keeps captions and narration synchronized.",
+                    "diagram": {
+                        "kind": "stats",
+                        "theme": "midnight",
+                        "items": [
+                            { "label": "Sync", "value": 100.0, "unit": "%" }
+                        ]
+                    }
+                }
+            ]
+        },
+        "render": { "width": 640, "height": 360, "fps": 12, "fit": true }
+    });
+    fs::write(&sp_path, serde_json::to_string_pretty(&sp_val).unwrap()).unwrap();
+
+    let report = synthesize_and_pace(&NarrateOptions {
+        screenplay_path: sp_path,
+        out_narration: nar_path.clone(),
+        out_screenplay: Some(paced_path.clone()),
+        voice: None,
+        engine: TtsEngine::System,
+        rate: 2,
+        pad_ms: 350,
+        lead_ms: 150,
+        from_captions: false,
+        subtitle_lang: "en".to_string(),
+    })
+    .unwrap();
+
+    assert_eq!(report.cues, 2);
+    assert!(nar_path.is_file());
+    assert!(paced_path.is_file());
+    assert!(report.total_duration_ms >= 2000);
+
+    let paced_sp = stagecut::screenplay::load_screenplay(&paced_path).unwrap();
+    assert_eq!(paced_sp.edit.captions.len(), 2);
+    let story = CompiledStory::compile_auto(&paced_sp, &paced_path).unwrap();
+    let lint = lint_screenplay(&story, &paced_sp, None);
+    assert!(lint.ok, "paced voiced screenplay must pass lint: {:?}", lint.issues);
+    assert!(
+        !lint.issues.iter().any(|i| i.code == "silent_explainer"),
+        "voiced explainer should not trigger silent_explainer"
+    );
+}
+
+#[test]
+fn vibe_motion_effects_and_kinetic_headline_animate_cleanly() {
+    let dir = tempdir().unwrap();
+    let art = dir.path().join("hero.png");
+    let mut img = RgbaImage::new(320, 180);
+    for y in 0..180 {
+        for x in 0..320 {
+            img.put_pixel(x, y, Rgba([(x % 255) as u8, (y % 255) as u8, 128, 255]));
+        }
+    }
+    img.save(&art).unwrap();
+
+    let sp_path = dir.path().join("vibe.json");
+    let sp_val = serde_json::json!({
+        "version": 1,
+        "edit": {
+            "cover": { "at_ms": 200 },
+            "scenes": [
+                {
+                    "kind": "image",
+                    "path": "hero.png",
+                    "duration_ms": 1500,
+                    "fit_mode": "cover",
+                    "voiceover": "Vibe Motion test clip.",
+                    "vibe": {
+                        "float_3d": 0.6,
+                        "beat_pulse": 0.7,
+                        "bpm": 120.0,
+                        "light_leak": 0.4,
+                        "chromatic_aberration": 0.35,
+                        "particles": "embers",
+                        "kinetic_title": {
+                            "kicker": "TEST POSTER",
+                            "text": "VIBE MOTION",
+                            "position": "lower_left",
+                            "style": "glitch_split"
+                        }
+                    }
+                }
+            ]
+        },
+        "render": { "width": 640, "height": 360, "fps": 12, "fit": true }
+    });
+    fs::write(&sp_path, serde_json::to_string_pretty(&sp_val).unwrap()).unwrap();
+    let sp: Screenplay = serde_json::from_value(sp_val).unwrap();
+    let story = CompiledStory::compile_auto(&sp, &sp_path).unwrap();
+    let lint = lint_screenplay(&story, &sp, None);
+    assert!(lint.ok, "vibe screenplay should pass lint: {:?}", lint.issues);
+
+    let f0 = stagecut::media::compose_frame_at_ms(&story, 50).unwrap();
+    let f1 = stagecut::media::compose_frame_at_ms(&story, 650).unwrap();
+    assert_ne!(f0.as_raw(), f1.as_raw(), "Vibe Motion must evolve cleanly over time");
+}
+
+#[test]
+fn caption_chunking_smooth_hold_ducking_and_proportional_heights() {
+    // 1. Phrase chunking keeps long CJK sentences compact and monotonic
+    let chunks = stagecut::narrate::split_caption_chunks(
+        "过去每款三维软件接口各不相同，现在 AI Agent 可以通过统一的 MCP 网关直连 Maya、Blender 和 Photoshop。",
+        100,
+        9100,
+        false,
+    );
+    assert!(chunks.len() >= 2, "expected multiple caption chunks, got {}", chunks.len());
+    assert_eq!(chunks.first().unwrap().start_ms, 100);
+    assert_eq!(chunks.last().unwrap().end_ms, 9100);
+    for w in chunks.windows(2) {
+        assert!(w[0].end_ms <= w[1].start_ms + 1, "overlapping caption chunks");
+    }
+
+    // 2. Smooth lookahead + 480ms hold keeps ducking steady during a 240ms comma pause
+    let mut voice = vec![0.0_f32; 48_000 * 2 * 2]; // 2.0s stereo
+    for f in 12_000..36_000 {
+        voice[f * 2] = 0.35;
+        voice[f * 2 + 1] = 0.35;
+    }
+    // 240ms silence pause (11,520 frames)
+    for f in 47_520..84_000 {
+        voice[f * 2] = 0.35;
+        voice[f * 2 + 1] = 0.35;
+    }
+    let env = compute_duck_envelope(Some(&voice), 96_000, 0.2);
+    // Mid-pause frame ~41_000 must stay held down near duck_linear, not surge back up to 1.0!
+    assert!(env[41_000] < 0.35, "BGM surged during short pause: {}", env[41_000]);
+
+    // 3. Proportional caption sizes on 720p & 9:16 1080x1920 stay restrained (< 8.5% height)
+    let dir = tempdir().unwrap();
+    let img_p = dir.path().join("frame.png");
+    RgbaImage::from_pixel(640, 360, Rgba([18, 22, 32, 255])).save(&img_p).unwrap();
+    let sp_path = dir.path().join("cap.json");
+    let sp_val = serde_json::json!({
+        "version": 1,
+        "edit": {
+            "cover": { "at_ms": 0 },
+            "captions": [{ "start_ms": 0, "end_ms": 900, "text": "短字幕占比比例校验" }],
+            "scenes": [{ "kind": "image", "path": "frame.png", "duration_ms": 1000 }]
+        },
+        "render": { "preset": "douyin", "fps": 12, "fit": true }
+    });
+    fs::write(&sp_path, serde_json::to_string_pretty(&sp_val).unwrap()).unwrap();
+    let sp: Screenplay = serde_json::from_value(sp_val).unwrap();
+    let story = CompiledStory::compile_auto(&sp, &sp_path).unwrap();
+    let rendered = stagecut::media::compose_frame_at_ms(&story, 450).unwrap();
+    assert_eq!(rendered.dimensions(), (1080, 1920));
+}

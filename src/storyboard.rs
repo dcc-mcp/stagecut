@@ -240,11 +240,7 @@ pub fn process(board_path: &Path, apply: Option<(&Path, &Path)>) -> Result<serde
             y: crop.y as f64 + crop.height as f64 / 2.0,
         };
         if drive_camera {
-            sp.edit.camera.push(Camera {
-                at_ms: 0,
-                center: home,
-                zoom: 1.0,
-            });
+            sp.edit.camera.push(Camera::flat(0, home, 1.0));
         }
         for (i, a) in aims.iter().enumerate() {
             let r = a.target;
@@ -261,6 +257,8 @@ pub fn process(board_path: &Path, apply: Option<(&Path, &Path)>) -> Result<serde
                 rect: a.target,
                 marker: a.marker,
                 label: None,
+                step: None,
+                arrow: None,
             });
             sp.edit.spotlights.push(Spotlight {
                 start_ms: a.start_ms,
@@ -278,27 +276,11 @@ pub fn process(board_path: &Path, apply: Option<(&Path, &Path)>) -> Result<serde
                 ensure!(ease > 0, "camera shot too short");
                 let camera = &mut sp.edit.camera;
                 if camera.last().unwrap().at_ms < a.start_ms {
-                    camera.push(Camera {
-                        at_ms: a.start_ms,
-                        center: home,
-                        zoom: 1.0,
-                    });
+                    camera.push(Camera::flat(a.start_ms, home, 1.0));
                 }
-                camera.push(Camera {
-                    at_ms: a.start_ms + ease,
-                    center: a.center,
-                    zoom,
-                });
-                camera.push(Camera {
-                    at_ms: a.end_ms - ease,
-                    center: a.center,
-                    zoom,
-                });
-                camera.push(Camera {
-                    at_ms: a.end_ms,
-                    center: home,
-                    zoom: 1.0,
-                });
+                camera.push(Camera::flat(a.start_ms + ease, a.center, zoom));
+                camera.push(Camera::flat(a.end_ms - ease, a.center, zoom));
+                camera.push(Camera::flat(a.end_ms, home, 1.0));
             }
         }
         CompiledStory::compile(&sp, out, &info)?;

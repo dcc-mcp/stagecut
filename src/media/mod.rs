@@ -2,8 +2,12 @@
 //! screenplay rendering, single-frame extraction, and post-render verification.
 
 pub mod audio;
-mod narration;
+pub mod beats;
+pub mod gif;
+pub(crate) mod narration;
+pub mod sfx;
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::os::raw::{c_int, c_void};
@@ -32,11 +36,12 @@ use crate::ffmpeg_ffi::{
 };
 use crate::graphics::Graphics;
 use crate::media::audio::{
-    extract_filtered_audio_f32, verify_rendered_audio_for_codec, AudioStreamEncoder,
+    extract_filtered_audio_f32, pcm_buffer, verify_rendered_audio_for_codec, AudioStreamEncoder,
     AUDIO_SAMPLE_RATE,
 };
-use crate::model::CompiledStory;
-use crate::screenplay::Cover;
+use crate::model::{CompiledCompareSide, CompiledScene, CompiledSceneKind, CompiledStory};
+use crate::screenplay::{Cover, DesktopPreset, FitMode, SpeedRamp};
+use crate::transitions::{blend_transition, compose_compare, reframe_to_canvas};
 
 pub const MAX_RENDER_BYTES: u64 = 100 * 1024 * 1024;
 
@@ -1294,6 +1299,14 @@ pub fn render_screenplay_with_narration(
     output_path: &Path,
     narration: Option<&Path>,
 ) -> Result<RenderReport> {
+    if output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+    {
+        return render_story_to_gif(story, output_path);
+    }
+
     let format = VideoFormat::from_output(output_path)?;
     if output_path.exists() {
         bail!("Output file already exists: {}", output_path.display());
@@ -1319,7 +1332,7 @@ pub fn render_screenplay_with_narration(
     let total_frames_i64 = i64::try_from(total_frames).context("Too many output frames")?;
     let ff = Ffmpeg::get()?;
 
-    // Prepare optional audio (single speed-1x clip) upfront so errors fail fast.
+    // Prepare optional audio upfront so errors fail fast.
     let narration = narration
         .map(|path| Narration::load(path, story.story_duration_ms))
         .transpose()?;
@@ -1345,19 +1358,41 @@ pub fn render_screenplay_with_narration(
         .checked_sub(cover_silence_samples)
         .context("Audio duration exceeds the supported range")?
         .max(1);
-    let source_audio = match (story.audio_source_track, story.audio_source_range_ms) {
-        (Some(track), Some((start, end))) => Some(extract_filtered_audio_f32(
-            &story.source_path,
-            track,
-            start,
-            end,
-            story_audio_samples,
-        )?),
-        _ => None,
+
+    let base_audio = if !story.compiled_scenes.is_empty() {
+        extract_scene_audio(story, story_audio_samples)?
+    } else {
+        match (story.audio_source_track, story.audio_source_range_ms) {
+            (Some(track), Some((start, end))) => Some(extract_filtered_audio_f32(
+                &story.source_path,
+                track,
+                start,
+                end,
+                story_audio_samples,
+            )?),
+            _ => None,
+        }
     };
-    let prepared_audio = match narration {
-        Some(plan) => plan.mix_audio(source_audio, story_audio_samples)?,
-        None => source_audio,
+
+    let prepared_audio = if let Some(sound) = &story.sound {
+        let voice_pcm = match &narration {
+            Some(plan) => plan.extract_voice_only_pcm(story_audio_samples)?,
+            None => None,
+        };
+        let src_gain = narration.as_ref().map_or(1.0, |n| n.source_audio_gain());
+        Some(sfx::mix_soundscape(
+            story,
+            Some(sound),
+            base_audio,
+            voice_pcm.as_deref(),
+            story_audio_samples,
+            src_gain,
+        )?)
+    } else {
+        match narration {
+            Some(plan) => plan.mix_audio(base_audio, story_audio_samples)?,
+            None => base_audio,
+        }
     };
     let audio_channels = prepared_audio.as_ref().map(|(_, ch)| *ch);
     let compositor = Compositor::new(story);
@@ -1365,8 +1400,11 @@ pub fn render_screenplay_with_narration(
 
     // 1. Compose cover frame (encoded as frame 0 at PTS 0).
     let cover_story_ms = story.cover.at_ms as f64;
-    let cover_source_ms = story.story_to_source_ms(cover_story_ms);
-    let cover_img = {
+    let cover_img = if !story.compiled_scenes.is_empty() {
+        let mut ctx = SceneRenderContext::default();
+        render_multi_scene_frame(story, &compositor, &mut graphics, &mut ctx, cover_story_ms)?
+    } else {
+        let cover_source_ms = story.story_to_source_ms(cover_story_ms);
         let mut cover_reader = VideoReader::open(&story.source_path)?;
         let src_frame = cover_reader.frame_at(cover_source_ms)?;
         compositor.compose_with_graphics(story, src_frame, cover_story_ms, &mut graphics, None)?
@@ -1385,22 +1423,57 @@ pub fn render_screenplay_with_narration(
 
     encoder.encode_rgba(&cover_img, 0)?;
 
-    let mut reader = VideoReader::open(&story.source_path)?;
-    let mut base = None;
-    for idx in 0..story.story_frames {
-        let story_ms = (idx as f64) * 1000.0 / story.fps as f64;
-        let source_ms = story.story_to_source_ms(story_ms);
-        if !reader.holds_until(source_ms) {
-            base = None;
-            reader.advance_to(source_ms)?;
+    if !story.compiled_scenes.is_empty() {
+        let mut ctx = SceneRenderContext::default();
+        for idx in 0..story.story_frames {
+            let story_ms = (idx as f64) * 1000.0 / story.fps as f64;
+            let composed = render_multi_scene_frame(
+                story,
+                &compositor,
+                &mut graphics,
+                &mut ctx,
+                story_ms,
+            )?;
+            encoder.encode_rgba(&composed, (idx + 1) as i64)?;
         }
-        let next_ms = (idx + 1) as f64 * 1000.0 / story.fps as f64;
-        let reuse = base.is_some() || (idx + 1 < story.story_frames
-            && reader.holds_until(story.story_to_source_ms(next_ms)));
-        let composed = compositor.compose_with_graphics(
-            story, reader.current_image()?, story_ms, &mut graphics, reuse.then_some(&mut base),
-        )?;
-        encoder.encode_rgba(&composed, (idx + 1) as i64)?;
+    } else {
+        let mut reader = VideoReader::open(&story.source_path)?;
+        let mut tail_reader = (!story.clip_transitions.is_empty())
+            .then(|| VideoReader::open(&story.source_path))
+            .transpose()?;
+        let mut base = None;
+        for idx in 0..story.story_frames {
+            let story_ms = (idx as f64) * 1000.0 / story.fps as f64;
+            let source_ms = story.story_to_source_ms(story_ms);
+            if !reader.holds_until(source_ms) {
+                base = None;
+                reader.advance_to(source_ms)?;
+            }
+            let next_ms = (idx + 1) as f64 * 1000.0 / story.fps as f64;
+            let reuse = base.is_some()
+                || (idx + 1 < story.story_frames
+                    && reader.holds_until(story.story_to_source_ms(next_ms)));
+            let mut composed = compositor.compose_with_graphics(
+                story,
+                reader.current_image()?,
+                story_ms,
+                &mut graphics,
+                reuse.then_some(&mut base),
+            )?;
+
+            if let Some(t_reader) = tail_reader.as_mut() {
+                composed = apply_clip_transition_if_active(
+                    story,
+                    &compositor,
+                    &mut graphics,
+                    t_reader,
+                    story_ms,
+                    composed,
+                )?;
+            }
+
+            encoder.encode_rgba(&composed, (idx + 1) as i64)?;
+        }
     }
 
     if let Some((pcm, _)) = prepared_audio {
@@ -1443,6 +1516,50 @@ pub fn render_screenplay_with_narration(
             .map(|path| path.to_string_lossy().into_owned())
             .collect(),
     })
+}
+
+fn render_story_to_gif(story: &CompiledStory, output_path: &Path) -> Result<RenderReport> {
+    let compositor = Compositor::new(story);
+    let mut graphics = Graphics::new(&story.graphics);
+    let mut frames = Vec::with_capacity(story.story_frames);
+
+    if !story.compiled_scenes.is_empty() {
+        let mut ctx = SceneRenderContext::default();
+        for idx in 0..story.story_frames {
+            let story_ms = (idx as f64) * 1000.0 / story.fps as f64;
+            frames.push(render_multi_scene_frame(
+                story,
+                &compositor,
+                &mut graphics,
+                &mut ctx,
+                story_ms,
+            )?);
+        }
+    } else {
+        let mut reader = VideoReader::open(&story.source_path)?;
+        let mut base = None;
+        for idx in 0..story.story_frames {
+            let story_ms = (idx as f64) * 1000.0 / story.fps as f64;
+            let source_ms = story.story_to_source_ms(story_ms);
+            if !reader.holds_until(source_ms) {
+                base = None;
+                reader.advance_to(source_ms)?;
+            }
+            let next_ms = (idx + 1) as f64 * 1000.0 / story.fps as f64;
+            let reuse = base.is_some()
+                || (idx + 1 < story.story_frames
+                    && reader.holds_until(story.story_to_source_ms(next_ms)));
+            frames.push(compositor.compose_with_graphics(
+                story,
+                reader.current_image()?,
+                story_ms,
+                &mut graphics,
+                reuse.then_some(&mut base),
+            )?);
+        }
+    }
+
+    gif::render_gif_frames(story, frames, output_path)
 }
 
 pub(crate) fn publish_capture(
@@ -1536,18 +1653,430 @@ mod output_tests {
 /// Render a single composed PNG frame at `at_ms` (`stagecut frame`).
 pub fn render_single_frame(story: &CompiledStory, at_ms: i64, output_path: &Path) -> Result<()> {
     validate_png_output_path(output_path)?;
+    let img = compose_frame_at_ms(story, at_ms)?;
+    save_png_no_overwrite(&img, output_path)
+}
+
+/// Compose a single output frame at `at_ms` in memory (used by `frame` and `review-sheet`).
+pub fn compose_frame_at_ms(story: &CompiledStory, at_ms: i64) -> Result<RgbaImage> {
     if at_ms < 0 || (at_ms as f64) > story.story_duration_ms {
         bail!("Frame timestamp is outside story");
     }
-
     let compositor = Compositor::new(story);
     let mut graphics = Graphics::new(&story.graphics);
+    if !story.compiled_scenes.is_empty() {
+        let mut ctx = SceneRenderContext::default();
+        return render_multi_scene_frame(story, &compositor, &mut graphics, &mut ctx, at_ms as f64);
+    }
     let source_ms = story.story_to_source_ms(at_ms as f64);
     let mut reader = VideoReader::open(&story.source_path)?;
     let src_frame = reader.frame_at(source_ms)?;
     let composed =
         compositor.compose_with_graphics(story, src_frame, at_ms as f64, &mut graphics, None)?;
-    save_png_no_overwrite(&composed, output_path)
+    if !story.clip_transitions.is_empty() {
+        let mut t_reader = VideoReader::open(&story.source_path)?;
+        return apply_clip_transition_if_active(
+            story,
+            &compositor,
+            &mut graphics,
+            &mut t_reader,
+            at_ms as f64,
+            composed,
+        );
+    }
+    Ok(composed)
+}
+
+#[derive(Default)]
+struct SceneRenderContext {
+    readers: HashMap<PathBuf, (f64, VideoReader)>,
+    images: HashMap<PathBuf, RgbaImage>,
+}
+
+impl SceneRenderContext {
+    fn video_frame_at(&mut self, path: &Path, source_ms: f64) -> Result<RgbaImage> {
+        let key = path.to_path_buf();
+        let needs_reopen = match self.readers.get(&key) {
+            Some((last_ms, _)) => source_ms + 1.0 < *last_ms,
+            None => true,
+        };
+        if needs_reopen {
+            let reader = VideoReader::open(path)?;
+            self.readers.insert(key.clone(), (-1.0, reader));
+        }
+        let entry = self.readers.get_mut(&key).unwrap();
+        let img = entry.1.frame_at(source_ms)?.clone();
+        entry.0 = source_ms;
+        Ok(img)
+    }
+
+    fn load_image(&mut self, path: &Path) -> Result<&RgbaImage> {
+        let key = path.to_path_buf();
+        if !self.images.contains_key(&key) {
+            let img = image::open(path)
+                .with_context(|| format!("Decode image {}", path.display()))?
+                .into_rgba8();
+            self.images.insert(key.clone(), img);
+        }
+        Ok(&self.images[&key])
+    }
+}
+
+fn map_scene_source_ms(
+    start_ms: i64,
+    end_ms: i64,
+    speed: f64,
+    speed_ramp: Option<SpeedRamp>,
+    local_ms: f64,
+    scene_dur_ms: f64,
+) -> f64 {
+    let frac = (local_ms / scene_dur_ms.max(1.0)).clamp(0.0, 1.0);
+    if let Some(sr) = speed_ramp {
+        // Approximate smooth speed integral across [0, frac]
+        let s = if frac < 0.5 {
+            let u = frac * 2.0;
+            u * (sr.start_speed + (sr.mid_speed - sr.start_speed) * u * 0.5)
+                / (sr.start_speed + 2.0 * sr.mid_speed + sr.end_speed)
+                * 2.0
+        } else {
+            let first = (sr.start_speed + sr.mid_speed)
+                / (sr.start_speed + 2.0 * sr.mid_speed + sr.end_speed);
+            let u = (frac - 0.5) * 2.0;
+            first
+                + u * (sr.mid_speed + (sr.end_speed - sr.mid_speed) * u * 0.5)
+                    / (sr.start_speed + 2.0 * sr.mid_speed + sr.end_speed)
+                    * 2.0
+        };
+        (start_ms as f64 + (end_ms - start_ms) as f64 * s.clamp(0.0, 1.0)).min(end_ms as f64)
+    } else {
+        (start_ms as f64 + local_ms * speed).min(end_ms as f64)
+    }
+}
+
+fn render_single_scene_canvas(
+    story: &CompiledStory,
+    compositor: &Compositor,
+    ctx: &mut SceneRenderContext,
+    scene: &CompiledScene,
+    local_ms: f64,
+) -> Result<RgbaImage> {
+    let w = story.output_width;
+    let h = story.output_height;
+    let scene_dur = (scene.story_end_ms - scene.story_start_ms).max(1.0);
+    let progress = (local_ms / scene_dur).clamp(0.0, 1.0);
+    let story_ms = scene.story_start_ms + local_ms;
+
+    match &scene.kind {
+        CompiledSceneKind::Clip {
+            source_path,
+            source_start_ms,
+            source_end_ms,
+            speed,
+            speed_ramp,
+            fit_mode,
+            ken_burns,
+            color,
+            vibe,
+            ..
+        } => {
+            let src_ms = map_scene_source_ms(
+                *source_start_ms,
+                *source_end_ms,
+                *speed,
+                *speed_ramp,
+                local_ms,
+                scene_dur,
+            );
+            let src = ctx.video_frame_at(source_path, src_ms)?;
+            let mut canvas = reframe_to_canvas(&src, w, h, *fit_mode, ken_burns.as_ref(), progress);
+            if let Some(grade) = color.or(story.color) {
+                let seed = ((scene.story_start_ms + local_ms) * story.fps as f64 / 1000.0).round() as u64;
+                crate::effects::color::apply_color_grade(&mut canvas, &grade, seed);
+            }
+            if let Some(vb) = vibe {
+                canvas = crate::vibe::apply_vibe_motion(
+                    canvas,
+                    vb,
+                    local_ms,
+                    scene_dur,
+                    story_ms,
+                    story.accent_rgb,
+                    &compositor.fonts,
+                );
+            }
+            Ok(canvas)
+        }
+        CompiledSceneKind::Image {
+            path,
+            fit_mode,
+            ken_burns,
+            color,
+            vibe,
+        } => {
+            let src = ctx.load_image(path)?.clone();
+            let mut canvas = reframe_to_canvas(&src, w, h, *fit_mode, ken_burns.as_ref(), progress);
+            if let Some(grade) = color.or(story.color) {
+                let seed = ((scene.story_start_ms + local_ms) * story.fps as f64 / 1000.0).round() as u64;
+                crate::effects::color::apply_color_grade(&mut canvas, &grade, seed);
+            }
+            if let Some(vb) = vibe {
+                canvas = crate::vibe::apply_vibe_motion(
+                    canvas,
+                    vb,
+                    local_ms,
+                    scene_dur,
+                    story_ms,
+                    story.accent_rgb,
+                    &compositor.fonts,
+                );
+            }
+            Ok(canvas)
+        }
+        CompiledSceneKind::Card { card } => Ok(crate::cards::render_card_scene(
+            card,
+            w,
+            h,
+            local_ms,
+            scene_dur,
+            story.accent_rgb,
+            DesktopPreset::Dusk,
+            &story.root,
+            &compositor.fonts,
+        )),
+        CompiledSceneKind::Terminal { renderer } => Ok(renderer.render_at(local_ms, w, h)),
+        CompiledSceneKind::Diagram { diagram, vibe } => {
+            let mut canvas = crate::diagrams::render_diagram_scene(
+                diagram,
+                w,
+                h,
+                local_ms,
+                scene_dur,
+                story.accent_rgb,
+                &compositor.fonts,
+            );
+            if let Some(vb) = vibe {
+                canvas = crate::vibe::apply_vibe_motion(
+                    canvas,
+                    vb,
+                    local_ms,
+                    scene_dur,
+                    story_ms,
+                    story.accent_rgb,
+                    &compositor.fonts,
+                );
+            }
+            Ok(canvas)
+        }
+        CompiledSceneKind::Compare {
+            before,
+            after,
+            mode,
+            sweep_ms,
+        } => {
+            let render_side = |side: &CompiledCompareSide, ctx: &mut SceneRenderContext| -> Result<(RgbaImage, String)> {
+                match side {
+                    CompiledCompareSide::Image { path, label } => {
+                        let img = ctx.load_image(path)?.clone();
+                        Ok((reframe_to_canvas(&img, w, h, FitMode::Contain, None, 0.0), label.clone()))
+                    }
+                    CompiledCompareSide::Source {
+                        source_path,
+                        at_ms,
+                        label,
+                        backdrop,
+                        color,
+                    } => {
+                        let raw = ctx.video_frame_at(source_path, *at_ms as f64)?;
+                        let mut framed = if let Some(bg) = backdrop {
+                            let region = crate::scaling::fitted_region(
+                                crate::scaling::Crop { x: 0, y: 0, width: raw.width(), height: raw.height() },
+                                w.saturating_sub(2 * bg.padding).max(2),
+                                h.saturating_sub(2 * bg.padding + bg.chrome_header_height()).max(2),
+                            );
+                            let region = crate::scaling::Crop {
+                                x: region.x + bg.padding,
+                                y: region.y + bg.padding + bg.chrome_header_height(),
+                                width: region.width,
+                                height: region.height,
+                            };
+                            let fitted = reframe_to_canvas(&raw, region.width, region.height, FitMode::Contain, None, 0.0);
+                            let prepared = bg.prepare(region);
+                            bg.composite(prepared.as_ref(), region, fitted)
+                        } else {
+                            reframe_to_canvas(&raw, w, h, FitMode::Contain, None, 0.0)
+                        };
+                        if let Some(grade) = color {
+                            crate::effects::color::apply_color_grade(&mut framed, grade, 1);
+                        }
+                        Ok((framed, label.clone()))
+                    }
+                }
+            };
+            let (b_img, b_lbl) = render_side(before, ctx)?;
+            let (a_img, a_lbl) = render_side(after, ctx)?;
+            let sweep_dur = sweep_ms.map(|s| s.max(100) as f64).unwrap_or(scene_dur);
+            let p = ((local_ms % sweep_dur) / sweep_dur).clamp(0.0, 1.0);
+            Ok(compose_compare(
+                &b_img,
+                &a_img,
+                *mode,
+                p,
+                &b_lbl,
+                &a_lbl,
+                story.accent_rgb,
+                &compositor.fonts,
+            ))
+        }
+    }
+}
+
+fn render_multi_scene_frame(
+    story: &CompiledStory,
+    compositor: &Compositor,
+    graphics: &mut Graphics<'_>,
+    ctx: &mut SceneRenderContext,
+    story_ms: f64,
+) -> Result<RgbaImage> {
+    let t = story_ms.clamp(0.0, story.story_duration_ms);
+    let idx = story
+        .compiled_scenes
+        .iter()
+        .position(|s| t < s.story_end_ms)
+        .unwrap_or_else(|| story.compiled_scenes.len() - 1);
+    let scene = &story.compiled_scenes[idx];
+    let local_ms = (t - scene.story_start_ms).max(0.0);
+    let mut canvas = render_single_scene_canvas(story, compositor, ctx, scene, local_ms)?;
+
+    if idx > 0 {
+        if let Some(tr) = scene.transition_in {
+            let tr_dur = (tr.duration_ms as f64).min(scene.story_end_ms - scene.story_start_ms);
+            if local_ms < tr_dur && tr_dur > 1.0 {
+                let prev = &story.compiled_scenes[idx - 1];
+                let prev_local = (prev.story_end_ms - prev.story_start_ms - 1.0).max(0.0);
+                let prev_canvas = render_single_scene_canvas(story, compositor, ctx, prev, prev_local)?;
+                let alpha = (local_ms / tr_dur).clamp(0.0, 1.0);
+                canvas = blend_transition(&prev_canvas, &canvas, tr.kind, alpha);
+            }
+        }
+    }
+
+    compositor.compose_scene_hud(canvas, story, t, graphics)
+}
+
+fn apply_clip_transition_if_active(
+    story: &CompiledStory,
+    compositor: &Compositor,
+    graphics: &mut Graphics<'_>,
+    tail_reader: &mut VideoReader,
+    story_ms: f64,
+    current_frame: RgbaImage,
+) -> Result<RgbaImage> {
+    for tr in &story.clip_transitions {
+        if let Some(prev_clip) = story.clips.get(tr.after_clip) {
+            let cut_ms = prev_clip.story_end_ms;
+            let dur = tr.duration_ms as f64;
+            let start = cut_ms - dur * 0.5;
+            let end = cut_ms + dur * 0.5;
+            if story_ms >= start && story_ms < end {
+                let t = ((story_ms - start) / dur).clamp(0.0, 1.0);
+                if story_ms < cut_ms {
+                    // Blend current outgoing clip toward incoming clip head
+                    let next_clip = &story.clips[tr.after_clip + 1];
+                    let in_src = next_clip.source_start_ms as f64;
+                    let in_raw = tail_reader.frame_at(in_src)?;
+                    let in_frame = compositor.compose_with_graphics(
+                        story,
+                        in_raw,
+                        next_clip.story_start_ms,
+                        graphics,
+                        None,
+                    )?;
+                    return Ok(blend_transition(&current_frame, &in_frame, tr.kind, t));
+                } else {
+                    let out_src = (prev_clip.source_end_ms - 1).max(prev_clip.source_start_ms) as f64;
+                    let out_raw = tail_reader.frame_at(out_src)?;
+                    let out_frame = compositor.compose_with_graphics(
+                        story,
+                        out_raw,
+                        (cut_ms - 1.0).max(0.0),
+                        graphics,
+                        None,
+                    )?;
+                    return Ok(blend_transition(&out_frame, &current_frame, tr.kind, t));
+                }
+            }
+        }
+    }
+    Ok(current_frame)
+}
+
+fn extract_scene_audio(story: &CompiledStory, story_samples: i64) -> Result<Option<(Vec<f32>, i32)>> {
+    let mut has_any = false;
+    let (mut mixed, len) = pcm_buffer(story_samples, 2)?;
+    mixed.resize(len, 0.0);
+
+    for sc in &story.compiled_scenes {
+        if let CompiledSceneKind::Clip {
+            source_path,
+            source_start_ms,
+            source_end_ms,
+            speed,
+            speed_ramp,
+            audio_gain,
+            audio_streams,
+            ..
+        } = &sc.kind
+        {
+            if *audio_streams == 0
+                || *audio_gain <= 1e-4
+                || speed_ramp.is_some()
+                || (*speed - 1.0).abs() > 1e-3
+            {
+                continue;
+            }
+            let start_sample = ((sc.story_start_ms / 1000.0) * AUDIO_SAMPLE_RATE as f64)
+                .round()
+                .max(0.0) as i64;
+            let end_sample = ((sc.story_end_ms / 1000.0) * AUDIO_SAMPLE_RATE as f64)
+                .round()
+                .min(story_samples as f64) as i64;
+            let count = end_sample - start_sample;
+            if count <= 0 {
+                continue;
+            }
+            if let Ok((pcm, ch)) = extract_filtered_audio_f32(
+                source_path,
+                0,
+                *source_start_ms,
+                *source_end_ms,
+                count,
+            ) {
+                has_any = true;
+                let ch = ch.max(1) as usize;
+                let frames = (count as usize).min(pcm.len() / ch);
+                for f in 0..frames {
+                    let dst_f = start_sample as usize + f;
+                    if dst_f * 2 + 1 >= mixed.len() {
+                        break;
+                    }
+                    let l = pcm[f * ch] * *audio_gain;
+                    let r = if ch >= 2 {
+                        pcm[f * ch + 1] * *audio_gain
+                    } else {
+                        l
+                    };
+                    mixed[dst_f * 2] += l;
+                    mixed[dst_f * 2 + 1] += r;
+                }
+            }
+        }
+    }
+
+    if has_any {
+        Ok(Some((mixed, 2)))
+    } else {
+        Ok(None)
+    }
 }
 
 struct InputFormatGuard(*mut *mut c_void);

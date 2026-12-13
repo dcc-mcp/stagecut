@@ -1,4 +1,5 @@
 use image::RgbaImage;
+use rayon::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -154,47 +155,49 @@ pub fn resample_bicubic(src: &RgbaImage, view: View, out_w: u32, out_h: u32) -> 
     }
 
     let mut dst = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
-    for oy in 0..out_h {
-        let fy = view.top + (oy as f64 + 0.5) * view.step_y - 0.5;
-        let iy = fy.floor() as i32;
-        let mut sy = [0usize; 4];
-        let mut wy = [0.0f64; 4];
-        let mut wsum_y = 0.0;
-        for k in 0..4 {
-            let yy = iy - 1 + k as i32;
-            let w = catmull_rom(fy - yy as f64);
-            sy[k] = yy.clamp(min_y, max_y) as usize;
-            wy[k] = w;
-            wsum_y += w;
-        }
-        if wsum_y != 0.0 {
-            for w in &mut wy {
-                *w /= wsum_y;
+    let row_bytes = (out_w as usize) * 4;
+    dst.par_chunks_exact_mut(row_bytes)
+        .enumerate()
+        .for_each(|(oy, row_slice)| {
+            let fy = view.top + (oy as f64 + 0.5) * view.step_y - 0.5;
+            let iy = fy.floor() as i32;
+            let mut sy = [0usize; 4];
+            let mut wy = [0.0f64; 4];
+            let mut wsum_y = 0.0;
+            for k in 0..4 {
+                let yy = iy - 1 + k as i32;
+                let w = catmull_rom(fy - yy as f64);
+                sy[k] = yy.clamp(min_y, max_y) as usize;
+                wy[k] = w;
+                wsum_y += w;
             }
-        }
-
-        let row_out = (oy as usize) * (out_w as usize) * 4;
-        for (ox, (sx, wx)) in x_taps.iter().enumerate() {
-            let mut acc = [0.0_f64; 4];
-            for ky in 0..4 {
-                let row_in = sy[ky] * sw * 4;
-                let w_y = wy[ky];
-                for kx in 0..4 {
-                    let w = w_y * wx[kx];
-                    let off = row_in + sx[kx] * 4;
-                    acc[0] += raw_src[off] as f64 * w;
-                    acc[1] += raw_src[off + 1] as f64 * w;
-                    acc[2] += raw_src[off + 2] as f64 * w;
-                    acc[3] += raw_src[off + 3] as f64 * w;
+            if wsum_y != 0.0 {
+                for w in &mut wy {
+                    *w /= wsum_y;
                 }
             }
-            let doff = row_out + ox * 4;
-            dst[doff] = acc[0].round().clamp(0.0, 255.0) as u8;
-            dst[doff + 1] = acc[1].round().clamp(0.0, 255.0) as u8;
-            dst[doff + 2] = acc[2].round().clamp(0.0, 255.0) as u8;
-            dst[doff + 3] = acc[3].round().clamp(0.0, 255.0) as u8;
-        }
-    }
+
+            for (ox, (sx, wx)) in x_taps.iter().enumerate() {
+                let mut acc = [0.0_f64; 4];
+                for ky in 0..4 {
+                    let row_in = sy[ky] * sw * 4;
+                    let w_y = wy[ky];
+                    for kx in 0..4 {
+                        let w = w_y * wx[kx];
+                        let off = row_in + sx[kx] * 4;
+                        acc[0] += raw_src[off] as f64 * w;
+                        acc[1] += raw_src[off + 1] as f64 * w;
+                        acc[2] += raw_src[off + 2] as f64 * w;
+                        acc[3] += raw_src[off + 3] as f64 * w;
+                    }
+                }
+                let doff = ox * 4;
+                row_slice[doff] = acc[0].round().clamp(0.0, 255.0) as u8;
+                row_slice[doff + 1] = acc[1].round().clamp(0.0, 255.0) as u8;
+                row_slice[doff + 2] = acc[2].round().clamp(0.0, 255.0) as u8;
+                row_slice[doff + 3] = acc[3].round().clamp(0.0, 255.0) as u8;
+            }
+        });
 
     RgbaImage::from_raw(out_w, out_h, dst).expect("resampled image dimensions match buffer")
 }

@@ -1,14 +1,19 @@
-//! Desktop framing. Only the masked, visible camera view may feed a live backdrop.
+//! Desktop framing, window chrome shells, and studio backdrops.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use image::{imageops, Rgba, RgbaImage};
+use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
+use crate::compositor::rounded_rect_path;
 use crate::effects::{round_rect_distance, soft_blur};
+use crate::fonts::FontChain;
 use crate::scaling::Crop;
-use crate::screenplay::{parse_hex_color, Backdrop, BackdropSource, DesktopPreset};
+use crate::screenplay::{
+    parse_hex_color, Backdrop, BackdropSource, ChromeTheme, DesktopPreset, WindowChrome,
+};
 
 #[derive(Clone, Debug)]
 enum Wallpaper {
@@ -27,6 +32,8 @@ pub(crate) struct CompiledBackdrop {
     shadow: f32,
     blur: f32,
     scale: f32,
+    pub chrome: Option<WindowChrome>,
+    pub chrome_theme: ChromeTheme,
 }
 
 impl CompiledBackdrop {
@@ -74,7 +81,34 @@ impl CompiledBackdrop {
             radius: spec.radius * scale,
             shadow: spec.shadow,
             blur: blur * scale,
+            chrome: spec.chrome.clone(),
+            chrome_theme: spec.chrome_theme,
         })
+    }
+
+    pub fn chrome_header_height(&self) -> u32 {
+        match &self.chrome {
+            None => 0,
+            Some(WindowChrome::Macos { .. } | WindowChrome::Terminal { .. }) => {
+                (34.0 * self.scale).round().max(22.0) as u32
+            }
+            Some(WindowChrome::Browser { .. }) => (40.0 * self.scale).round().max(26.0) as u32,
+            Some(WindowChrome::Phone) => (22.0 * self.scale).round().max(14.0) as u32,
+        }
+    }
+
+    pub fn window_region(&self, content_region: Crop) -> Crop {
+        let hdr = self.chrome_header_height();
+        if hdr == 0 {
+            return content_region;
+        }
+        let top = content_region.y.saturating_sub(hdr);
+        Crop {
+            x: content_region.x,
+            y: top,
+            width: content_region.width,
+            height: content_region.height + (content_region.y - top),
+        }
     }
 
     /// Precompute the wallpaper, blur and drop shadow once for still backgrounds.
@@ -84,7 +118,7 @@ impl CompiledBackdrop {
             Wallpaper::Video => return None,
             Wallpaper::Desktop(preset) => desktop(*preset, w, h),
             Wallpaper::Gradient(a, b) => RgbaImage::from_fn(w, h, |x, y| {
-                let t = (x as f32 / (w - 1) as f32 + y as f32 / (h - 1) as f32) * 0.5;
+                let t = (x as f32 / (w - 1).max(1) as f32 + y as f32 / (h - 1).max(1) as f32) * 0.5;
                 interpolate(*a, *b, t)
             }),
             Wallpaper::Image(pixels) => {
@@ -97,7 +131,8 @@ impl CompiledBackdrop {
         if self.blur > 0.0 {
             canvas = soft_blur(&canvas, self.blur);
         }
-        self.shade(&mut canvas, region);
+        let shadow_region = self.window_region(region);
+        self.shade(&mut canvas, shadow_region);
         Some(canvas)
     }
 
@@ -149,7 +184,19 @@ impl CompiledBackdrop {
         &self,
         cached: Option<&RgbaImage>,
         region: Crop,
-        mut content: RgbaImage,
+        content: RgbaImage,
+    ) -> RgbaImage {
+        self.composite_tilted(cached, region, content, 0.0, 0.0, 1200.0)
+    }
+
+    pub fn composite_tilted(
+        &self,
+        cached: Option<&RgbaImage>,
+        region: Crop,
+        content: RgbaImage,
+        tilt_x: f64,
+        tilt_y: f64,
+        perspective: f64,
     ) -> RgbaImage {
         let mut canvas = if let Some(still) = cached {
             still.clone()
@@ -164,20 +211,249 @@ impl CompiledBackdrop {
             if step > 1 {
                 bg = imageops::resize(&bg, w, h, imageops::FilterType::Triangle);
             }
-            self.shade(&mut bg, region);
+            let shadow_region = self.window_region(region);
+            self.shade(&mut bg, shadow_region);
             bg
         };
 
-        // Only corner pixels need alpha blending. Copy the rest at full precision.
-        self.for_each_corner(region, |ix, iy, coverage| {
-            let bg = canvas[(region.x + ix, region.y + iy)];
-            let fg = &mut content[(ix, iy)];
+        let win_region = self.window_region(region);
+        let mut window_img = if let Some(chrome) = &self.chrome {
+            assemble_window_chrome(
+                &content,
+                chrome,
+                self.chrome_theme,
+                win_region.height - region.height,
+                self.scale,
+            )
+        } else {
+            content
+        };
+
+        let is_tilted = tilt_x.abs() >= 0.05 || tilt_y.abs() >= 0.05;
+        if is_tilted {
+            // Apply rounded corner alpha directly before warping so edges stay crisp in 3D space.
+            let r_local = Crop {
+                x: 0,
+                y: 0,
+                width: window_img.width(),
+                height: window_img.height(),
+            };
+            self.for_each_corner(r_local, |ix, iy, cov| {
+                let px = &mut window_img[(ix, iy)];
+                px[3] = (px[3] as f32 * cov).round().clamp(0.0, 255.0) as u8;
+            });
+            let warped =
+                crate::effects::perspective::apply_perspective_tilt(&window_img, tilt_x, tilt_y, perspective);
+            overlay_alpha(&mut canvas, &warped, win_region.x, win_region.y);
+            return canvas;
+        }
+
+        // Fast 2D path: blend only the four corner tiles against the background.
+        let win_local = Crop {
+            x: win_region.x,
+            y: win_region.y,
+            width: window_img.width(),
+            height: window_img.height(),
+        };
+        self.for_each_corner(win_local, |ix, iy, coverage| {
+            let bg = canvas[(win_region.x + ix, win_region.y + iy)];
+            let fg = &mut window_img[(ix, iy)];
             for c in 0..3 {
                 fg[c] = (bg[c] as f32 + (fg[c] as f32 - bg[c] as f32) * coverage).round() as u8;
             }
         });
-        imageops::replace(&mut canvas, &content, region.x.into(), region.y.into());
+        imageops::replace(&mut canvas, &window_img, win_region.x.into(), win_region.y.into());
         canvas
+    }
+}
+
+fn overlay_alpha(canvas: &mut RgbaImage, fg: &RgbaImage, ox: u32, oy: u32) {
+    let cw = canvas.width();
+    let ch = canvas.height();
+    for y in 0..fg.height() {
+        let dy = oy + y;
+        if dy >= ch {
+            break;
+        }
+        for x in 0..fg.width() {
+            let dx = ox + x;
+            if dx >= cw {
+                break;
+            }
+            let sp = fg[(x, y)].0;
+            let a = sp[3] as f32 / 255.0;
+            if a <= 0.002 {
+                continue;
+            }
+            if a >= 0.998 {
+                canvas[(dx, dy)] = Rgba([sp[0], sp[1], sp[2], 255]);
+            } else {
+                let dp = canvas[(dx, dy)].0;
+                let inv = 1.0 - a;
+                canvas[(dx, dy)] = Rgba([
+                    (sp[0] as f32 * a + dp[0] as f32 * inv).round() as u8,
+                    (sp[1] as f32 * a + dp[1] as f32 * inv).round() as u8,
+                    (sp[2] as f32 * a + dp[2] as f32 * inv).round() as u8,
+                    255,
+                ]);
+            }
+        }
+    }
+}
+
+fn assemble_window_chrome(
+    content: &RgbaImage,
+    chrome: &WindowChrome,
+    theme: ChromeTheme,
+    header_h: u32,
+    scale: f32,
+) -> RgbaImage {
+    let w = content.width();
+    let total_h = content.height() + header_h;
+    let (bar_bg, border_rgb, text_rgb, pill_bg) = match theme {
+        ChromeTheme::Dark => ([26, 29, 36], [56, 62, 74], [218, 224, 236], [17, 20, 26]),
+        ChromeTheme::Light => ([240, 242, 246], [212, 218, 228], [32, 38, 48], [255, 255, 255]),
+    };
+
+    let mut out = RgbaImage::from_pixel(w, total_h, Rgba([bar_bg[0], bar_bg[1], bar_bg[2], 255]));
+    imageops::replace(&mut out, content, 0, header_h as i64);
+
+    if header_h == 0 {
+        return out;
+    }
+
+    // Bottom separator line under header
+    let sep_y = header_h.saturating_sub(1);
+    for x in 0..w {
+        out[(x, sep_y)] = Rgba([border_rgb[0], border_rgb[1], border_rgb[2], 255]);
+    }
+
+    let fonts = FontChain::default_ui();
+    let cy = header_h as f32 * 0.5;
+
+    match chrome {
+        WindowChrome::Phone => {
+            // Dynamic Island pill centered in header
+            let pill_w = (w as f32 * 0.28).clamp(52.0, 140.0);
+            let pill_h = (header_h as f32 * 0.56).clamp(8.0, 20.0);
+            let px = (w as f32 - pill_w) * 0.5;
+            let py = (header_h as f32 - pill_h) * 0.5;
+            if let Some(mut pm) = Pixmap::new(w, header_h) {
+                if let Some(path) = rounded_rect_path(px, py, pill_w, pill_h, pill_h * 0.5) {
+                    let mut p = Paint::default();
+                    p.anti_alias = true;
+                    p.set_color_rgba8(10, 12, 16, 255);
+                    pm.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+                }
+                composite_pixmap(&mut out, &pm);
+            }
+            return out;
+        }
+        WindowChrome::Macos { title } | WindowChrome::Terminal { title } => {
+            draw_traffic_lights(&mut out, header_h, scale);
+            if let Some(label) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let fs = (13.0 * scale).clamp(10.0, 20.0);
+                let fitted = fonts.fit_text_width(label, fs, (w as f32 * 0.6).max(40.0));
+                let tw = fonts.measure_text_width(&fitted, fs);
+                fonts.draw_text_centered_y(
+                    &mut out,
+                    &fitted,
+                    (w as f32 - tw) * 0.5,
+                    cy,
+                    fs,
+                    text_rgb,
+                    0.92,
+                );
+            }
+        }
+        WindowChrome::Browser { url } => {
+            draw_traffic_lights(&mut out, header_h, scale);
+            let bar_w = (w as f32 * 0.52).clamp(100.0, 560.0);
+            let bar_h = (header_h as f32 * 0.62).clamp(16.0, 30.0);
+            let bx = (w as f32 - bar_w) * 0.5;
+            let by = (header_h as f32 - bar_h) * 0.5;
+            if let Some(mut pm) = Pixmap::new(w, header_h) {
+                if let Some(path) = rounded_rect_path(bx, by, bar_w, bar_h, bar_h * 0.45) {
+                    let mut fill = Paint::default();
+                    fill.anti_alias = true;
+                    fill.set_color_rgba8(pill_bg[0], pill_bg[1], pill_bg[2], 245);
+                    let mut stroke = Paint::default();
+                    stroke.anti_alias = true;
+                    stroke.set_color_rgba8(border_rgb[0], border_rgb[1], border_rgb[2], 180);
+                    let mut st = Stroke::default();
+                    st.width = 1.0;
+                    pm.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+                    pm.stroke_path(&path, &stroke, &st, Transform::identity(), None);
+                }
+                composite_pixmap(&mut out, &pm);
+            }
+            let display_url = url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("https://localhost");
+            let fs = (12.0 * scale).clamp(9.0, 18.0);
+            let fitted = fonts.fit_text_width(display_url, fs, (bar_w - 20.0).max(24.0));
+            let tw = fonts.measure_text_width(&fitted, fs);
+            fonts.draw_text_centered_y(
+                &mut out,
+                &fitted,
+                (w as f32 - tw) * 0.5,
+                cy,
+                fs,
+                text_rgb,
+                0.85,
+            );
+        }
+    }
+
+    out
+}
+
+fn draw_traffic_lights(out: &mut RgbaImage, header_h: u32, scale: f32) {
+    let w = out.width();
+    let Some(mut pm) = Pixmap::new(w, header_h) else {
+        return;
+    };
+    let r = (5.5 * scale).clamp(3.2, 9.0);
+    let cy = header_h as f32 * 0.5;
+    let start_x = (16.0 * scale).clamp(10.0, 28.0);
+    let step = (18.0 * scale).clamp(11.0, 30.0);
+    let colors = [[255, 95, 87], [254, 188, 46], [40, 200, 64]];
+    for (i, [cr, cg, cb]) in colors.iter().enumerate() {
+        if let Some(circle) = PathBuilder::from_circle(start_x + i as f32 * step, cy, r) {
+            let mut p = Paint::default();
+            p.anti_alias = true;
+            p.set_color_rgba8(*cr, *cg, *cb, 255);
+            pm.fill_path(&circle, &p, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+    composite_pixmap(out, &pm);
+}
+
+fn composite_pixmap(out: &mut RgbaImage, pm: &Pixmap) {
+    let w = out.width() as usize;
+    let row_bytes = w * 4;
+    for (y, src) in pm.data().chunks_exact(row_bytes).enumerate() {
+        let dst = &mut out.as_mut()[y * row_bytes..(y + 1) * row_bytes];
+        for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+            let sa = s[3] as u32;
+            if sa == 0 {
+                continue;
+            }
+            if sa == 255 {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+                d[3] = 255;
+            } else {
+                let inv = 255 - sa;
+                d[0] = (s[0] as u32 + (d[0] as u32 * inv + 127) / 255).min(255) as u8;
+                d[1] = (s[1] as u32 + (d[1] as u32 * inv + 127) / 255).min(255) as u8;
+                d[2] = (s[2] as u32 + (d[2] as u32 * inv + 127) / 255).min(255) as u8;
+                d[3] = 255;
+            }
+        }
     }
 }
 
@@ -198,6 +474,11 @@ fn interpolate(a: [u8; 3], b: [u8; 3], t: f32) -> Rgba<u8> {
     pixel
 }
 
+/// Generate a full-canvas Studio backdrop image (used by backdrop framing and native cards).
+pub(crate) fn desktop_backdrop(preset: DesktopPreset, w: u32, h: u32) -> RgbaImage {
+    desktop(preset, w, h)
+}
+
 // Original layered waves using the pinned Studio palette.
 fn desktop(preset: DesktopPreset, w: u32, h: u32) -> RgbaImage {
     let colors = match preset {
@@ -211,8 +492,8 @@ fn desktop(preset: DesktopPreset, w: u32, h: u32) -> RgbaImage {
         ],
     };
     RgbaImage::from_fn(w, h, |x, y| {
-        let u = x as f32 / w as f32;
-        let v = y as f32 / h as f32;
+        let u = x as f32 / w.max(1) as f32;
+        let v = y as f32 / h.max(1) as f32;
         let wave = v + 0.34 * u + 0.16 * (u * 5.0 - v * 1.6).sin();
         let mut px = interpolate(
             colors[0],

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -5,13 +6,17 @@ use serde::Serialize;
 
 use crate::backdrop::CompiledBackdrop;
 use crate::graphics::GraphicLayer;
-use crate::media::VideoInfo;
+use crate::media::{inspect_video, VideoInfo};
 use crate::scaling::{fitted_region, Crop};
 use crate::screenplay::{
-    parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, Chapter,
-    ChapterBarPosition, Cover, Event, Inset, Overlay, Platform, Point, Rect, Redaction,
-    CursorStyle, RedactionStyle, Screenplay, ShortcutStyle, Spotlight, TypingDisplay, Watermark, WatermarkPosition, MAX_ZOOM,
+    parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, CaptionPosition,
+    CaptionStyle, CaptionTheme, CardSpec, Chapter, ChapterBarPosition, ClipTransition, ColorGrade,
+    CompareMode, CompareSide, Cover, CursorStyle, DiagramSpec, Event, FitMode, Inset, KenBurnsSpec,
+    Overlay, Platform, Point, Rect, Redaction, RedactionStyle, RenderPreset, Scene, Screenplay,
+    ShortcutStyle, SoundConfig, SpeedRamp, Spotlight, TimedCard, TransitionSpec, TypingDisplay,
+    VibeMotion, Watermark, WatermarkPosition, MAX_ZOOM,
 };
+use crate::terminal::TerminalRenderer;
 
 /// Dedicated non-overlapping strip height reserved for `edit.chapters` so the
 /// segmented chapter bar never covers the application's UI or viewport.
@@ -116,6 +121,80 @@ pub struct CompiledCameraKeyframe {
     /// Normalized center in [0, 1] x [0, 1] relative to the active crop region.
     pub center_norm: [f64; 2],
     pub zoom: f64,
+    pub tilt_x: f64,
+    pub tilt_y: f64,
+    pub perspective: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledSource {
+    pub path: PathBuf,
+    pub info: VideoInfo,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum CompiledCompareSide {
+    Source {
+        source_path: PathBuf,
+        at_ms: i64,
+        label: String,
+        backdrop: Option<CompiledBackdrop>,
+        color: Option<ColorGrade>,
+    },
+    Image {
+        path: PathBuf,
+        label: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum CompiledSceneKind {
+    Clip {
+        #[allow(dead_code)]
+        source_key: String,
+        source_path: PathBuf,
+        source_start_ms: i64,
+        source_end_ms: i64,
+        speed: f64,
+        speed_ramp: Option<SpeedRamp>,
+        fit_mode: FitMode,
+        ken_burns: Option<KenBurnsSpec>,
+        color: Option<ColorGrade>,
+        audio_gain: f32,
+        audio_streams: usize,
+        vibe: Option<VibeMotion>,
+    },
+    Image {
+        path: PathBuf,
+        fit_mode: FitMode,
+        ken_burns: Option<KenBurnsSpec>,
+        color: Option<ColorGrade>,
+        vibe: Option<VibeMotion>,
+    },
+    Card {
+        card: CardSpec,
+    },
+    Terminal {
+        renderer: TerminalRenderer,
+    },
+    Compare {
+        before: CompiledCompareSide,
+        after: CompiledCompareSide,
+        mode: CompareMode,
+        sweep_ms: Option<i64>,
+    },
+    Diagram {
+        diagram: DiagramSpec,
+        vibe: Option<VibeMotion>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CompiledScene {
+    pub story_start_ms: f64,
+    pub story_end_ms: f64,
+    pub transition_in: Option<TransitionSpec>,
+    pub kind: CompiledSceneKind,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +209,7 @@ pub struct CompiledWatermark {
 
 #[derive(Debug, Clone)]
 pub struct CompiledStory {
+    pub root: PathBuf,
     pub(crate) graphics: Vec<GraphicLayer>,
     pub(crate) backdrop: Option<CompiledBackdrop>,
     pub watermark: Option<CompiledWatermark>,
@@ -166,6 +246,22 @@ pub struct CompiledStory {
     pub reduced_motion: bool,
     pub redaction_style: RedactionStyle,
     pub chapter_bar_position: ChapterBarPosition,
+    pub caption_position: CaptionPosition,
+    pub caption_theme: CaptionTheme,
+    pub caption_scale: f32,
+    pub caption_style: CaptionStyle,
+    pub font_path: Option<PathBuf>,
+    pub motion_blur: f32,
+    pub fade_in_ms: Option<u32>,
+    pub fade_out_ms: Option<u32>,
+    pub clip_transitions: Vec<ClipTransition>,
+    pub color: Option<ColorGrade>,
+    pub cards: Vec<TimedCard>,
+    pub sound: Option<SoundConfig>,
+    pub loop_crossfade_ms: Option<u32>,
+    pub render_preset: Option<RenderPreset>,
+    pub sources: BTreeMap<String, CompiledSource>,
+    pub(crate) compiled_scenes: Vec<CompiledScene>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -184,24 +280,45 @@ pub struct ValidateReport {
 }
 
 impl CompiledStory {
+    /// Compile a screenplay automatically, supporting both single-source `recording + clips`
+    /// and multi-scene `edit.scenes` (including terminal/card/image/compare timelines).
+    pub fn compile_auto(screenplay: &Screenplay, screenplay_path: &Path) -> Result<Self> {
+        let root = screenplay_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if screenplay.edit.scenes.is_empty() {
+            if screenplay.recording.path.trim().is_empty() {
+                bail!("Screenplay requires recording.path or edit.scenes");
+            }
+            let resolved = resolve_rel(root, Path::new(&screenplay.recording.path));
+            let info = inspect_video(&resolved)?;
+            Self::compile(screenplay, screenplay_path, &info)
+        } else {
+            Self::compile_scenes(screenplay, screenplay_path)
+        }
+    }
+
     pub fn compile(
         screenplay: &Screenplay,
         screenplay_path: &Path,
         video_info: &VideoInfo,
     ) -> Result<Self> {
+        if !screenplay.edit.scenes.is_empty() {
+            return Self::compile_scenes(screenplay, screenplay_path);
+        }
         if screenplay.version != 1 {
             bail!("version: expected 1");
         }
+        if screenplay.recording.path.trim().is_empty() {
+            bail!("recording.path must not be empty");
+        }
 
-        let raw_source = Path::new(&screenplay.recording.path);
-        let resolved = if raw_source.is_absolute() {
-            raw_source.to_path_buf()
-        } else {
-            screenplay_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(raw_source)
-        };
+        let root = screenplay_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let resolved = resolve_rel(root, Path::new(&screenplay.recording.path));
         let source_path = std::fs::canonicalize(&resolved).unwrap_or(resolved);
 
         let src_w = video_info.width;
@@ -257,22 +374,27 @@ impl CompiledStory {
         } else {
             0
         };
-        let root = screenplay_path.parent().unwrap_or_else(|| Path::new("."));
+        let root = screenplay_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
         let backdrop = screenplay.edit.backdrop.as_ref()
-            .map(|spec| CompiledBackdrop::compile(spec, root, output_width, output_height))
+            .map(|spec| CompiledBackdrop::compile(spec, &root, output_width, output_height))
             .transpose()
             .context("edit.backdrop")?;
         let pad = backdrop.as_ref().map_or(0, |bg| bg.padding);
-        if pad * 2 >= output_width.min(avail_h) {
+        let chrome_hdr = backdrop.as_ref().map_or(0, |bg| bg.chrome_header_height());
+        if pad * 2 >= output_width.min(avail_h) || pad * 2 + chrome_hdr >= avail_h {
             bail!("edit.backdrop.padding leaves no room for the recording");
         }
-        let mut output_region = if render.fit || has_chapters {
-            fitted_region(crop, output_width - 2 * pad, avail_h - 2 * pad)
+        let mut output_region = if render.effective_fit() || has_chapters {
+            fitted_region(crop, output_width - 2 * pad, avail_h - 2 * pad - chrome_hdr)
         } else {
             Crop { x: 0, y: 0, width: output_width, height: avail_h }
         };
         output_region.x += pad;
-        output_region.y += y_offset + pad;
+        output_region.y += y_offset + pad + chrome_hdr;
         let fps = screenplay.render.fps;
 
         // Style validation
@@ -285,6 +407,22 @@ impl CompiledStory {
         if !camera_response_ms.is_finite() || camera_response_ms <= 0.0 {
             bail!("Invalid camera response");
         }
+        let caption_scale = screenplay.edit.style.caption_scale;
+        if !caption_scale.is_finite() || !(0.6..=1.8).contains(&caption_scale) {
+            bail!("style.caption_scale must be in 0.6..=1.8");
+        }
+        let motion_blur = screenplay.edit.style.motion_blur;
+        if !motion_blur.is_finite() || !(0.0..=1.0).contains(&motion_blur) {
+            bail!("style.motion_blur must be in 0.0..=1.0");
+        }
+        let font_path = screenplay
+            .edit
+            .style
+            .font_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| resolve_rel(&root, Path::new(p)));
 
         // Clips validation & story timeline mapping
         if screenplay.edit.clips.is_empty() {
@@ -628,15 +766,51 @@ impl CompiledStory {
             .iter()
             .enumerate()
             .map(|(i, spec)| {
-                GraphicLayer::compile(spec, root, output_width, output_height, story_duration_ms)
+                GraphicLayer::compile(spec, &root, output_width, output_height, story_duration_ms)
                     .with_context(|| format!("edit.graphics[{i}]"))
             })
             .collect::<Result<Vec<_>>>()?;
 
         let watermark = match &screenplay.edit.watermark {
-            Some(wm) => Some(compile_watermark(wm, root).context("edit.watermark")?),
+            Some(wm) => Some(compile_watermark(wm, &root).context("edit.watermark")?),
             None => None,
         };
+
+        // Optional auto-camera if explicit camera keyframes were omitted
+        let camera = if screenplay.edit.camera.is_empty() {
+            if let Some(cfg) = screenplay.edit.camera_auto.as_ref().filter(|c| c.enabled) {
+                let auto = crate::auto_camera::generate_auto_camera(
+                    &pointer_events,
+                    crop,
+                    story_duration_ms,
+                    cfg,
+                );
+                if auto.is_empty() {
+                    camera
+                } else {
+                    auto
+                }
+            } else {
+                camera
+            }
+        } else {
+            camera
+        };
+
+        // Validate clip transitions, cards, fades, loop crossfade, sound
+        for (i, tr) in screenplay.edit.clip_transitions.iter().enumerate() {
+            if tr.after_clip + 1 >= clips.len() {
+                bail!("edit.clip_transitions[{i}].after_clip is out of range");
+            }
+            if tr.duration_ms < 50 || tr.duration_ms > 3000 {
+                bail!("edit.clip_transitions[{i}].duration_ms must be in 50..=3000");
+            }
+        }
+        validate_common_v2(
+            screenplay,
+            &root,
+            story_duration_ms,
+        )?;
 
         for (i, inset) in screenplay.edit.insets.iter().enumerate() {
             if inset.start_ms < 0
@@ -665,6 +839,7 @@ impl CompiledStory {
         }
 
         Ok(Self {
+            root,
             graphics,
             backdrop,
             watermark,
@@ -701,6 +876,497 @@ impl CompiledStory {
             reduced_motion: screenplay.edit.style.reduced_motion,
             redaction_style: screenplay.edit.style.redaction_style,
             chapter_bar_position: screenplay.edit.style.chapter_bar_position,
+            caption_position: screenplay.edit.style.caption_position,
+            caption_theme: screenplay.edit.style.caption_theme,
+            caption_scale,
+            caption_style: screenplay.edit.style.caption_style,
+            font_path,
+            motion_blur,
+            fade_in_ms: screenplay.edit.fade_in_ms,
+            fade_out_ms: screenplay.edit.fade_out_ms,
+            clip_transitions: screenplay.edit.clip_transitions.clone(),
+            color: screenplay.edit.color,
+            cards: screenplay.edit.cards.clone(),
+            sound: screenplay.edit.sound.clone(),
+            loop_crossfade_ms: screenplay.render.loop_crossfade_ms,
+            render_preset: screenplay.render.preset,
+            sources: BTreeMap::new(),
+            compiled_scenes: Vec::new(),
+        })
+    }
+
+    fn compile_scenes(screenplay: &Screenplay, screenplay_path: &Path) -> Result<Self> {
+        if screenplay.version != 1 {
+            bail!("version: expected 1");
+        }
+        if screenplay.edit.scenes.is_empty() {
+            bail!("edit.scenes must not be empty");
+        }
+        let root = screenplay_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+
+        let mut sources = BTreeMap::new();
+        if !screenplay.recording.path.trim().is_empty() {
+            let p = resolve_rel(&root, Path::new(&screenplay.recording.path));
+            let info = inspect_video(&p)?;
+            sources.insert("default".to_string(), CompiledSource { path: p, info });
+        }
+        for (name, rec) in &screenplay.edit.sources {
+            if rec.path.trim().is_empty() {
+                bail!("edit.sources['{name}'].path must not be empty");
+            }
+            let p = resolve_rel(&root, Path::new(&rec.path));
+            let info = inspect_video(&p)?;
+            sources.insert(name.clone(), CompiledSource { path: p, info });
+        }
+
+        let default_region_dims = sources
+            .values()
+            .next()
+            .map(|s| (s.info.width, s.info.height))
+            .unwrap_or((1280, 720));
+
+        let mut render = screenplay.render;
+        render.fit |= screenplay.edit.backdrop.is_some();
+        let (output_width, output_height) =
+            resolve_render_dimensions(default_region_dims.0, default_region_dims.1, &render)?;
+        let fps = screenplay.render.fps;
+
+        let has_chapters = !screenplay.edit.chapters.is_empty();
+        let chapter_band_h = if has_chapters {
+            chapter_bar_band_height(output_height)
+        } else {
+            0
+        };
+        let avail_h = output_height.saturating_sub(chapter_band_h).max(2);
+        let y_offset = if has_chapters
+            && screenplay.edit.style.chapter_bar_position == ChapterBarPosition::Top
+        {
+            chapter_band_h
+        } else {
+            0
+        };
+
+        let backdrop = screenplay
+            .edit
+            .backdrop
+            .as_ref()
+            .map(|spec| CompiledBackdrop::compile(spec, &root, output_width, output_height))
+            .transpose()
+            .context("edit.backdrop")?;
+
+        let mut compiled_scenes = Vec::with_capacity(screenplay.edit.scenes.len());
+        let mut cursor_ms = 0.0_f64;
+
+        for (i, scene) in screenplay.edit.scenes.iter().enumerate() {
+            let (dur, transition_in, kind) = match scene {
+                Scene::Clip {
+                    source,
+                    start_ms,
+                    end_ms,
+                    speed,
+                    speed_ramp,
+                    fit_mode,
+                    ken_burns,
+                    color,
+                    audio_gain,
+                    transition_in,
+                    vibe,
+                    ..
+                } => {
+                    let src = sources.get(source).ok_or_else(|| {
+                        anyhow::anyhow!("edit.scenes[{i}]: unknown source '{source}'")
+                    })?;
+                    if *start_ms < 0
+                        || *end_ms <= *start_ms
+                        || !speed.is_finite()
+                        || *speed <= 0.0
+                        || (*end_ms as f64) > src.info.duration_ms + 1.0
+                    {
+                        bail!("edit.scenes[{i}]: invalid clip range or speed");
+                    }
+                    let eff_speed = if let Some(sr) = speed_ramp {
+                        if !sr.start_speed.is_finite()
+                            || !sr.mid_speed.is_finite()
+                            || !sr.end_speed.is_finite()
+                            || sr.start_speed <= 0.0
+                            || sr.mid_speed <= 0.0
+                            || sr.end_speed <= 0.0
+                        {
+                            bail!("edit.scenes[{i}]: invalid speed_ramp speeds");
+                        }
+                        (sr.start_speed + 2.0 * sr.mid_speed + sr.end_speed) * 0.25
+                    } else {
+                        *speed
+                    };
+                    let seg_dur = (*end_ms - *start_ms) as f64 / eff_speed;
+                    (
+                        seg_dur,
+                        *transition_in,
+                        CompiledSceneKind::Clip {
+                            source_key: source.clone(),
+                            source_path: src.path.clone(),
+                            source_start_ms: *start_ms,
+                            source_end_ms: *end_ms,
+                            speed: *speed,
+                            speed_ramp: *speed_ramp,
+                            fit_mode: *fit_mode,
+                            ken_burns: *ken_burns,
+                            color: *color,
+                            audio_gain: *audio_gain,
+                            audio_streams: src.info.audio_streams,
+                            vibe: vibe.clone(),
+                        },
+                    )
+                }
+                Scene::Image {
+                    path,
+                    duration_ms,
+                    fit_mode,
+                    ken_burns,
+                    color,
+                    transition_in,
+                    vibe,
+                    ..
+                } => {
+                    if *duration_ms < 100 {
+                        bail!("edit.scenes[{i}]: image duration_ms must be >= 100");
+                    }
+                    let img_path = resolve_rel(&root, Path::new(path));
+                    if !img_path.is_file() {
+                        bail!("edit.scenes[{i}]: image not found: {}", img_path.display());
+                    }
+                    (
+                        *duration_ms as f64,
+                        *transition_in,
+                        CompiledSceneKind::Image {
+                            path: img_path,
+                            fit_mode: *fit_mode,
+                            ken_burns: *ken_burns,
+                            color: *color,
+                            vibe: vibe.clone(),
+                        },
+                    )
+                }
+                Scene::Card {
+                    duration_ms,
+                    card,
+                    transition_in,
+                    ..
+                } => {
+                    if *duration_ms < 100 {
+                        bail!("edit.scenes[{i}]: card duration_ms must be >= 100");
+                    }
+                    (
+                        *duration_ms as f64,
+                        *transition_in,
+                        CompiledSceneKind::Card { card: card.clone() },
+                    )
+                }
+                Scene::Terminal {
+                    duration_ms,
+                    terminal,
+                    transition_in,
+                    ..
+                } => {
+                    let renderer = TerminalRenderer::compile(terminal, &root)
+                        .with_context(|| format!("edit.scenes[{i}].terminal"))?;
+                    let dur = duration_ms
+                        .map(|d| d.max(200) as f64)
+                        .unwrap_or(renderer.duration_ms);
+                    (
+                        dur,
+                        *transition_in,
+                        CompiledSceneKind::Terminal { renderer },
+                    )
+                }
+                Scene::Compare {
+                    duration_ms,
+                    before,
+                    after,
+                    mode,
+                    sweep_ms,
+                    transition_in,
+                    ..
+                } => {
+                    if *duration_ms < 100 {
+                        bail!("edit.scenes[{i}]: compare duration_ms must be >= 100");
+                    }
+                    let compile_side = |side: &CompareSide, side_name: &str| -> Result<CompiledCompareSide> {
+                        match side {
+                            CompareSide::Source {
+                                source,
+                                at_ms,
+                                label,
+                                backdrop,
+                                color,
+                            } => {
+                                let src = sources.get(source).ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "edit.scenes[{i}].{side_name}: unknown source '{source}'"
+                                    )
+                                })?;
+                                let cb = backdrop
+                                    .as_ref()
+                                    .map(|b| CompiledBackdrop::compile(b, &root, output_width, output_height))
+                                    .transpose()?;
+                                Ok(CompiledCompareSide::Source {
+                                    source_path: src.path.clone(),
+                                    at_ms: *at_ms,
+                                    label: label.clone().unwrap_or_else(|| side_name.to_string()),
+                                    backdrop: cb,
+                                    color: *color,
+                                })
+                            }
+                            CompareSide::Image { path, label } => {
+                                let img_path = resolve_rel(&root, Path::new(path));
+                                if !img_path.is_file() {
+                                    bail!(
+                                        "edit.scenes[{i}].{side_name}: image not found: {}",
+                                        img_path.display()
+                                    );
+                                }
+                                Ok(CompiledCompareSide::Image {
+                                    path: img_path,
+                                    label: label.clone().unwrap_or_else(|| side_name.to_string()),
+                                })
+                            }
+                        }
+                    };
+                    let b_side = compile_side(before, "Before")?;
+                    let a_side = compile_side(after, "After")?;
+                    (
+                        *duration_ms as f64,
+                        *transition_in,
+                        CompiledSceneKind::Compare {
+                            before: b_side,
+                            after: a_side,
+                            mode: *mode,
+                            sweep_ms: *sweep_ms,
+                        },
+                    )
+                }
+                Scene::Diagram {
+                    duration_ms,
+                    diagram,
+                    transition_in,
+                    vibe,
+                    ..
+                } => {
+                    if *duration_ms < 100 {
+                        bail!("edit.scenes[{i}]: diagram duration_ms must be >= 100");
+                    }
+                    match diagram {
+                        DiagramSpec::Flow { nodes, edges, .. } => {
+                            if nodes.is_empty() {
+                                bail!("edit.scenes[{i}]: flow diagram must contain at least one node");
+                            }
+                            let ids: std::collections::HashSet<&str> =
+                                nodes.iter().map(|n| n.id.as_str()).collect();
+                            for edge in edges {
+                                if !ids.contains(edge.from.as_str()) {
+                                    bail!("edit.scenes[{i}]: flow edge 'from' unknown node '{}'", edge.from);
+                                }
+                                if !ids.contains(edge.to.as_str()) {
+                                    bail!("edit.scenes[{i}]: flow edge 'to' unknown node '{}'", edge.to);
+                                }
+                            }
+                        }
+                        DiagramSpec::Sequence { actors, messages, .. } => {
+                            if actors.is_empty() || messages.is_empty() {
+                                bail!("edit.scenes[{i}]: sequence diagram requires non-empty actors and messages");
+                            }
+                            let ids: std::collections::HashSet<&str> =
+                                actors.iter().map(|a| a.id.as_str()).collect();
+                            for msg in messages {
+                                if !ids.contains(msg.from.as_str()) {
+                                    bail!("edit.scenes[{i}]: sequence message 'from' unknown actor '{}'", msg.from);
+                                }
+                                if !ids.contains(msg.to.as_str()) {
+                                    bail!("edit.scenes[{i}]: sequence message 'to' unknown actor '{}'", msg.to);
+                                }
+                            }
+                        }
+                        DiagramSpec::Orbit { bodies, .. } => {
+                            if bodies.is_empty() {
+                                bail!("edit.scenes[{i}]: orbit diagram requires at least one body");
+                            }
+                        }
+                        DiagramSpec::Stats { items, .. } => {
+                            if items.is_empty() {
+                                bail!("edit.scenes[{i}]: stats diagram requires at least one item");
+                            }
+                        }
+                        DiagramSpec::Timeline { steps, .. } => {
+                            if steps.is_empty() {
+                                bail!("edit.scenes[{i}]: timeline diagram requires at least one step");
+                            }
+                        }
+                    }
+                    (*duration_ms as f64, *transition_in, CompiledSceneKind::Diagram { diagram: diagram.clone(), vibe: vibe.clone() })
+                }
+            };
+
+            let start_ms = cursor_ms;
+            let end_ms = cursor_ms + dur;
+            compiled_scenes.push(CompiledScene {
+                story_start_ms: start_ms,
+                story_end_ms: end_ms,
+                transition_in,
+                kind,
+            });
+            cursor_ms = end_ms;
+        }
+
+        let story_duration_ms = cursor_ms;
+        if !story_duration_ms.is_finite() || story_duration_ms <= 0.0 {
+            bail!("Invalid total scene duration");
+        }
+        let story_frames = ((story_duration_ms / 1000.0) * fps as f64).round().max(1.0) as usize;
+        if (screenplay.edit.cover.at_ms as f64) > story_duration_ms {
+            bail!("Thumbnail must stay within actual duration");
+        }
+
+        let accent_rgb = parse_hex_color(&screenplay.edit.style.accent)?;
+        let caption_scale = screenplay.edit.style.caption_scale;
+        if !caption_scale.is_finite() || !(0.6..=1.8).contains(&caption_scale) {
+            bail!("style.caption_scale must be in 0.6..=1.8");
+        }
+        let motion_blur = screenplay.edit.style.motion_blur;
+        if !motion_blur.is_finite() || !(0.0..=1.0).contains(&motion_blur) {
+            bail!("style.motion_blur must be in 0.0..=1.0");
+        }
+        let font_path = screenplay
+            .edit
+            .style
+            .font_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| resolve_rel(&root, Path::new(p)));
+
+        for cap in &screenplay.edit.captions {
+            if cap.text.trim().is_empty()
+                || cap.start_ms < 0
+                || cap.end_ms <= cap.start_ms
+                || (cap.end_ms as f64) > story_duration_ms + 1.0
+            {
+                bail!("Captions must be non-empty and stay within actual duration");
+            }
+        }
+        let mut prev_ch_end: Option<i64> = None;
+        for ch in &screenplay.edit.chapters {
+            if ch.title.trim().is_empty()
+                || ch.start_ms < 0
+                || ch.end_ms <= ch.start_ms
+                || (ch.end_ms as f64) > story_duration_ms + 1.0
+                || prev_ch_end.is_some_and(|p| ch.start_ms < p)
+            {
+                bail!("Chapters must be non-empty, ordered, and within story duration");
+            }
+            prev_ch_end = Some(ch.end_ms);
+        }
+
+        validate_common_v2(screenplay, &root, story_duration_ms)?;
+
+        let graphics = screenplay
+            .edit
+            .graphics
+            .iter()
+            .enumerate()
+            .map(|(i, spec)| {
+                GraphicLayer::compile(spec, &root, output_width, output_height, story_duration_ms)
+                    .with_context(|| format!("edit.graphics[{i}]"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let watermark = match &screenplay.edit.watermark {
+            Some(wm) => Some(compile_watermark(wm, &root).context("edit.watermark")?),
+            None => None,
+        };
+
+        let output_region = Crop {
+            x: 0,
+            y: y_offset,
+            width: output_width,
+            height: avail_h,
+        };
+
+        let primary_path = sources
+            .values()
+            .next()
+            .map(|s| s.path.clone())
+            .unwrap_or_else(|| screenplay_path.to_path_buf());
+
+        Ok(Self {
+            root,
+            graphics,
+            backdrop,
+            watermark,
+            source_path: primary_path,
+            source_width: output_width,
+            source_height: output_height,
+            source_duration_ms: story_duration_ms,
+            crop: Crop {
+                x: 0,
+                y: 0,
+                width: output_width,
+                height: output_height,
+            },
+            output_width,
+            output_height,
+            output_region,
+            fps,
+            clips: Vec::new(),
+            story_duration_ms,
+            story_frames,
+            cover: screenplay.edit.cover,
+            audio_source_track: None,
+            audio_source_range_ms: None,
+            camera: vec![CompiledCameraKeyframe {
+                at_ms: 0,
+                center_norm: [0.5, 0.5],
+                zoom: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                perspective: 1200.0,
+            }],
+            captions: screenplay.edit.captions.clone(),
+            chapters: screenplay.edit.chapters.clone(),
+            highlights: screenplay.edit.highlights.clone(),
+            redactions: screenplay.edit.redactions.clone(),
+            spotlights: screenplay.edit.spotlights.clone(),
+            insets: screenplay.edit.insets.clone(),
+            pointer_events: Vec::new(),
+            input_events: Vec::new(),
+            fast_forward: Vec::new(),
+            accent_rgb,
+            cursor_size: screenplay.edit.style.cursor_size,
+            cursor_style: screenplay.edit.style.cursor_style,
+            shortcut_style: screenplay.edit.style.shortcut_style,
+            camera_response_ms: screenplay.edit.style.camera_response_ms,
+            reduced_motion: screenplay.edit.style.reduced_motion,
+            redaction_style: screenplay.edit.style.redaction_style,
+            chapter_bar_position: screenplay.edit.style.chapter_bar_position,
+            caption_position: screenplay.edit.style.caption_position,
+            caption_theme: screenplay.edit.style.caption_theme,
+            caption_scale,
+            caption_style: screenplay.edit.style.caption_style,
+            font_path,
+            motion_blur,
+            fade_in_ms: screenplay.edit.fade_in_ms,
+            fade_out_ms: screenplay.edit.fade_out_ms,
+            clip_transitions: Vec::new(),
+            color: screenplay.edit.color,
+            cards: screenplay.edit.cards.clone(),
+            sound: screenplay.edit.sound.clone(),
+            loop_crossfade_ms: screenplay.render.loop_crossfade_ms,
+            render_preset: screenplay.render.preset,
+            sources,
+            compiled_scenes,
         })
     }
 
@@ -779,6 +1445,9 @@ fn compile_camera(
             at_ms: 0,
             center_norm: [0.5, 0.5],
             zoom: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            perspective: 1200.0,
         }]);
     }
     if keyframes[0].at_ms != 0 {
@@ -800,6 +1469,15 @@ fn compile_camera(
         if !kf.zoom.is_finite() || kf.zoom < 1.0 || kf.zoom > MAX_ZOOM {
             bail!("Invalid camera scale");
         }
+        if !kf.tilt_x.is_finite()
+            || !(-15.0..=15.0).contains(&kf.tilt_x)
+            || !kf.tilt_y.is_finite()
+            || !(-15.0..=15.0).contains(&kf.tilt_y)
+            || !kf.perspective.is_finite()
+            || !(300.0..=10000.0).contains(&kf.perspective)
+        {
+            bail!("Camera tilt_x/tilt_y must be in -15..=15 and perspective in 300..=10000");
+        }
         validate_point(kf.center, src_w, src_h)?;
         let cx = (kf.center.x - crop.x as f64) / crop.width as f64;
         let cy = (kf.center.y - crop.y as f64) / crop.height as f64;
@@ -810,9 +1488,50 @@ fn compile_camera(
             at_ms: kf.at_ms,
             center_norm: [cx, cy],
             zoom: kf.zoom,
+            tilt_x: kf.tilt_x,
+            tilt_y: kf.tilt_y,
+            perspective: kf.perspective,
         });
     }
     Ok(out)
+}
+
+fn validate_common_v2(screenplay: &Screenplay, root: &Path, story_dur: f64) -> Result<()> {
+    if let Some(f) = screenplay.edit.fade_in_ms {
+        if f > 5000 {
+            bail!("edit.fade_in_ms must be <= 5000");
+        }
+    }
+    if let Some(f) = screenplay.edit.fade_out_ms {
+        if f > 5000 {
+            bail!("edit.fade_out_ms must be <= 5000");
+        }
+    }
+    if let Some(xf) = screenplay.render.loop_crossfade_ms {
+        if (xf as f64) * 2.0 >= story_dur {
+            bail!("render.loop_crossfade_ms must be less than half of story duration");
+        }
+    }
+    for (i, c) in screenplay.edit.cards.iter().enumerate() {
+        if c.start_ms < 0 || c.end_ms <= c.start_ms || (c.end_ms as f64) > story_dur + 1.0 {
+            bail!("edit.cards[{i}] must be non-empty and within story duration");
+        }
+    }
+    if let Some(bgm) = screenplay.edit.sound.as_ref().and_then(|s| s.bgm.as_ref()) {
+        let p = resolve_rel(root, Path::new(&bgm.path));
+        if !p.is_file() {
+            bail!("edit.sound.bgm.path does not exist: {}", p.display());
+        }
+    }
+    Ok(())
+}
+
+fn resolve_rel(root: &Path, p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        root.join(p)
+    }
 }
 
 fn map_source_to_story(clips: &[ClipSegment], source_ms: i64) -> Option<f64> {

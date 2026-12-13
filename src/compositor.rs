@@ -1,30 +1,29 @@
 use std::borrow::Cow;
-use std::sync::OnceLock;
 
 use anyhow::{bail, Result};
-use fontdue::{Font, FontSettings};
+use fontdue::Font;
 use image::{Rgba, RgbaImage};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
 
 use crate::effects::{apply_masks, Mask, SpotlightPass};
+use crate::fonts::FontChain;
 use crate::graphics::Graphics;
 use crate::model::{CompiledStory, FastForwardInterval};
-use crate::motion::{evaluate_camera, smootherstep, ClickRipple, CursorTrack, DragSegment};
+use crate::motion::{
+    camera_velocity, evaluate_camera_pose, smootherstep, ClickRipple, CursorTrack, DragSegment,
+};
 use crate::scaling::{resample_bicubic, View};
-use crate::screenplay::{Button, CursorStyle, Rect, RedactionStyle, ShortcutStyle};
+use crate::screenplay::{
+    Button, CalloutAnchor, CaptionPosition, CaptionStyle, CaptionTheme, CursorStyle, Rect,
+    RedactionStyle, ShortcutStyle,
+};
 
 mod feedback;
 
-static DEJAVU_BYTES: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
-static FONT: OnceLock<Font> = OnceLock::new();
-
 pub fn embedded_font() -> &'static Font {
-    FONT.get_or_init(|| {
-        Font::from_bytes(DEJAVU_BYTES, FontSettings::default())
-            .expect("embedded DejaVuSans.ttf must parse cleanly")
-    })
+    crate::fonts::embedded_font()
 }
 
 const INPUT_BADGE_DURATION_MS: f64 = 1100.0;
@@ -53,16 +52,20 @@ pub struct Compositor {
     cursor_sprite: RgbaImage,
     cursor_track: CursorTrack,
     wallpaper: Option<RgbaImage>,
+    pub(crate) fonts: FontChain,
 }
 
 impl Compositor {
     pub fn new(story: &CompiledStory) -> Self {
         let cursor_sprite = build_cursor_sprite();
         let cursor_track = CursorTrack::build(story);
+        let fonts = FontChain::with_custom_font(story.font_path.as_deref())
+            .unwrap_or_else(|_| FontChain::default_ui().clone());
         Self {
             cursor_sprite,
             cursor_track,
             wallpaper: story.backdrop.as_ref().and_then(|bg| bg.prepare(story.output_region)),
+            fonts,
         }
     }
 
@@ -89,6 +92,22 @@ impl Compositor {
         Ok(self.compose_annotations(out, view, &src_work, story, story_ms))
     }
 
+    /// Apply story-level HUD overlays (captions, timed cards, chapters, watermark, global fades)
+    /// onto an already-composed canvas (used by multi-scene rendering).
+    pub(crate) fn compose_scene_hud(
+        &self,
+        mut out: RgbaImage,
+        story: &CompiledStory,
+        story_ms: f64,
+        graphics: &mut Graphics<'_>,
+    ) -> Result<RgbaImage> {
+        graphics.draw(&mut out, story_ms)?;
+        let scale_ui = (story.output_height as f32 / 540.0).clamp(0.6, 2.0);
+        out = self.compose_hud_layers(out, None, story, story_ms, scale_ui, None);
+        apply_story_fades(&mut out, story, story_ms);
+        Ok(out)
+    }
+
     fn compose_base<'a>(
         &self,
         story: &CompiledStory,
@@ -96,9 +115,9 @@ impl Compositor {
         story_ms: f64,
         cache: Option<&mut Option<CachedBase>>,
     ) -> (RgbaImage, View, Cow<'a, RgbaImage>) {
-        let camera = evaluate_camera(&story.camera, story_ms, story.reduced_motion);
+        let pose = evaluate_camera_pose(&story.camera, story_ms, story.reduced_motion);
         let region = story.output_region;
-        let view = View::from_camera(story.crop, camera, region.width, region.height);
+        let view = View::from_camera(story.crop, pose.state, region.width, region.height);
         let focus = SpotlightPass::at(
             (region.width, region.height), view, &story.spotlights,
             &self.cursor_track, story_ms, story.reduced_motion,
@@ -106,9 +125,20 @@ impl Compositor {
         let mapped = view.positioned_in(region);
         let mut source = Cow::Borrowed(source_frame);
         let masks = active_masks(story, story_ms);
-        // Never cache a masked frame or read the unmasked entry during a mask.
-        let cache = if masks.clone().next().is_some() {
-            apply_masks(source.to_mut(), masks);
+        let has_tilt = pose.tilt_x.abs() >= 0.05 || pose.tilt_y.abs() >= 0.05;
+        let has_color = story
+            .color
+            .as_ref()
+            .is_some_and(crate::effects::color::is_color_grade_active);
+        // Never cache when masked, tilted, color-graded, or motion-blurred.
+        let cache = if masks.clone().next().is_some()
+            || has_tilt
+            || has_color
+            || story.motion_blur > 0.0
+        {
+            if masks.clone().next().is_some() {
+                apply_masks(source.to_mut(), masks);
+            }
             None
         } else {
             cache
@@ -120,18 +150,52 @@ impl Compositor {
         }
 
         let mut content = resample_bicubic(&source, view, region.width, region.height);
+        if story.motion_blur > 0.0 {
+            let (vel_norm, zoom_delta) =
+                camera_velocity(&story.camera, story_ms, story.fps, story.reduced_motion);
+            crate::effects::motion_blur::apply_camera_motion_blur(
+                &mut content,
+                vel_norm,
+                zoom_delta,
+                story.motion_blur,
+            );
+        }
+        if let Some(grade) = &story.color {
+            let frame_seed = (story_ms * story.fps as f64 / 1000.0).round() as u64;
+            crate::effects::color::apply_color_grade(&mut content, grade, frame_seed);
+        }
         focus.apply(&mut content);
-        let pixels = self.frame_content(story, content);
+        let pixels = self.frame_content_tilted(
+            story,
+            content,
+            pose.tilt_x,
+            pose.tilt_y,
+            pose.perspective,
+        );
         if let Some(slot) = cache {
             *slot = Some(CachedBase { view, focus, pixels: pixels.clone() });
         }
         (pixels, mapped, source)
     }
 
-    fn frame_content(&self, story: &CompiledStory, content: RgbaImage) -> RgbaImage {
+    fn frame_content_tilted(
+        &self,
+        story: &CompiledStory,
+        content: RgbaImage,
+        tilt_x: f64,
+        tilt_y: f64,
+        perspective: f64,
+    ) -> RgbaImage {
         let region = story.output_region;
         if let Some(bg) = &story.backdrop {
-            return bg.composite(self.wallpaper.as_ref(), region, content);
+            return bg.composite_tilted(
+                self.wallpaper.as_ref(),
+                region,
+                content,
+                tilt_x,
+                tilt_y,
+                perspective,
+            );
         }
         if content.dimensions() == (story.output_width, story.output_height) {
             return content;
@@ -160,7 +224,7 @@ impl Compositor {
     ) -> RgbaImage {
         let scale_ui = (story.output_height as f32 / 540.0).clamp(0.6, 2.0);
 
-        // 3. Draw highlights (mapped through camera view) with optional callout label,
+        // 3. Draw highlights (mapped through camera view) with optional callout label / step / arrow,
         //    clamped strictly inside `story.output_region` so badges never cross into the chapter strip.
         let content_bounds = [
             story.output_region.x as f32,
@@ -178,9 +242,19 @@ impl Compositor {
                         smootherstep(((story_ms - hl.start_ms as f64) / 210.0).clamp(0.0, 1.0))
                     };
                     feedback::marker(&mut out, [rx, ry, rw, rh], content_bounds, sweep, opacity);
-                    if let Some(label) = hl.label.as_deref() {
-                        draw_highlight_label(&mut out, rx as f32, ry as f32, rh as f32, label,
-                            story.accent_rgb, opacity, scale_ui, content_bounds);
+                    if hl.label.is_some() || hl.step.is_some() {
+                        draw_highlight_callout(
+                            &mut out,
+                            [rx as f32, ry as f32, rw as f32, rh as f32],
+                            hl.label.as_deref(),
+                            hl.step,
+                            hl.arrow,
+                            story.accent_rgb,
+                            opacity,
+                            scale_ui,
+                            content_bounds,
+                            &self.fonts,
+                        );
                     }
                     continue;
                 }
@@ -193,13 +267,16 @@ impl Compositor {
                     story.accent_rgb,
                     opacity,
                     hl.label.as_deref(),
+                    hl.step,
+                    hl.arrow,
                     scale_ui,
                     content_bounds,
+                    &self.fonts,
                 );
             }
         }
 
-        // 4. Draw drag trail, click ripples, and animated cursor (if pointer events exist).
+        // 4. Draw drag trail, click ripples, and animated cursor (with optional velocity motion blur).
         let cursor_sample = self.cursor_track.sample_at(story_ms);
         if let Some(sample) = cursor_sample {
             if let Some(drag) = self.cursor_track.active_drag_at(story_ms, sample.position) {
@@ -218,25 +295,119 @@ impl Compositor {
             let size = if hand { 0.87 + bounce * 0.13 } else { bounce };
             let scale = (story.cursor_size * size * (story.output_width as f64 / 960.0).clamp(0.65, 2.0))
                 .clamp(0.25, 8.0);
+            let hotspot = if hand { [91.0, 22.0] } else { [32.0, 28.0] };
+            let sprite = hand_sprite.as_ref().unwrap_or(&self.cursor_sprite);
+            let rot = if hand { sample.rotation * 0.22 } else { sample.rotation };
+
+            if story.motion_blur > 0.0 && !story.reduced_motion {
+                let vel = self.cursor_track.velocity_at(story_ms);
+                let [vx, vy] = [vel[0] / view.step_x, vel[1] / view.step_y];
+                let speed = vx.hypot(vy);
+                if speed > 450.0 {
+                    let frame_dt = 1.0 / story.fps.max(1) as f64;
+                    let trail_x = (vx * frame_dt * story.motion_blur as f64 * 0.65).clamp(-36.0, 36.0);
+                    let trail_y = (vy * frame_dt * story.motion_blur as f64 * 0.65).clamp(-36.0, 36.0);
+                    for (step, alpha_mul) in [(0.75, 0.18), (0.45, 0.30), (0.20, 0.45)] {
+                        draw_cursor_alpha(
+                            &mut out,
+                            sprite,
+                            hotspot,
+                            cx - trail_x * step,
+                            cy - trail_y * step,
+                            rot,
+                            scale,
+                            story.accent_rgb,
+                            false,
+                            alpha_mul,
+                        );
+                    }
+                }
+            }
+
             draw_cursor(
                 &mut out,
-                hand_sprite.as_ref().unwrap_or(&self.cursor_sprite),
-                if hand { [91.0, 22.0] } else { [32.0, 28.0] },
+                sprite,
+                hotspot,
                 cx,
                 cy,
-                if hand { sample.rotation * 0.22 } else { sample.rotation },
+                rot,
                 scale,
                 story.accent_rgb,
                 !story.reduced_motion,
             );
         }
 
+        out = self.compose_hud_layers(out, Some(view), story, story_ms, scale_ui, Some(src_work));
+
+        // 6. Restore opaque masks over annotations, without drawing outside the camera view.
+        let region = story.output_region;
+        let mut opaque = active_masks(story, story_ms).filter(|m| m.style.opaque()).peekable();
+        let mut corners = Vec::new();
+        if opaque.peek().is_some() {
+            if let Some(bg) = &story.backdrop {
+                bg.for_each_corner(region, |x, y, _| {
+                    let at = (region.x + x, region.y + y);
+                    corners.push((at, out[at]));
+                });
+            }
+        }
+        for mask in opaque {
+            let r = mask.rect;
+            let [x, y, w, h] = view.map_rect(r.x, r.y, r.width, r.height);
+            let left = x.max(region.x as f64);
+            let top = y.max(region.y as f64);
+            let right = (x + w).min((region.x + region.width) as f64);
+            let bottom = (y + h).min((region.y + region.height) as f64);
+            if right > left && bottom > top {
+                let rect = Rect { x: left, y: top, width: right - left, height: bottom - top };
+                apply_redaction(&mut out, rect, mask.style);
+            }
+        }
+        for (at, pixel) in corners {
+            out[at] = pixel;
+        }
+
+        apply_story_fades(&mut out, story, story_ms);
+        out
+    }
+
+    fn compose_hud_layers(
+        &self,
+        mut out: RgbaImage,
+        view: Option<View>,
+        story: &CompiledStory,
+        story_ms: f64,
+        scale_ui: f32,
+        src_work: Option<&RgbaImage>,
+    ) -> RgbaImage {
         let has_chapters = !story.chapters.is_empty();
         let has_top_chapters =
             has_chapters && story.chapter_bar_position == crate::screenplay::ChapterBarPosition::Top;
         let has_bottom_chapters = has_chapters && !has_top_chapters;
 
-        // 5a. Lay out the broadcast-standard caption pill first so PiP insets can avoid it.
+        // 5a. Timed motion cards (LowerThird, VlogStamp, etc.)
+        let mut lower_third_active = false;
+        for tc in &story.cards {
+            if is_interval_active(story_ms, tc.start_ms, tc.end_ms) {
+                if matches!(tc.card, crate::screenplay::CardSpec::LowerThird { .. }) {
+                    lower_third_active = true;
+                }
+                let local = story_ms - tc.start_ms as f64;
+                let dur = (tc.end_ms - tc.start_ms) as f64;
+                crate::cards::draw_card_overlay(
+                    &mut out,
+                    &tc.card,
+                    local,
+                    dur,
+                    story.accent_rgb,
+                    &story.root,
+                    &self.fonts,
+                    false,
+                );
+            }
+        }
+
+        // 5b. Lay out adaptive caption pill / karaoke / bold-pop first so PiP insets avoid it.
         let active_caption = story
             .captions
             .iter()
@@ -246,45 +417,137 @@ impl Compositor {
         let mut caption_active = false;
         let mut caption_height_px = 0.0_f32;
         let mut caption_layout: Option<CaptionLayout> = None;
+        let is_portrait = out.height() > out.width();
+
         if let Some(cap) = active_caption {
             caption_active = true;
-            let (base_font_sz, h_pad, bottom_margin) = if has_bottom_chapters {
-                (17.5 * scale_ui, 34.0 * scale_ui, 44.0 * scale_ui)
-            } else if has_top_chapters {
-                (18.5 * scale_ui, 36.0 * scale_ui, 22.0 * scale_ui)
+            let w_f = out.width() as f32;
+            let h_f = out.height() as f32;
+            let short_edge = w_f.min(h_f);
+            let mut base_font_sz = if is_portrait {
+                // Keep 9:16 social subtitles crisp & compact (~34px on 1080x1920).
+                (w_f * 0.0315).clamp(14.0, 38.0)
             } else {
-                (23.5 * scale_ui, 48.0 * scale_ui, 26.0 * scale_ui)
+                // Proportional broadcast TV/YouTube subtitle sizing (~21px on 720p, ~31px on 1080p).
+                (h_f * 0.029).clamp(14.0, 34.0)
             };
-            let bottom_y = (out.height() as f32 - bottom_margin).max(32.0);
-            let layout = layout_caption_pill(out.width(), &cap.text, bottom_y, base_font_sz, h_pad);
+            if has_bottom_chapters {
+                base_font_sz *= 0.90;
+            }
+            if story.caption_style == CaptionStyle::BoldPop {
+                base_font_sz *= 1.07;
+            }
+            base_font_sz *= story.caption_scale;
+            let h_pad = (base_font_sz * 1.45).clamp(20.0, 44.0);
+            let mut bottom_margin = if has_bottom_chapters {
+                (short_edge * 0.068).clamp(32.0, 74.0)
+            } else {
+                (short_edge * 0.038).clamp(18.0, 48.0)
+            };
+            if is_portrait && story.caption_position != CaptionPosition::Top {
+                // Respect Douyin / TikTok / Shorts bottom ~22% UI dead zone!
+                bottom_margin = bottom_margin.max(h_f * 0.22);
+            }
+
+            let place_top = match story.caption_position {
+                CaptionPosition::Top => true,
+                CaptionPosition::Bottom => false,
+                CaptionPosition::Auto => {
+                    !is_portrait
+                        && (lower_third_active || bottom_third_occupied(&out, view, story, story_ms))
+                }
+            };
+
+            let bottom_y = if place_top {
+                let top_pad = if has_top_chapters {
+                    44.0 * scale_ui
+                } else {
+                    18.0 * scale_ui
+                };
+                // Layout first to know pill height, then anchor at `top_pad`
+                let tmp = layout_caption_pill_with_fonts(
+                    out.width(),
+                    &cap.text,
+                    out.height() as f32,
+                    base_font_sz,
+                    h_pad,
+                    &self.fonts,
+                );
+                top_pad + tmp.pill_h
+            } else {
+                (out.height() as f32 - bottom_margin).max(32.0)
+            };
+
+            let layout = layout_caption_pill_with_fonts(
+                out.width(),
+                &cap.text,
+                bottom_y,
+                base_font_sz,
+                h_pad,
+                &self.fonts,
+            );
             caption_height_px = layout.pill_h;
             caption_layout = Some(layout);
         }
 
-        // 4b. Draw linked live Picture-in-Picture (PiP) insets from redacted `src_work`,
-        // lifted above a multi-line caption using the caption's real top edge.
-        let caption_top = caption_layout.as_ref().map(|l| l.y);
-        for inset in &story.insets {
-            if is_interval_active(story_ms, inset.start_ms, inset.end_ms) {
-                let opacity = interval_fade(story_ms, inset.start_ms as f64, inset.end_ms as f64);
-                draw_inset(
-                    &mut out,
-                    src_work,
-                    inset,
-                    story.accent_rgb,
-                    opacity,
-                    scale_ui,
-                    has_top_chapters,
-                    has_bottom_chapters,
-                    caption_top,
-                );
+        // 4b. Draw linked live Picture-in-Picture (PiP) insets from redacted `src_work`.
+        if let Some(src_img) = src_work {
+            let caption_top = caption_layout.as_ref().map(|l| l.y);
+            for inset in &story.insets {
+                if is_interval_active(story_ms, inset.start_ms, inset.end_ms) {
+                    let opacity = interval_fade(story_ms, inset.start_ms as f64, inset.end_ms as f64);
+                    draw_inset(
+                        &mut out,
+                        src_img,
+                        inset,
+                        story.accent_rgb,
+                        opacity,
+                        scale_ui,
+                        has_top_chapters,
+                        has_bottom_chapters,
+                        caption_top,
+                    );
+                }
             }
         }
 
-        // 5b. Draw the caption pill on top of the insets, then the optional chapter bar.
+        // 5c. Draw the caption pill / karaoke / bold-pop on top
         if let (Some(cap), Some(layout)) = (active_caption, &caption_layout) {
             let opacity = interval_fade(story_ms, cap.start_ms as f64, cap.end_ms as f64);
-            draw_caption_pill(&mut out, layout, opacity);
+            let progress = ((story_ms - cap.start_ms as f64)
+                / (cap.end_ms - cap.start_ms).max(1) as f64)
+                .clamp(0.0, 1.0);
+            let light_glass = match story.caption_theme {
+                CaptionTheme::Dark => false,
+                CaptionTheme::Light => true,
+                CaptionTheme::Auto => sample_region_mean_luma(&out, layout) < 110.0,
+            };
+            match story.caption_style {
+                CaptionStyle::Pill => {
+                    draw_caption_pill_themed(&mut out, layout, opacity, light_glass, &self.fonts);
+                }
+                CaptionStyle::Karaoke => {
+                    draw_caption_karaoke(
+                        &mut out,
+                        layout,
+                        opacity,
+                        light_glass,
+                        progress,
+                        story.accent_rgb,
+                        &self.fonts,
+                    );
+                }
+                CaptionStyle::BoldPop => {
+                    draw_caption_bold_pop(
+                        &mut out,
+                        layout,
+                        opacity,
+                        progress,
+                        story.accent_rgb,
+                        &self.fonts,
+                    );
+                }
+            }
         }
 
         let active_input = story.input_events.iter().rev().find(|ev| {
@@ -321,38 +584,6 @@ impl Compositor {
             draw_chapter_bar(&mut out, story, story_ms, scale_ui);
         }
 
-        // 6. Restore opaque masks over annotations, without drawing outside the camera view.
-        // Source filters are already baked in. Repeating them would also blur the captions.
-        let region = story.output_region;
-        let mut opaque = active_masks(story, story_ms).filter(|m| m.style.opaque()).peekable();
-        let mut corners = Vec::new();
-        if opaque.peek().is_some() {
-            if let Some(bg) = &story.backdrop {
-                // These pixels already contain masked content composited with the
-                // wallpaper. Painting an opaque box here would square off the frame.
-                bg.for_each_corner(region, |x, y, _| {
-                    let at = (region.x + x, region.y + y);
-                    corners.push((at, out[at]));
-                });
-            }
-        }
-        for mask in opaque {
-            let r = mask.rect;
-            let [x, y, w, h] = view.map_rect(r.x, r.y, r.width, r.height);
-            let left = x.max(region.x as f64);
-            let top = y.max(region.y as f64);
-            let right = (x + w).min((region.x + region.width) as f64);
-            let bottom = (y + h).min((region.y + region.height) as f64);
-            if right > left && bottom > top {
-                let rect = Rect { x: left, y: top, width: right - left, height: bottom - top };
-                apply_redaction(&mut out, rect, mask.style);
-            }
-        }
-
-        for (at, pixel) in corners {
-            out[at] = pixel;
-        }
-
         // 7. Draw top-right fast-forward indicator pill if active.
         let active_ff = story.active_fast_forward(story_ms);
         if let Some(ff) = active_ff {
@@ -372,6 +603,82 @@ impl Compositor {
         }
 
         out
+    }
+}
+
+fn apply_story_fades(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64) {
+    let mut alpha = 1.0_f64;
+    if let Some(fi) = story.fade_in_ms {
+        if fi > 0 && story_ms < fi as f64 {
+            alpha = alpha.min(smootherstep((story_ms / fi as f64).clamp(0.0, 1.0)));
+        }
+    }
+    if let Some(fo) = story.fade_out_ms {
+        if fo > 0 {
+            let rem = (story.story_duration_ms - story_ms).max(0.0);
+            if rem < fo as f64 {
+                alpha = alpha.min(smootherstep((rem / fo as f64).clamp(0.0, 1.0)));
+            }
+        }
+    }
+    if alpha < 0.999 {
+        crate::transitions::apply_fade(img, alpha);
+    }
+}
+
+fn bottom_third_occupied(
+    img: &RgbaImage,
+    view: Option<View>,
+    story: &CompiledStory,
+    story_ms: f64,
+) -> bool {
+    let threshold_y = img.height() as f64 * 0.62;
+    if let Some(v) = view {
+        for sp in &story.spotlights {
+            if is_interval_active(story_ms, sp.start_ms, sp.end_ms) {
+                let [_, ry, _, rh] = v.map_rect(sp.rect.x, sp.rect.y, sp.rect.width, sp.rect.height);
+                if ry + rh > threshold_y {
+                    return true;
+                }
+            }
+        }
+        for hl in &story.highlights {
+            if is_interval_active(story_ms, hl.start_ms, hl.end_ms) {
+                let [_, ry, _, rh] = v.map_rect(hl.rect.x, hl.rect.y, hl.rect.width, hl.rect.height);
+                if ry + rh > threshold_y {
+                    return true;
+                }
+            }
+        }
+    }
+    story.insets.iter().any(|ins| {
+        is_interval_active(story_ms, ins.start_ms, ins.end_ms)
+            && matches!(
+                ins.position,
+                crate::screenplay::WatermarkPosition::BottomLeft
+                    | crate::screenplay::WatermarkPosition::BottomRight
+            )
+    })
+}
+
+fn sample_region_mean_luma(img: &RgbaImage, layout: &CaptionLayout) -> f32 {
+    let x0 = (layout.x.floor() as i32).clamp(0, img.width() as i32 - 1) as u32;
+    let y0 = (layout.y.floor() as i32).clamp(0, img.height() as i32 - 1) as u32;
+    let x1 = ((layout.x + layout.pill_w).ceil() as i32).clamp(1, img.width() as i32) as u32;
+    let y1 = ((layout.y + layout.pill_h).ceil() as i32).clamp(1, img.height() as i32) as u32;
+    let mut sum = 0.0_f64;
+    let mut cnt = 0_u64;
+    for y in (y0..y1).step_by(4) {
+        for x in (x0..x1).step_by(4) {
+            let p = img[(x, y)].0;
+            sum += 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64;
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        128.0
+    } else {
+        (sum / cnt as f64) as f32
     }
 }
 
@@ -519,8 +826,11 @@ fn draw_highlight(
     accent: [u8; 3],
     opacity: f64,
     label: Option<&str>,
+    step: Option<u32>,
+    arrow: Option<CalloutAnchor>,
     scale_ui: f32,
     content_bounds: [f32; 4],
+    fonts: &FontChain,
 ) {
     let Some(path) = rounded_rect_path(x as f32, y as f32, w as f32, h as f32, 12.0) else {
         return;
@@ -545,57 +855,157 @@ fn draw_highlight(
         pm.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
     });
 
-    if let Some(text) = label {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            draw_highlight_label(
-                img,
-                x as f32,
-                y as f32,
-                h as f32,
-                trimmed,
-                accent,
-                opacity,
-                scale_ui,
-                content_bounds,
-            );
-        }
+    if label.is_some() || step.is_some() {
+        draw_highlight_callout(
+            img,
+            [x as f32, y as f32, w as f32, h as f32],
+            label.map(str::trim).filter(|s| !s.is_empty()),
+            step,
+            arrow,
+            accent,
+            opacity,
+            scale_ui,
+            content_bounds,
+            fonts,
+        );
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_highlight_label(
+fn draw_highlight_callout(
     img: &mut RgbaImage,
-    rx: f32,
-    ry: f32,
-    rh: f32,
-    text: &str,
+    [rx, ry, rw, rh]: [f32; 4],
+    text: Option<&str>,
+    step: Option<u32>,
+    arrow: Option<CalloutAnchor>,
     accent: [u8; 3],
     opacity: f64,
     scale_ui: f32,
     content_bounds: [f32; 4],
+    fonts: &FontChain,
 ) {
     let [c_left, c_top, c_right, c_bottom] = content_bounds;
     let font_size = (17.0 * scale_ui).clamp(12.0, 28.0);
     let badge_h = (30.0 * scale_ui).clamp(22.0, 48.0);
     let pad_x = (14.0 * scale_ui).clamp(10.0, 24.0);
     let dot_r = (4.0 * scale_ui).clamp(3.0, 7.0);
-    let text_w = measure_text_width(text, font_size);
+    let step_circle_d = if step.is_some() {
+        (badge_h * 0.72).max(16.0)
+    } else {
+        0.0
+    };
+    let text_w = text.map(|t| fonts.measure_text_width(t, font_size)).unwrap_or(0.0);
     let avail_w = (c_right - c_left - 12.0).max(40.0);
-    let badge_w = (text_w + pad_x * 2.0 + dot_r * 3.0).min(avail_w);
-    let gap = 6.0 * scale_ui;
+    let badge_w = if let Some(_t) = text {
+        if step.is_some() {
+            (text_w + pad_x * 1.6 + step_circle_d + 8.0 * scale_ui).min(avail_w)
+        } else {
+            (text_w + pad_x * 2.0 + dot_r * 3.0).min(avail_w)
+        }
+    } else {
+        (badge_h).max(26.0)
+    };
+    let gap = if arrow.is_some() { 26.0 * scale_ui } else { 6.0 * scale_ui };
 
     let min_x = c_left + 6.0;
     let max_x = (c_right - badge_w - 6.0).max(min_x);
-    let bx = rx.clamp(min_x, max_x);
     let min_y = c_top + 6.0;
     let max_y = (c_bottom - badge_h - 6.0).max(min_y);
-    let above_y = ry - badge_h - gap;
-    let by = if above_y >= min_y {
-        above_y
-    } else {
-        (ry + rh + gap).clamp(min_y, max_y)
+
+    let resolved_anchor = match arrow {
+        Some(CalloutAnchor::Auto) | None => {
+            if ry - badge_h - gap >= min_y {
+                CalloutAnchor::TopLeft
+            } else {
+                CalloutAnchor::BottomLeft
+            }
+        }
+        Some(other) => other,
     };
+
+    let (bx, by, target_pt) = match resolved_anchor {
+        CalloutAnchor::TopLeft | CalloutAnchor::Auto => {
+            let bx = rx.clamp(min_x, max_x);
+            let above_y = ry - badge_h - gap;
+            let by = if above_y >= min_y {
+                above_y
+            } else {
+                (ry + rh + gap).clamp(min_y, max_y)
+            };
+            (bx, by, [rx + rw * 0.25, if by < ry { ry } else { ry + rh }])
+        }
+        CalloutAnchor::TopRight => {
+            let bx = (rx + rw - badge_w).clamp(min_x, max_x);
+            let above_y = ry - badge_h - gap;
+            let by = if above_y >= min_y {
+                above_y
+            } else {
+                (ry + rh + gap).clamp(min_y, max_y)
+            };
+            (bx, by, [rx + rw * 0.75, if by < ry { ry } else { ry + rh }])
+        }
+        CalloutAnchor::BottomLeft => {
+            let bx = rx.clamp(min_x, max_x);
+            let below_y = ry + rh + gap;
+            let by = if below_y <= max_y {
+                below_y
+            } else {
+                (ry - badge_h - gap).clamp(min_y, max_y)
+            };
+            (bx, by, [rx + rw * 0.25, if by > ry + rh { ry + rh } else { ry }])
+        }
+        CalloutAnchor::BottomRight => {
+            let bx = (rx + rw - badge_w).clamp(min_x, max_x);
+            let below_y = ry + rh + gap;
+            let by = if below_y <= max_y {
+                below_y
+            } else {
+                (ry - badge_h - gap).clamp(min_y, max_y)
+            };
+            (bx, by, [rx + rw * 0.75, if by > ry + rh { ry + rh } else { ry }])
+        }
+    };
+
+    // Optional curved Bezier callout pointer arrow from badge to target rect
+    if arrow.is_some() {
+        let start = [
+            bx + badge_w * 0.5,
+            if by + badge_h < ry { by + badge_h } else { by },
+        ];
+        let end = target_pt;
+        let mid_y = (start[1] + end[1]) * 0.5;
+        let ctrl1 = [start[0], mid_y];
+        let ctrl2 = [end[0], mid_y];
+        let mut pb = PathBuilder::new();
+        pb.move_to(start[0], start[1]);
+        pb.cubic_to(ctrl1[0], ctrl1[1], ctrl2[0], ctrl2[1], end[0], end[1]);
+        if let Some(curve) = pb.finish() {
+            let mut ap = Paint::default();
+            ap.anti_alias = true;
+            ap.set_color_rgba8(accent[0], accent[1], accent[2], (230.0 * opacity).round() as u8);
+            let mut st = Stroke::default();
+            st.width = (2.4 * scale_ui).max(1.5);
+            st.line_cap = LineCap::Round;
+            // Arrowhead oriented along end tangent (from ctrl2 to end)
+            let dx = end[0] - ctrl2[0];
+            let dy = end[1] - ctrl2[1];
+            let len = dx.hypot(dy).max(1.0);
+            let ux = dx / len;
+            let uy = dy / len;
+            let ah = 8.0 * scale_ui;
+            let aw = 5.0 * scale_ui;
+            let tip = (end[0], end[1]);
+            let left_pt = (end[0] - ux * ah - uy * aw, end[1] - uy * ah + ux * aw);
+            let right_pt = (end[0] - ux * ah + uy * aw, end[1] - uy * ah - ux * aw);
+            let head = polygon_path(&[tip, left_pt, right_pt]);
+            paint_on_image(img, |pm| {
+                pm.stroke_path(&curve, &ap, &st, Transform::identity(), None);
+                if let Some(hp) = &head {
+                    pm.fill_path(hp, &ap, FillRule::Winding, Transform::identity(), None);
+                }
+            });
+        }
+    }
 
     if let Some(path) = rounded_rect_path(bx, by, badge_w, badge_h, badge_h * 0.45) {
         let bg_a = (224.0 * opacity).round().clamp(0.0, 255.0) as u8;
@@ -612,27 +1022,71 @@ fn draw_highlight_label(
         let mut stroke = Stroke::default();
         stroke.width = 1.5;
 
-        let dot = PathBuilder::from_circle(bx + pad_x * 0.75 + dot_r, by + badge_h * 0.5, dot_r);
-        let mut dot_paint = Paint::default();
-        dot_paint.anti_alias = true;
-        dot_paint.set_color_rgba8(accent[0], accent[1], accent[2], (245.0 * opacity).round().clamp(0.0, 255.0) as u8);
-
         paint_on_image(img, |pm| {
             pm.fill_path(&path, &bg, FillRule::Winding, Transform::identity(), None);
             pm.stroke_path(&path, &border, &stroke, Transform::identity(), None);
-            if let Some(d) = &dot {
-                pm.fill_path(d, &dot_paint, FillRule::Winding, Transform::identity(), None);
+            if let Some(_n) = step {
+                let cx = if text.is_some() {
+                    bx + pad_x * 0.5 + step_circle_d * 0.5
+                } else {
+                    bx + badge_w * 0.5
+                };
+                if let Some(c) = PathBuilder::from_circle(cx, by + badge_h * 0.5, step_circle_d * 0.5) {
+                    let mut cp = Paint::default();
+                    cp.anti_alias = true;
+                    cp.set_color_rgba8(accent[0], accent[1], accent[2], (245.0 * opacity).round() as u8);
+                    pm.fill_path(&c, &cp, FillRule::Winding, Transform::identity(), None);
+                }
+            } else {
+                let dot = PathBuilder::from_circle(bx + pad_x * 0.75 + dot_r, by + badge_h * 0.5, dot_r);
+                let mut dot_paint = Paint::default();
+                dot_paint.anti_alias = true;
+                dot_paint.set_color_rgba8(accent[0], accent[1], accent[2], (245.0 * opacity).round().clamp(0.0, 255.0) as u8);
+                if let Some(d) = &dot {
+                    pm.fill_path(d, &dot_paint, FillRule::Winding, Transform::identity(), None);
+                }
             }
         });
     }
 
-    let text_x = bx + pad_x * 0.75 + dot_r * 3.0;
-    // The badge is capped to the canvas width; fit the label to the remaining
-    // content width so a long label stays inside the pill instead of spilling
-    // past the image edge.
-    let content_w = (badge_w - (text_x - bx) - pad_x * 0.5).max(0.0);
-    let fitted = fit_text_width(text, font_size, content_w);
-    draw_text_centered_y(img, &fitted, text_x, by + badge_h * 0.5, font_size, [255, 255, 255], opacity);
+    if let Some(n) = step {
+        let s_txt = n.to_string();
+        let s_fs = (font_size * 0.85).clamp(10.0, 22.0);
+        let sw = fonts.measure_text_width(&s_txt, s_fs);
+        let cx = if text.is_some() {
+            bx + pad_x * 0.5 + step_circle_d * 0.5
+        } else {
+            bx + badge_w * 0.5
+        };
+        fonts.draw_text_centered_y(
+            img,
+            &s_txt,
+            cx - sw * 0.5,
+            by + badge_h * 0.5,
+            s_fs,
+            [255, 255, 255],
+            opacity,
+        );
+    }
+
+    if let Some(label_text) = text {
+        let text_x = if step.is_some() {
+            bx + pad_x * 0.5 + step_circle_d + 8.0 * scale_ui
+        } else {
+            bx + pad_x * 0.75 + dot_r * 3.0
+        };
+        let content_w = (badge_w - (text_x - bx) - pad_x * 0.5).max(0.0);
+        let fitted = fonts.fit_text_width(label_text, font_size, content_w);
+        fonts.draw_text_centered_y(
+            img,
+            &fitted,
+            text_x,
+            by + badge_h * 0.5,
+            font_size,
+            [255, 255, 255],
+            opacity,
+        );
+    }
 }
 
 fn button_tint(button: Button, accent: [u8; 3]) -> [u8; 3] {
@@ -953,28 +1407,35 @@ struct CaptionLayout {
     y: f32,
 }
 
-/// Compute the caption pill layout without drawing it.
-fn layout_caption_pill(
+/// Compute the caption pill layout without drawing it, using `fonts`.
+fn layout_caption_pill_with_fonts(
     canvas_w: u32,
     text: &str,
     bottom_y: f32,
     base_font_size: f32,
     h_pad: f32,
+    fonts: &FontChain,
 ) -> CaptionLayout {
-    // The pill never exceeds 84% of the canvas width; no fixed minimum that could
-    // push a small canvas past that safe-area budget.
-    let max_pill_w = canvas_w as f32 * 0.84;
-    // Derive the text budget from the capped pill width so text cannot overflow it.
+    let max_pill_w = canvas_w as f32 * 0.78;
     let max_text_w = (max_pill_w - h_pad).max(1.0);
-    let (font_size, lines) = layout_caption_lines(text, base_font_size, max_text_w);
+    let (mut font_size, mut lines) =
+        layout_caption_lines_with_fonts(text, base_font_size, max_text_w, fonts);
+    if lines.len() >= 2 {
+        let shrunk = (font_size * 0.90).max(13.0);
+        let relayout = wrap_text_balanced_with_fonts(text, shrunk, max_text_w, fonts);
+        if relayout.len() <= lines.len() {
+            font_size = shrunk;
+            lines = relayout;
+        }
+    }
 
     let max_line_w = lines
         .iter()
-        .map(|l| measure_text_width(l, font_size))
+        .map(|l| fonts.measure_text_width(l, font_size))
         .fold(0.0_f32, f32::max);
     let pill_w = (max_line_w + h_pad).min(max_pill_w);
-    let line_h = font_size * 1.34;
-    let v_pad = (font_size * 0.86).clamp(14.0, 28.0);
+    let line_h = font_size * 1.28;
+    let v_pad = (font_size * 0.62).clamp(10.0, 22.0);
     let pill_h = (lines.len() as f32 * line_h + v_pad).ceil();
     let x = (canvas_w as f32 - pill_w) * 0.5;
     let y = (bottom_y - pill_h).max(8.0);
@@ -988,8 +1449,110 @@ fn layout_caption_pill(
     }
 }
 
-/// Draw a bottom-anchored, multi-line broadcast caption pill and return its rendered height.
-fn draw_caption_pill(img: &mut RgbaImage, layout: &CaptionLayout, opacity: f64) -> f32 {
+fn layout_caption_lines_with_fonts(
+    text: &str,
+    base_font_size: f32,
+    max_text_w: f32,
+    fonts: &FontChain,
+) -> (f32, Vec<String>) {
+    let steps = [1.0_f32, 0.92, 0.85, 0.78, 0.72];
+    for &scale in &steps {
+        let fsz = (base_font_size * scale).max(12.0);
+        let lines = wrap_text_balanced_with_fonts(text, fsz, max_text_w, fonts);
+        let all_fit = lines.iter().all(|l| fonts.measure_text_width(l, fsz) <= max_text_w);
+        if lines.len() <= 2 && all_fit {
+            return (fsz, lines);
+        }
+    }
+    let fsz = (base_font_size * 0.72).max(12.0);
+    let mut lines = wrap_text_balanced_with_fonts(text, fsz, max_text_w, fonts);
+    if lines.len() > 3 {
+        let tail = lines[2..].join(" ");
+        lines.truncate(2);
+        lines.push(fonts.fit_text_width(&tail, fsz, max_text_w).into_owned());
+    }
+    for line in &mut lines {
+        if fonts.measure_text_width(line, fsz) > max_text_w {
+            *line = fonts.fit_text_width(line, fsz, max_text_w).into_owned();
+        }
+    }
+    (fsz, lines)
+}
+
+fn wrap_text_balanced_with_fonts(
+    text: &str,
+    font_size: f32,
+    max_width: f32,
+    fonts: &FontChain,
+) -> Vec<String> {
+    let mut result = Vec::new();
+    for para in text.lines() {
+        let trimmed = para.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if fonts.measure_text_width(trimmed, font_size) <= max_width {
+            result.push(trimmed.to_string());
+            continue;
+        }
+        let tokens = tokenize_for_wrap(trimmed);
+        if tokens.len() <= 1 {
+            result.push(trimmed.to_string());
+            continue;
+        }
+        let mut best_split: Option<(usize, f32)> = None;
+        for split in 1..tokens.len() {
+            let l1 = join_tokens(&tokens[..split]);
+            let l2 = join_tokens(&tokens[split..]);
+            let w1 = fonts.measure_text_width(&l1, font_size);
+            let w2 = fonts.measure_text_width(&l2, font_size);
+            if w1 <= max_width && w2 <= max_width {
+                let score = w1.max(w2);
+                if best_split.map(|(_, s)| score < s).unwrap_or(true) {
+                    best_split = Some((split, score));
+                }
+            }
+        }
+        if let Some((split, _)) = best_split {
+            result.push(join_tokens(&tokens[..split]));
+            result.push(join_tokens(&tokens[split..]));
+            continue;
+        }
+        let mut cur: Vec<String> = Vec::new();
+        for tok in tokens {
+            if cur.is_empty() {
+                cur.push(tok);
+            } else {
+                let mut cand = cur.clone();
+                cand.push(tok.clone());
+                let cand_str = join_tokens(&cand);
+                if fonts.measure_text_width(&cand_str, font_size) <= max_width {
+                    cur.push(tok);
+                } else {
+                    result.push(join_tokens(&cur));
+                    cur.clear();
+                    cur.push(tok);
+                }
+            }
+        }
+        if !cur.is_empty() {
+            result.push(join_tokens(&cur));
+        }
+    }
+    if result.is_empty() {
+        result.push(text.trim().to_string());
+    }
+    result
+}
+
+/// Draw a bottom/top-anchored multi-line broadcast caption pill (dark obsidian or light frosted glass).
+fn draw_caption_pill_themed(
+    img: &mut RgbaImage,
+    layout: &CaptionLayout,
+    opacity: f64,
+    light_glass: bool,
+    fonts: &FontChain,
+) -> f32 {
     let font_size = layout.font_size;
     let lines = &layout.lines;
     let pill_w = layout.pill_w;
@@ -1009,18 +1572,23 @@ fn draw_caption_pill(img: &mut RgbaImage, layout: &CaptionLayout, opacity: f64) 
         });
     }
 
-    // Frosted dark glass pill
+    let (fill_rgb, fill_base_a, border_rgb, border_base_a, text_rgb) = if light_glass {
+        ([244, 247, 252], 226.0, [255, 255, 255], 130.0, [16, 20, 28])
+    } else {
+        ([14, 17, 23], 208.0, [255, 255, 255], 42.0, [255, 255, 255])
+    };
+
     if let Some(path) = rounded_rect_path(x, y, pill_w, pill_h, radius) {
-        let fill_a = (208.0 * opacity).round().clamp(0.0, 255.0) as u8;
-        let border_a = (42.0 * opacity).round().clamp(0.0, 255.0) as u8;
+        let fill_a = (fill_base_a * opacity).round().clamp(0.0, 255.0) as u8;
+        let border_a = (border_base_a * opacity).round().clamp(0.0, 255.0) as u8;
 
         let mut fill_paint = Paint::default();
         fill_paint.anti_alias = true;
-        fill_paint.set_color_rgba8(14, 17, 23, fill_a);
+        fill_paint.set_color_rgba8(fill_rgb[0], fill_rgb[1], fill_rgb[2], fill_a);
 
         let mut border_paint = Paint::default();
         border_paint.anti_alias = true;
-        border_paint.set_color_rgba8(255, 255, 255, border_a);
+        border_paint.set_color_rgba8(border_rgb[0], border_rgb[1], border_rgb[2], border_a);
 
         let mut stroke = Stroke::default();
         stroke.width = 1.0;
@@ -1035,13 +1603,199 @@ fn draw_caption_pill(img: &mut RgbaImage, layout: &CaptionLayout, opacity: f64) 
     let text_block_h = lines.len() as f32 * line_h;
     let top_text_y = y + (pill_h - text_block_h) * 0.5;
     for (idx, line) in lines.iter().enumerate() {
-        let lw = measure_text_width(line, font_size);
+        let lw = fonts.measure_text_width(line, font_size);
         let lx = x + (pill_w - lw) * 0.5;
         let cy = top_text_y + (idx as f32 + 0.5) * line_h;
-        draw_text_centered_y(img, line, lx, cy, font_size, [255, 255, 255], opacity);
+        fonts.draw_text_centered_y(img, line, lx, cy, font_size, text_rgb, opacity);
     }
 
     pill_h
+}
+
+#[cfg(test)]
+fn layout_caption_pill(
+    canvas_w: u32,
+    text: &str,
+    bottom_y: f32,
+    base_font_size: f32,
+    h_pad: f32,
+) -> CaptionLayout {
+    layout_caption_pill_with_fonts(
+        canvas_w,
+        text,
+        bottom_y,
+        base_font_size,
+        h_pad,
+        FontChain::default_ui(),
+    )
+}
+
+#[cfg(test)]
+fn draw_caption_pill(img: &mut RgbaImage, layout: &CaptionLayout, opacity: f64) -> f32 {
+    draw_caption_pill_themed(img, layout, opacity, false, FontChain::default_ui())
+}
+
+fn measure_token_line_width(fonts: &FontChain, toks: &[String], font_size: f32) -> f32 {
+    let space_w = fonts.measure_text_width(" ", font_size);
+    let mut w = 0.0_f32;
+    let mut prev_cjk = false;
+    for (ti, tok) in toks.iter().enumerate() {
+        let cur_cjk = tok.chars().next().map(is_cjk_char).unwrap_or(false);
+        if ti > 0 && !(prev_cjk && cur_cjk) {
+            w += space_w;
+        }
+        w += fonts.measure_text_width(tok, font_size);
+        prev_cjk = tok.chars().last().map(is_cjk_char).unwrap_or(false);
+    }
+    w
+}
+
+/// Progressive word-by-word accent karaoke caption pill.
+fn draw_caption_karaoke(
+    img: &mut RgbaImage,
+    layout: &CaptionLayout,
+    opacity: f64,
+    light_glass: bool,
+    progress: f64,
+    accent: [u8; 3],
+    fonts: &FontChain,
+) {
+    let font_size = layout.font_size;
+    let lines = &layout.lines;
+    let pill_w = layout.pill_w;
+    let pill_h = layout.pill_h;
+    let x = layout.x;
+    let y = layout.y;
+    let radius = (pill_h * 0.38).min(20.0);
+
+    let (fill_rgb, text_idle_rgb, text_done_rgb, active_rgb) = if light_glass {
+        // Darken & saturate accent on light frosted glass so active token stays high-contrast.
+        let deep_accent = [
+            (accent[0] / 3).min(45),
+            ((accent[1] as u16 * 5) / 8).min(115) as u8,
+            ((accent[2] as u16 * 5) / 6).clamp(140, 225) as u8,
+        ];
+        ([244, 247, 252], [95, 105, 122], [16, 20, 28], deep_accent)
+    } else {
+        let bright_accent = [
+            ((accent[0] as u16 + 255) / 2) as u8,
+            ((accent[1] as u16 + 255) / 2) as u8,
+            ((accent[2] as u16 + 255) / 2) as u8,
+        ];
+        ([14, 17, 23], [168, 178, 196], [255, 255, 255], bright_accent)
+    };
+    if let Some(path) = rounded_rect_path(x, y, pill_w, pill_h, radius) {
+        let mut fill_paint = Paint::default();
+        fill_paint.anti_alias = true;
+        fill_paint.set_color_rgba8(fill_rgb[0], fill_rgb[1], fill_rgb[2], (216.0 * opacity).round() as u8);
+        let mut border_paint = Paint::default();
+        border_paint.anti_alias = true;
+        border_paint.set_color_rgba8(255, 255, 255, (48.0 * opacity).round() as u8);
+        let mut stroke = Stroke::default();
+        stroke.width = 1.0;
+        paint_region(img, [x, y, pill_w + 2.0, pill_h + 5.0], |pm, offset| {
+            pm.fill_path(&path, &fill_paint, FillRule::Winding, offset, None);
+            pm.stroke_path(&path, &border_paint, &stroke, offset, None);
+        });
+    }
+
+    let line_tokens: Vec<Vec<String>> = lines.iter().map(|l| tokenize_for_wrap(l)).collect();
+    let total_tokens: usize = line_tokens.iter().map(|v| v.len()).sum::<usize>().max(1);
+    let active_idx = ((total_tokens as f64 * progress).floor() as usize).min(total_tokens - 1);
+
+    let line_h = font_size * 1.34;
+    let text_block_h = lines.len() as f32 * line_h;
+    let top_text_y = y + (pill_h - text_block_h) * 0.5;
+    let mut global_tok = 0_usize;
+
+    for idx in 0..lines.len() {
+        let toks = &line_tokens[idx];
+        let lw = measure_token_line_width(fonts, toks, font_size);
+        let mut pen_x = x + (pill_w - lw) * 0.5;
+        let cy = top_text_y + (idx as f32 + 0.5) * line_h;
+        let mut prev_cjk = false;
+        for (ti, tok) in toks.iter().enumerate() {
+            let cur_cjk = tok.chars().next().map(is_cjk_char).unwrap_or(false);
+            if ti > 0 && !(prev_cjk && cur_cjk) {
+                pen_x += fonts.measure_text_width(" ", font_size);
+            }
+            let rgb = if global_tok == active_idx {
+                active_rgb
+            } else if global_tok < active_idx {
+                text_done_rgb
+            } else {
+                text_idle_rgb
+            };
+            fonts.draw_text_centered_y(img, tok, pen_x, cy, font_size, rgb, opacity);
+            pen_x += fonts.measure_text_width(tok, font_size);
+            prev_cjk = tok.chars().last().map(is_cjk_char).unwrap_or(false);
+            global_tok += 1;
+        }
+    }
+}
+
+/// High-contrast centered bold outlined captions tuned for Douyin / TikTok / YouTube Shorts.
+fn draw_caption_bold_pop(
+    img: &mut RgbaImage,
+    layout: &CaptionLayout,
+    opacity: f64,
+    progress: f64,
+    accent: [u8; 3],
+    fonts: &FontChain,
+) {
+    let font_size = layout.font_size;
+    let lines = &layout.lines;
+    let line_h = font_size * 1.28;
+    let text_block_h = lines.len() as f32 * line_h;
+    let top_text_y = layout.y + (layout.pill_h - text_block_h) * 0.5;
+    let outline_px = (font_size * 0.08).round().clamp(1.5, 3.0) as i32;
+
+    let line_tokens: Vec<Vec<String>> = lines.iter().map(|l| tokenize_for_wrap(l)).collect();
+    let total_tokens: usize = line_tokens.iter().map(|v| v.len()).sum::<usize>().max(1);
+    let active_idx = ((total_tokens as f64 * progress).floor() as usize).min(total_tokens - 1);
+    let pop_rgb = [
+        accent[0].max(220),
+        accent[1].max(195),
+        85,
+    ];
+    let mut global_tok = 0_usize;
+
+    for idx in 0..lines.len() {
+        let toks = &line_tokens[idx];
+        let lw = measure_token_line_width(fonts, toks, font_size);
+        let mut pen_x = layout.x + (layout.pill_w - lw) * 0.5;
+        let cy = top_text_y + (idx as f32 + 0.5) * line_h;
+        let toks = &line_tokens[idx];
+        let mut prev_cjk = false;
+        for (ti, tok) in toks.iter().enumerate() {
+            let cur_cjk = tok.chars().next().map(is_cjk_char).unwrap_or(false);
+            if ti > 0 && !(prev_cjk && cur_cjk) {
+                pen_x += fonts.measure_text_width(" ", font_size);
+            }
+            let is_active = global_tok == active_idx;
+            let fill_rgb = if is_active {
+                pop_rgb
+            } else {
+                [255, 255, 255]
+            };
+            let tok_fs = if is_active { font_size * 1.08 } else { font_size };
+            let tok_y = if is_active { cy - font_size * 0.025 } else { cy };
+            fonts.draw_text_outlined_centered_y(
+                img,
+                tok,
+                pen_x,
+                tok_y,
+                tok_fs,
+                fill_rgb,
+                [12, 14, 18],
+                outline_px,
+                opacity,
+            );
+            pen_x += fonts.measure_text_width(tok, font_size);
+            prev_cjk = tok.chars().last().map(is_cjk_char).unwrap_or(false);
+            global_tok += 1;
+        }
+    }
 }
 
 /// Compute PiP inset dimensions (target_w, target_h) for a source crop on a given canvas.
@@ -1717,6 +2471,33 @@ fn draw_cursor(
     accent: [u8; 3],
     with_glow: bool,
 ) {
+    draw_cursor_alpha(
+        img,
+        sprite,
+        tip,
+        cx,
+        cy,
+        rotation_deg,
+        scale,
+        accent,
+        with_glow,
+        1.0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_cursor_alpha(
+    img: &mut RgbaImage,
+    sprite: &RgbaImage,
+    tip: [f64; 2],
+    cx: f64,
+    cy: f64,
+    rotation_deg: f64,
+    scale: f64,
+    accent: [u8; 3],
+    with_glow: bool,
+    alpha_mul: f64,
+) {
     // Pin the tip to the event throughout finger motion and rotation.
     let render_size = (48.0 * scale).clamp(16.0, 256.0);
     let s = render_size / 256.0;
@@ -1765,7 +2546,7 @@ fn draw_cursor(
             if (0.0..255.0).contains(&u) && (0.0..255.0).contains(&v) {
                 let sp = sample_bilinear(sprite, u, v);
                 if sp[3] > 0.001 {
-                    blend_pixel(img, px as u32, py as u32, 0, 0, 0, sp[3] * 0.25);
+                    blend_pixel(img, px as u32, py as u32, 0, 0, 0, sp[3] * 0.25 * alpha_mul);
                 }
             }
         }
@@ -1790,7 +2571,7 @@ fn draw_cursor(
                         sp[0].round().clamp(0.0, 255.0) as u8,
                         sp[1].round().clamp(0.0, 255.0) as u8,
                         sp[2].round().clamp(0.0, 255.0) as u8,
-                        sp[3],
+                        sp[3] * alpha_mul,
                     );
                 }
             }
@@ -1834,50 +2615,15 @@ pub fn blend_pixel(img: &mut RgbaImage, x: u32, y: u32, r: u8, g: u8, b: u8, alp
     p.0[3] = 255;
 }
 
-/// Measure horizontal advance width of `text` at `font_size` using embedded DejaVu Sans.
+/// Measure horizontal advance width of `text` at `font_size` using the default UI font chain (with CJK fallback).
 pub fn measure_text_width(text: &str, font_size: f32) -> f32 {
-    let font = embedded_font();
-    let mut width = 0.0_f32;
-    let mut prev: Option<char> = None;
-    for ch in text.chars() {
-        if let Some(p) = prev {
-            if let Some(k) = font.horizontal_kern(p, ch, font_size) {
-                width += k;
-            }
-        }
-        width += font.metrics(ch, font_size).advance_width;
-        prev = Some(ch);
-    }
-    width
+    FontChain::default_ui().measure_text_width(text, font_size)
 }
 
 /// Truncate `text` to `max_width` at `font_size`, appending an ellipsis when
 /// clipped. Returns the original text unchanged when it already fits.
 pub fn fit_text_width<'a>(text: &'a str, font_size: f32, max_width: f32) -> Cow<'a, str> {
-    if max_width <= 0.0 || measure_text_width(text, font_size) <= max_width {
-        return Cow::Borrowed(text);
-    }
-    let font = embedded_font();
-    let ellipsis = "…";
-    let budget = (max_width - measure_text_width(ellipsis, font_size)).max(0.0);
-    let mut fitted = String::new();
-    let mut width = 0.0_f32;
-    let mut prev: Option<char> = None;
-    for ch in text.chars() {
-        let mut advance = 0.0_f32;
-        if let Some(p) = prev {
-            advance += font.horizontal_kern(p, ch, font_size).unwrap_or(0.0);
-        }
-        advance += font.metrics(ch, font_size).advance_width;
-        if width + advance > budget {
-            break;
-        }
-        width += advance;
-        fitted.push(ch);
-        prev = Some(ch);
-    }
-    fitted.push_str(ellipsis);
-    Cow::Owned(fitted)
+    FontChain::default_ui().fit_text_width(text, font_size, max_width)
 }
 
 /// Draw `text` with left edge at `x` and vertical center at `center_y`.
@@ -1890,14 +2636,7 @@ pub fn draw_text_centered_y(
     rgb: [u8; 3],
     opacity: f64,
 ) {
-    let font = embedded_font();
-    let line = font.horizontal_line_metrics(font_size);
-    let (ascent, descent) = match line {
-        Some(m) => (m.ascent, m.descent),
-        None => (font_size * 0.8, -font_size * 0.2),
-    };
-    let baseline = center_y + (ascent + descent) * 0.5;
-    draw_text_baseline(img, text, x, baseline, font_size, rgb, opacity);
+    FontChain::default_ui().draw_text_centered_y(img, text, x, center_y, font_size, rgb, opacity);
 }
 
 pub fn draw_text_baseline(
@@ -1909,42 +2648,7 @@ pub fn draw_text_baseline(
     rgb: [u8; 3],
     opacity: f64,
 ) {
-    let font = embedded_font();
-    let w = img.width() as i32;
-    let h = img.height() as i32;
-    let mut pen_x = start_x;
-    let mut prev: Option<char> = None;
-
-    for ch in text.chars() {
-        if let Some(p) = prev {
-            if let Some(k) = font.horizontal_kern(p, ch, font_size) {
-                pen_x += k;
-            }
-        }
-        let (metrics, bitmap) = font.rasterize(ch, font_size);
-        let gx0 = (pen_x + metrics.xmin as f32).round() as i32;
-        let gy0 = (baseline_y - metrics.height as f32 - metrics.ymin as f32).round() as i32;
-
-        for row in 0..metrics.height {
-            let py = gy0 + row as i32;
-            if py < 0 || py >= h {
-                continue;
-            }
-            for col in 0..metrics.width {
-                let px = gx0 + col as i32;
-                if px < 0 || px >= w {
-                    continue;
-                }
-                let cov = bitmap[row * metrics.width + col];
-                if cov > 0 {
-                    let a = (cov as f64 / 255.0) * opacity;
-                    blend_pixel(img, px as u32, py as u32, rgb[0], rgb[1], rgb[2], a);
-                }
-            }
-        }
-        pen_x += metrics.advance_width;
-        prev = Some(ch);
-    }
+    FontChain::default_ui().draw_text_baseline(img, text, start_x, baseline_y, font_size, rgb, opacity);
 }
 
 /// Apply screenshot spotlight highlights: dim pixels outside rounded highlight rects to 0.80.

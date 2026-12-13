@@ -286,6 +286,23 @@ impl CursorTrack {
         })
     }
 
+    /// Estimate cursor velocity in recording pixels per second at `at_ms`.
+    pub(crate) fn velocity_at(&self, at_ms: f64) -> [f64; 2] {
+        let dt_ms = 16.0;
+        let a = self.sample_at((at_ms - dt_ms).max(0.0));
+        let b = self.sample_at(at_ms + dt_ms);
+        match (a, b) {
+            (Some(sa), Some(sb)) => {
+                let scale = 1000.0 / (2.0 * dt_ms);
+                [
+                    (sb.position[0] - sa.position[0]) * scale,
+                    (sb.position[1] - sa.position[1]) * scale,
+                ]
+            }
+            _ => [0.0, 0.0],
+        }
+    }
+
     /// Compute click bounce / drag press scale multiplier at `at_ms`.
     pub fn click_scale_at(&self, at_ms: f64) -> f64 {
         if self.reduced_motion {
@@ -713,16 +730,57 @@ pub fn smootherstep(t: f64) -> f64 {
     t * t * t * (t * (6.0 * t - 15.0) + 10.0)
 }
 
+/// Crisp overshoot ease-out curve for card/node entrances.
+pub fn ease_out_back(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    let c1 = 1.45;
+    let c3 = c1 + 1.0;
+    let u = t - 1.0;
+    1.0 + c3 * u * u * u + c1 * u * u
+}
+
+/// Fast-launch, silky-landing exponential ease-out curve.
+pub fn ease_out_expo(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    if t >= 1.0 {
+        1.0
+    } else {
+        1.0 - 2.0_f64.powf(-10.0 * t)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CameraPose {
+    pub state: CameraState,
+    pub tilt_x: f64,
+    pub tilt_y: f64,
+    pub perspective: f64,
+}
+
 /// Evaluate camera `(center_norm, zoom)` at `at_ms` using CSS `cubic-bezier(0.16, 1.0, 0.30, 1.0)`.
 pub fn evaluate_camera(
     keyframes: &[CompiledCameraKeyframe],
     at_ms: f64,
     reduced_motion: bool,
 ) -> CameraState {
+    evaluate_camera_pose(keyframes, at_ms, reduced_motion).state
+}
+
+/// Evaluate camera state plus 2.5D tilt angles and focal perspective at `at_ms`.
+pub fn evaluate_camera_pose(
+    keyframes: &[CompiledCameraKeyframe],
+    at_ms: f64,
+    reduced_motion: bool,
+) -> CameraPose {
     if reduced_motion || keyframes.is_empty() {
-        return CameraState {
-            center_norm: [0.5, 0.5],
-            zoom: 1.0,
+        return CameraPose {
+            state: CameraState {
+                center_norm: [0.5, 0.5],
+                zoom: 1.0,
+            },
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            perspective: 1200.0,
         };
     }
 
@@ -754,11 +812,40 @@ pub fn evaluate_camera(
         .clamp(min_c, max_c);
     let cy = (prev.center_norm[1] + (next.center_norm[1] - prev.center_norm[1]) * eased)
         .clamp(min_c, max_c);
+    let tilt_x = prev.tilt_x + (next.tilt_x - prev.tilt_x) * eased;
+    let tilt_y = prev.tilt_y + (next.tilt_y - prev.tilt_y) * eased;
+    let perspective = prev.perspective + (next.perspective - prev.perspective) * eased;
 
-    CameraState {
-        center_norm: [cx, cy],
-        zoom,
+    CameraPose {
+        state: CameraState {
+            center_norm: [cx, cy],
+            zoom,
+        },
+        tilt_x,
+        tilt_y,
+        perspective,
     }
+}
+
+/// Finite-difference camera pan/zoom delta over one frame step (for motion blur).
+pub(crate) fn camera_velocity(
+    keyframes: &[CompiledCameraKeyframe],
+    at_ms: f64,
+    fps: u32,
+    reduced_motion: bool,
+) -> ([f64; 2], f64) {
+    if reduced_motion || keyframes.len() <= 1 {
+        return ([0.0, 0.0], 0.0);
+    }
+    let dt = 1000.0 / fps.max(1) as f64;
+    let a = evaluate_camera(keyframes, (at_ms - dt * 0.5).max(0.0), false);
+    let b = evaluate_camera(keyframes, at_ms + dt * 0.5, false);
+    let pan = [
+        b.center_norm[0] - a.center_norm[0],
+        b.center_norm[1] - a.center_norm[1],
+    ];
+    let zoom_delta = (b.zoom - a.zoom) / a.zoom.max(1.0);
+    (pan, zoom_delta)
 }
 
 /// Solve `cubic-bezier(0.16, 1.0, 0.30, 1.0)` via 18-iteration binary search,
