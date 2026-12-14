@@ -121,6 +121,10 @@ enum Command {
         #[arg(long, requires = "window")]
         show_keys: bool,
 
+        /// Record pointer moves, clicks, double-clicks, and drags in window coordinates (Windows window only)
+        #[arg(long, requires = "window")]
+        show_pointer: bool,
+
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
 
@@ -535,6 +539,7 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             window,
             system_audio,
             show_keys,
+            show_pointer,
             output,
             fps,
             duration_ms,
@@ -547,6 +552,7 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
                 window,
                 system_audio,
                 show_keys,
+                show_pointer,
                 output,
                 fps,
                 duration_ms,
