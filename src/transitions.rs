@@ -219,6 +219,108 @@ pub(crate) fn blend_transition(
                     }
                 });
         }
+        TransitionKind::FilmBurnLeak => {
+            let p = t as f32;
+            let ea = e as f32;
+            let inv = 1.0 - ea;
+            let peak = (std::f32::consts::PI * p).sin().powf(1.5);
+            let wf = w.max(1) as f32;
+            let hf = h.max(1) as f32;
+            dst.par_chunks_exact_mut(stride)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    let base = y * stride;
+                    let v = y as f32 / hf;
+                    for x in 0..sw {
+                        let o = x * 4;
+                        let u = x as f32 / wf;
+                        let blob = (1.0
+                            - ((u - (0.25 + 0.5 * p)).powi(2) * 1.6
+                                + (v - 0.45).powi(2) * 1.2))
+                            .clamp(0.0, 1.0)
+                            * peak;
+                        let burn = peak * 0.42 + blob * 0.62;
+                        let ar = from_raw[base + o] as f32 / 255.0;
+                        let ag = from_raw[base + o + 1] as f32 / 255.0;
+                        let ab = from_raw[base + o + 2] as f32 / 255.0;
+                        let br = to_raw[base + o] as f32 / 255.0;
+                        let bg = to_raw[base + o + 1] as f32 / 255.0;
+                        let bb = to_raw[base + o + 2] as f32 / 255.0;
+                        row[o] = ((ar * inv + br * ea + burn * 1.00).clamp(0.0, 1.0) * 255.0)
+                            .round() as u8;
+                        row[o + 1] = ((ag * inv + bg * ea + burn * 0.54).clamp(0.0, 1.0) * 255.0)
+                            .round() as u8;
+                        row[o + 2] = ((ab * inv + bb * ea + burn * 0.16).clamp(0.0, 1.0) * 255.0)
+                            .round() as u8;
+                        row[o + 3] = 255;
+                    }
+                });
+        }
+        TransitionKind::RgbGlitch => {
+            let p = t as f32;
+            let peak = (1.0 - (p - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+            let ca_px = (peak * (w as f32 * 0.016).clamp(6.0, 22.0)).round() as i32;
+            let flash = peak.powf(3.0) * 0.34;
+            let src_raw = if p < 0.5 { from_raw } else { to_raw };
+            let seed = (t * 1000.0).round() as u32;
+            let band_h = (sh / 22).max(8);
+            dst.par_chunks_exact_mut(stride)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    let base = y * stride;
+                    let band = (y / band_h) as u32;
+                    let mut n = band
+                        .wrapping_mul(374_761_393)
+                        ^ 17_u32.wrapping_mul(668_265_263)
+                        ^ seed.wrapping_mul(2_147_483_647);
+                    n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
+                    n ^= n >> 16;
+                    let noise = ((n & 0xFFFF) as f32 / 32767.5) - 1.0;
+                    let slice_shift =
+                        (noise * peak * (w as f32 * 0.045).clamp(12.0, 64.0)).round() as i32;
+                    for x in 0..sw as i32 {
+                        let o = x as usize * 4;
+                        let rx = (x + slice_shift + ca_px).clamp(0, sw as i32 - 1) as usize;
+                        let gx = (x + slice_shift).clamp(0, sw as i32 - 1) as usize;
+                        let bx = (x + slice_shift - ca_px).clamp(0, sw as i32 - 1) as usize;
+                        let r = src_raw[base + rx * 4] as f32 / 255.0;
+                        let g = src_raw[base + gx * 4 + 1] as f32 / 255.0;
+                        let b = src_raw[base + bx * 4 + 2] as f32 / 255.0;
+                        row[o] = ((r + flash * 1.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        row[o + 1] = ((g + flash * 0.32).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        row[o + 2] = ((b + flash * 0.38).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        row[o + 3] = 255;
+                    }
+                });
+        }
+        TransitionKind::DiagonalSlash => {
+            let ea = e as f32;
+            let slope = 0.34_f32;
+            let wf = w.max(1) as f32;
+            let hf = h.max(1) as f32;
+            let beam_half = (wf * 0.005).clamp(3.0, 8.0);
+            dst.par_chunks_exact_mut(stride)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    let base = y * stride;
+                    let line_x = (ea * (1.0 + slope) - slope * (y as f32 / hf)) * wf;
+                    for x in 0..sw {
+                        let o = x * 4;
+                        let dist = x as f32 - line_x;
+                        if dist.abs() < beam_half {
+                            let core = (1.0 - dist.abs() / beam_half).clamp(0.0, 1.0);
+                            row[o] = ((1.0 * core + 0.95 * (1.0 - core)) * 255.0).round() as u8;
+                            row[o + 1] = ((0.88 * core + 0.27 * (1.0 - core)) * 255.0).round() as u8;
+                            row[o + 2] = ((0.90 * core + 0.33 * (1.0 - core)) * 255.0).round() as u8;
+                            row[o + 3] = 255;
+                        } else if dist < 0.0 {
+                            row[o..o + 4].copy_from_slice(&to_raw[base + o..base + o + 4]);
+                        } else {
+                            row[o..o + 4].copy_from_slice(&from_raw[base + o..base + o + 4]);
+                        }
+                    }
+                });
+        }
     }
 
     RgbaImage::from_raw(w, h, dst).expect("transition output buffer matches dimensions")
@@ -557,6 +659,27 @@ fn composite_pixmap_onto(img: &mut RgbaImage, pm: &Pixmap) {
                 d[2] = (s[2] as u32 + (d[2] as u32 * inv + 127) / 255).min(255) as u8;
                 d[3] = 255;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capcut_style_transitions_blend_cleanly() {
+        let a = RgbaImage::from_pixel(128, 72, Rgba([20, 40, 80, 255]));
+        let b = RgbaImage::from_pixel(128, 72, Rgba([200, 160, 60, 255]));
+        for kind in [
+            TransitionKind::FilmBurnLeak,
+            TransitionKind::RgbGlitch,
+            TransitionKind::DiagonalSlash,
+        ] {
+            let mid = blend_transition(&a, &b, kind, 0.5);
+            assert_eq!(mid.dimensions(), (128, 72));
+            assert_ne!(mid.as_raw(), a.as_raw());
+            assert_ne!(mid.as_raw(), b.as_raw());
         }
     }
 }

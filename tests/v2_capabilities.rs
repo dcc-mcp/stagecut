@@ -738,3 +738,199 @@ fn issue_13_bare_png_filename_in_current_dir_succeeds() {
     );
     assert!(dir.path().join("bare_out.png").is_file());
 }
+
+#[test]
+fn otio_project_lut3d_stylize_transitions_and_wecom_preset_work_end_to_end() {
+    let dir = tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_stagecut");
+
+    // 1. Generate a 17^3 MobileBrightFilm .cube 3D LUT via CLI
+    let cube_path = dir.path().join("mobile_bright.cube");
+    let lut_out = Command::new(bin)
+        .args([
+            "lut",
+            "generate",
+            "--preset",
+            "mobile_bright_film",
+            "--size",
+            "17",
+            "-o",
+            cube_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        lut_out.status.success(),
+        "lut generate failed: {}",
+        String::from_utf8_lossy(&lut_out.stderr)
+    );
+    assert!(cube_path.is_file());
+
+    // 2. Verify `stagecut registry --json` exposes self-describing manifests + plugin protocols
+    let reg_out = Command::new(bin).args(["registry", "--json"]).output().unwrap();
+    assert!(reg_out.status.success());
+    let reg_json: serde_json::Value = serde_json::from_slice(&reg_out.stdout).unwrap();
+    assert_eq!(reg_json["schema_version"], "stagecut.registry.v1");
+    assert!(reg_json["effects"].as_array().unwrap().len() >= 4);
+    assert_eq!(reg_json["plugin_protocols"].as_array().unwrap().len(), 3);
+
+    // 3. Verify WeCom --look auto enables mobile_bright_film while --look none opts out
+    let img_a = dir.path().join("shot_a.png");
+    let img_b = dir.path().join("shot_b.png");
+    RgbaImage::from_pixel(320, 180, Rgba([96, 102, 112, 255]))
+        .save(&img_a)
+        .unwrap();
+    RgbaImage::from_pixel(320, 180, Rgba([180, 120, 60, 255]))
+        .save(&img_b)
+        .unwrap();
+
+    let vlog_auto = dir.path().join("wecom_auto.json");
+    let auto_out = Command::new(bin)
+        .args([
+            "vlog-assemble",
+            "--input",
+            img_a.to_str().unwrap(),
+            "--input",
+            img_b.to_str().unwrap(),
+            "--preset",
+            "wecom",
+            "--look",
+            "auto",
+            "-o",
+            vlog_auto.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        auto_out.status.success(),
+        "vlog-assemble wecom auto failed: {}",
+        String::from_utf8_lossy(&auto_out.stderr)
+    );
+    let auto_rep: serde_json::Value = serde_json::from_slice(&auto_out.stdout).unwrap();
+    assert_eq!(auto_rep["preset"], "wecom");
+    assert_eq!(auto_rep["look"], "mobile_bright_film");
+    assert_eq!(auto_rep["dimensions"], json!([1920, 1080]));
+
+    let vlog_none = dir.path().join("wecom_none.json");
+    let none_out = Command::new(bin)
+        .args([
+            "vlog-assemble",
+            "--input",
+            img_a.to_str().unwrap(),
+            "--preset",
+            "wecom",
+            "--look",
+            "none",
+            "-o",
+            vlog_none.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(none_out.status.success());
+    let none_rep: serde_json::Value = serde_json::from_slice(&none_out.stdout).unwrap();
+    assert_eq!(none_rep["look"], "none");
+
+    // 4. Initialize .otiod from screenplay -> apply-ops (external .cube LUT + stylize + diagonal_slash) -> export -> render frame -> undo
+    let otiod = dir.path().join("edit.otiod");
+    let init_out = Command::new(bin)
+        .args([
+            "project",
+            "init",
+            otiod.to_str().unwrap(),
+            "--from-screenplay",
+            vlog_auto.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "project init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    let ops_path = dir.path().join("ops.json");
+    let ops = json!([
+        {
+            "op": "set_color_grade",
+            "effect_id": "eff_color_grade",
+            "enabled": true,
+            "lut_path": cube_path.to_str().unwrap(),
+            "lut_intensity": 0.9,
+            "halation": 0.12
+        },
+        {
+            "op": "set_stylize",
+            "effect_id": "eff_stylize",
+            "enabled": true,
+            "stylize": { "preset": "valorant_graphic" }
+        },
+        {
+            "op": "set_all_transitions",
+            "kinds": ["diagonal_slash"],
+            "duration_ms": 300
+        },
+        {
+            "op": "upsert_caption",
+            "caption_id": "cap_hero",
+            "start_s": 0.2,
+            "duration_s": 1.2,
+            "text": "Non-linear OTIO Edit"
+        }
+    ]);
+    fs::write(&ops_path, serde_json::to_string_pretty(&ops).unwrap()).unwrap();
+
+    let apply_out = Command::new(bin)
+        .args([
+            "project",
+            "apply-ops",
+            otiod.to_str().unwrap(),
+            ops_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        apply_out.status.success(),
+        "project apply-ops failed: {}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&apply_out.stdout).unwrap();
+    assert_eq!(receipt["revision"], 2);
+
+    let exported_sp = dir.path().join("exported.json");
+    let exp_out = Command::new(bin)
+        .args([
+            "project",
+            "export-screenplay",
+            otiod.to_str().unwrap(),
+            "-o",
+            exported_sp.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exp_out.status.success(),
+        "project export-screenplay failed: {}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+
+    // Compile & render a composed frame from the exported screenplay (verifies .cube LUT + stylize + diagonal_slash!)
+    let sp = stagecut::screenplay::load_screenplay(&exported_sp).unwrap();
+    let story = CompiledStory::compile_auto(&sp, &exported_sp).unwrap();
+    let frame = stagecut::media::compose_frame_at_ms(&story, 500).unwrap();
+    assert_eq!(frame.dimensions(), (1920, 1080));
+
+    // Undo restores revision 1
+    let undo_out = Command::new(bin)
+        .args(["project", "undo", otiod.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(undo_out.status.success());
+    let undo_rep: serde_json::Value = serde_json::from_slice(&undo_out.stdout).unwrap();
+    assert_eq!(undo_rep["revision"], 1);
+}

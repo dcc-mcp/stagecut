@@ -1,11 +1,12 @@
 ---
 name: stagecut
 description: >-
-  Record desktop, browser, and DCC-MCP application walkthroughs and render declarative JSON
-  screenplays into shareable MP4 demos, VP9 WebM PR demos, and annotated PNG screenshots with
-  StageCut. Use when creating a PR demo video, recording a DCC-MCP showcase (Maya, Blender,
-  Houdini, 3ds Max, Unreal, Photoshop, Godot), demonstrating a tool or Skill publishing workflow,
-  capturing browser UI flows, or annotating
+  Record desktop, browser, and DCC-MCP application walkthroughs, edit camera vlogs and stylized
+  montages, and render declarative JSON screenplays or editable OpenTimelineIO (.otiod) projects
+  into shareable MP4 videos, VP9 WebM PR demos, and annotated PNG screenshots with StageCut. Use
+  when asked "帮我做个视频" / "剪个视频" / "make a video", creating a PR demo video, travel/friends
+  vlog, stylized reel, DCC-MCP showcase (Maya, Blender, Houdini, 3ds Max, Unreal, Photoshop, Godot),
+  demonstrating a tool or Skill publishing workflow, capturing browser UI flows, or annotating
   before/after screenshots with highlights, redactions, and captions.
 license: MIT-0
 allowed-tools: Bash Read Write Edit
@@ -17,8 +18,8 @@ metadata:
     # x-release-please-start-version
     version: "0.6.0"
     # x-release-please-end
-    search-hint: "stagecut demo video PR demo pull request video DCC showcase screen recording screenplay VP9 WebM screenshot annotate caption highlight redact before after 演示视频 工具演示 Skill 上架 运镜 字幕 PR视频 录屏 标注 截图"
-    tags: "stagecut, demo-video, pr-demo, dcc-showcase, screen-recording, screenplay, screenshot-annotation, vp9, webm, dcc-mcp"
+    search-hint: "stagecut demo video PR demo pull request video DCC showcase screen recording screenplay OTIO otiod LUT 3D LUT stylize wechat wecom VP9 WebM screenshot annotate caption highlight redact before after 帮我做个视频 剪个视频 演示视频 工具演示 企微 微信 运镜 字幕 PR视频 录屏 标注 截图"
+    tags: "stagecut, demo-video, pr-demo, dcc-showcase, vlog, otio, lut3d, stylize, screen-recording, screenplay, screenshot-annotation, vp9, webm, dcc-mcp"
   openclaw:
     emoji: "🎬"
     homepage: https://github.com/dcc-mcp/stagecut/blob/main/plugins/stagecut/skills/stagecut/SKILL.md
@@ -28,13 +29,20 @@ metadata:
 
 Use StageCut (`stagecut`) to turn live desktop/browser/DCC workflows, CLI installs, PR diffs, and multi-clip travel vlogs into compact **H.264 MP4** (16:9 YouTube/chat or 9:16 Douyin/TikTok/Shorts), **VP9 WebM** PR demos, seamless looping **GIFs**, and annotated **PNG** screenshots.
 
-## 0. Context Grounding & Intent Router (Always Run First)
+## 0. Context Grounding, Guided Intake & Intent Router (Always Run First)
 
-1. **Read standing preferences**: run `stagecut profile show --json` to inherit the user's preferred backdrop preset, accent color, language, caption theme/position, and SFX defaults.
+1. **Read standing preferences & registry**: run `stagecut profile show --json` to inherit the user's preferred backdrop preset, accent color, language, caption theme/position, and SFX defaults. Use `stagecut registry --json` to discover built-in 3D LUTs, stylized shaders, transitions, and parameter ranges.
 2. **Ground in project or media context**:
    - **Code / Repo / PR task**: inspect `README.md`, `Cargo.toml` / `pyproject.toml` / `package.json`, `git diff`, and any `icon.svg` / brand assets to extract real install commands, changed behavior, and brand accent colors.
    - **Vlog / Social short task**: inspect the media folder (`stagecut inspect` / image dimensions) and optional `--bgm` audio (`stagecut detect-beats`) before cutting.
-3. **Route user intent to the matching archetype playbook** (load only the matching file):
+3. **Context-Aware Guided Intake (Ask Only When Unclear)**:
+   - **Skip asking and start executing immediately** when the active conversation, PR diff, repository context, or user prompt already makes the target platform, framing, and style clear (or the user says "just build it" / "按你推荐直接做").
+   - **Ask ONE concise, structured intake question** when invoked in a fresh session with vague or missing context (e.g., "帮我做个视频", "剪个视频", "make a video") — bundle the missing items once instead of multi-turn interrogation:
+     1. **Target platform & aspect ratio**: WeChat / WeCom (`wechat` / `wecom`, 16:9 1080p), Douyin / TikTok / Shorts / Xiaohongshu (`douyin` / `tiktok` / `shorts` / `xiaohongshu`, 9:16 1080×1920), YouTube / Bilibili (`youtube` 1080p / `bilibili4k` 4K), or GitHub PR / README (`pr` 1280×720).
+     2. **Content & framing**: full-screen edge-to-edge (recommended for camera vlogs & reels) vs studio desktop backdrop frame (`edit.backdrop`, recommended for software/UI/DCC demos).
+     3. **Visual look & optional mobile LUT**: natural raw colors (`--look none`), mobile-calibrated bright film (`mobile_bright_film` — optional default for `wechat`/`wecom` camera vlogs via `--look auto` to avoid dark phone playback), cinematic film (`natural_cinema`, `alpine_kodak_2383`, `golden_amber`), or stylized painterly/ink (`valorant_graphic`, `arcane_painterly`, `graphic_ink`).
+     4. **Audio, captions & length**: target length (e.g., 15–30 s / 60 s), BGM / TTS narration (`stagecut narrate`), and subtitle language/style.
+4. **Route user intent to the matching archetype playbook** (load only the matching file):
 
 | User Intent / Expression | Archetype Playbook | Recommended Output |
 | --- | --- | --- |
@@ -43,15 +51,27 @@ Use StageCut (`stagecut`) to turn live desktop/browser/DCC workflows, CLI instal
 | PR/MR review evidence ("PR效果/给Reviewer看") | [PR evidence](references/archetypes/pr-evidence.md) | 1280×720 MP4 / VP9 WebM (`DiffCard` + `Compare`) |
 | Step-by-step tool or UI tutorial ("怎么操作/功能演示") | [Tool walkthrough](references/archetypes/tool-walkthrough.md) | 1280×720 MP4 (`auto-camera` + `step`/`arrow` + `insets`) |
 | Before/After visual comparison ("前后对比/优化差异") | [Before/After](references/archetypes/before-after.md) | `Compare` (`wipe_slider` / `side_by_side`) or annotated PNG |
-| Multi-clip travel/life vlog ("出去玩/剪vlog/混剪") | [Vlog montage](references/archetypes/vlog-montage.md) | `vlog-assemble` + `detect-beats` + `ColorGrade` + `VlogStamp` |
-| Douyin, TikTok, Shorts, YouTube cut ("抖音/TikTok/Shorts") | [Social short](references/archetypes/social-short.md) | 9:16 `1080×1920` (`douyin`/`tiktok`/`shorts`) + `BoldPop` captions |
+| Multi-clip travel/friends vlog ("出去玩/剪vlog/发微信/发企微") | [Vlog montage](references/archetypes/vlog-montage.md) | Full-screen `vlog-assemble --preset wechat\|wecom --look auto` + BT.709 `1-1-1` |
+| Stylized graphic/painterly montage ("风格化/瓦罗兰特/漫改/特效混剪") | [Vlog montage](references/archetypes/vlog-montage.md) | `edit.stylize` (`valorant_graphic`/`arcane_painterly`) + `diagonal_slash` / `rgb_glitch` |
+| Douyin, TikTok, Shorts, Xiaohongshu cut ("抖音/小红书/TikTok/Shorts") | [Social short](references/archetypes/social-short.md) | 9:16 `1080×1920` (`douyin`/`xiaohongshu`/`tiktok`/`shorts`) + `BoldPop` captions |
 | Knowledge, science, or architecture explainer ("什么是太阳系/HTTP/TCP/DCC-MCP") | [Knowledge explainer](references/archetypes/knowledge-explainer.md) | **Audio-First**: AI art + Vibe Motion + `Scene::Diagram` + `stagecut narrate` + BGM |
 | Creative poster, AI-image Vibe Motion trailer, or HyperFrames/Remotion/`media-use` hybrid | [Vibe Motion](references/vibe-motion.md) · [Ecosystem interop](references/ecosystem-interop.md) | `vibe` effects (`float_3d`, `beat_pulse`, `kinetic_title`) + custom art |
 | DCC-MCP scene edit, viewport modeling, rigging, shader showcase | [DCC showcase workflow](references/dcc-showcase-workflow.md) | `dccmcp` + scoped DCC-CUA + `stagecut record --window <HWND>` |
 
+### Platform Delivery & Optional Mobile/WeCom LUT Standards
+
+| Delivery Preset | Resolution | Color Tagging | Default `--look auto` (Vlogs) | Framing Default |
+| --- | --- | --- | --- | --- |
+| `wechat` / `wecom` | `1920×1080` | BT.709 `1-1-1` TV | `mobile_bright_film` (optional; `--look none` opts out) | Full-screen (vlogs) / Backdrop (UI demos) |
+| `douyin` / `xiaohongshu` | `1080×1920` (9:16) | BT.709 `1-1-1` TV | `mobile_bright_film` | Full-screen `Cover` or `BlurFill` |
+| `tiktok` / `shorts` | `1080×1920` (9:16) | BT.709 `1-1-1` TV | `natural_cinema` | Full-screen `Cover` or `BlurFill` |
+| `youtube` / `bilibili4k` | `1920×1080` / `3840×2160` | BT.709 `1-1-1` TV | `natural_cinema` | Full-screen or Studio Backdrop |
+| `pr` | `1280×720` | BT.709 `1-1-1` TV | `none` (pixel-accurate UI) | Studio Backdrop (`edit.backdrop`) |
+
 ## Director Brief, Editing Craft & Pacing Rules
 
-- **Style Presets (`stagecut preset list`)**: Choose a coordinated preset (`tech_dark`, `kurzgesagt_cosmos`, `apple_clean`, `cyber_terminal`, `cinematic_vlog`, `douyin_viral`, `vibe_poster`) before authoring JSON. See [Editing Craft](references/editing-craft.md).
+- **Style Presets (`stagecut preset list`)**: Choose a coordinated preset (`tech_dark`, `kurzgesagt_cosmos`, `apple_clean`, `cyber_terminal`, `cinematic_vlog`, `wechat_friends_vlog`, `valorant_stylized`, `douyin_viral`, `vibe_poster`) before authoring JSON. See [Editing Craft](references/editing-craft.md).
+- **Non-Linear Editable Projects (`.otiod`) & 3D LUTs**: For multi-turn iteration without re-recording or rewriting whole JSON files, manage timelines via `stagecut project init / validate / inspect / apply-ops / undo / export-screenplay` (pure-Rust OpenTimelineIO v0.17+). Generate or export standard Iridas `.cube` 3D LUTs via `stagecut lut list` and `stagecut lut generate --preset <preset> -o look.cube`, or reference external `.cube` files via `edit.color.lut_path` + `lut_intensity` + `halation`.
 - **Director Brief (for >15 s or creative requests)**: Before recording or assembling a multi-scene piece, align on a concise beat table: **Target audience, Hook, Beat-by-beat visual & voiceover script, Audio/BGM plan, Output preset** (skip prompting if the user asked for a quick PR cut or said "just build it").
 - **Value-First Hook & Zero Static Dead Frames**: Open on the outcome, visual question, or crisp `TitleCard` — never on blank loading spinners. Never leave any frame visually static for >3.5 s (use zoom, tilt, micro-zoom, Ken Burns, animated diagrams, or typing).
 - **Audio-First Narration & Beat-First Timing**:

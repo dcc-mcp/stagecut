@@ -164,6 +164,9 @@ impl Compositor {
             let frame_seed = (story_ms * story.fps as f64 / 1000.0).round() as u64;
             crate::effects::color::apply_color_grade(&mut content, grade, frame_seed);
         }
+        if let Some(stylize) = &story.stylize {
+            crate::effects::stylize::apply_stylize(&mut content, stylize);
+        }
         focus.apply(&mut content);
         let pixels = self.frame_content_tilted(
             story,

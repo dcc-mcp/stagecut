@@ -611,9 +611,21 @@ impl VideoFormat {
         ff.dict_set(opts, "threads", &threads.to_string())?;
         match self {
             Self::Mp4 => {
-                // Roughly 1.5 Mbps at 720p/30. Keep every submitted frame for timing.
-                let bitrate = (pixels_per_second / 18).clamp(140_000, 6_000_000);
+                // High-clarity offline bitrate (~4.6 Mbps at 720p/30, ~10.4 Mbps at 1080p/30, 16 Mbps at 4K/30)
+                // while keeping realtime capture responsive.
+                let bitrate = match profile {
+                    EncodeProfile::Offline => (pixels_per_second / 6).clamp(240_000, 16_000_000),
+                    EncodeProfile::Realtime => (pixels_per_second / 14).clamp(180_000, 8_000_000),
+                };
                 unsafe { codec_ctx_set_bit_rate(video_ctx, bitrate) };
+                // Explicitly tag standard Rec.709 (1-1-1) + MPEG TV range so iOS, Android,
+                // WeChat, and WeCom players decode sRGB/BT.709 consistently without dark shifts.
+                unsafe {
+                    let _ = (ff.av_opt_set_int)(video_ctx, c"color_primaries".as_ptr(), 1, 0);
+                    let _ = (ff.av_opt_set_int)(video_ctx, c"color_trc".as_ptr(), 1, 0);
+                    let _ = (ff.av_opt_set_int)(video_ctx, c"colorspace".as_ptr(), 1, 0);
+                    let _ = (ff.av_opt_set_int)(video_ctx, c"color_range".as_ptr(), 1, 0);
+                }
                 ff.dict_set(opts, "g", &(i64::from(fps) * 2).to_string())?;
                 ff.dict_set(opts, "profile", "main")?;
             }
@@ -1776,6 +1788,7 @@ fn render_single_scene_canvas(
             fit_mode,
             ken_burns,
             color,
+            stylize,
             vibe,
             ..
         } => {
@@ -1789,9 +1802,12 @@ fn render_single_scene_canvas(
             );
             let src = ctx.video_frame_at(source_path, src_ms)?;
             let mut canvas = reframe_to_canvas(&src, w, h, *fit_mode, ken_burns.as_ref(), progress);
-            if let Some(grade) = color.or(story.color) {
+            if let Some(grade) = color.as_ref().or(story.color.as_ref()) {
                 let seed = ((scene.story_start_ms + local_ms) * story.fps as f64 / 1000.0).round() as u64;
-                crate::effects::color::apply_color_grade(&mut canvas, &grade, seed);
+                crate::effects::color::apply_color_grade(&mut canvas, grade, seed);
+            }
+            if let Some(st) = stylize.as_ref().or(story.stylize.as_ref()) {
+                crate::effects::stylize::apply_stylize(&mut canvas, st);
             }
             if let Some(vb) = vibe {
                 canvas = crate::vibe::apply_vibe_motion(
@@ -1811,13 +1827,17 @@ fn render_single_scene_canvas(
             fit_mode,
             ken_burns,
             color,
+            stylize,
             vibe,
         } => {
             let src = ctx.load_image(path)?.clone();
             let mut canvas = reframe_to_canvas(&src, w, h, *fit_mode, ken_burns.as_ref(), progress);
-            if let Some(grade) = color.or(story.color) {
+            if let Some(grade) = color.as_ref().or(story.color.as_ref()) {
                 let seed = ((scene.story_start_ms + local_ms) * story.fps as f64 / 1000.0).round() as u64;
-                crate::effects::color::apply_color_grade(&mut canvas, &grade, seed);
+                crate::effects::color::apply_color_grade(&mut canvas, grade, seed);
+            }
+            if let Some(st) = stylize.as_ref().or(story.stylize.as_ref()) {
+                crate::effects::stylize::apply_stylize(&mut canvas, st);
             }
             if let Some(vb) = vibe {
                 canvas = crate::vibe::apply_vibe_motion(

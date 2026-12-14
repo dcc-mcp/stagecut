@@ -32,6 +32,7 @@ pub struct VlogAssembleOptions {
 pub struct VlogAssembleReport {
     pub output: String,
     pub preset: RenderPreset,
+    pub look: ColorPreset,
     pub dimensions: [u32; 2],
     pub scenes: usize,
     pub total_duration_ms: i64,
@@ -116,9 +117,9 @@ pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
 
     let transition_cycle = [
         TransitionKind::Crossfade,
+        TransitionKind::FilmBurnLeak,
         TransitionKind::WhipPan,
         TransitionKind::ZoomThrough,
-        TransitionKind::SlideLeft,
     ];
 
     let kb_cycle = [
@@ -154,6 +155,7 @@ pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
                 fit_mode,
                 ken_burns: Some(kb_cycle[idx % kb_cycle.len()]),
                 color: None,
+                stylize: None,
                 transition_in,
                 voiceover: None,
                 vibe: None,
@@ -190,6 +192,7 @@ pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
                 fit_mode,
                 ken_burns: None,
                 color: None,
+                stylize: None,
                 audio_gain: if opts.bgm.is_some() { 0.35 } else { 1.0 },
                 transition_in,
                 voiceover: None,
@@ -224,10 +227,14 @@ pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
     });
 
     let color = if opts.look != ColorPreset::None {
+        let (vig, grain) = match opts.look {
+            ColorPreset::MobileBrightFilm | ColorPreset::NaturalCinema => (0.06, 0.04),
+            _ => (0.14, 0.08),
+        };
         Some(ColorGrade {
             preset: opts.look,
-            vignette: 0.14,
-            grain: 0.08,
+            vignette: vig,
+            grain,
             ..ColorGrade::default()
         })
     } else {
@@ -269,6 +276,7 @@ pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
             clip_transitions: Vec::new(),
             camera_auto: None,
             color,
+            stylize: None,
             cards,
             sound: Some(SoundConfig {
                 sfx: Some(SfxConfig {
@@ -300,6 +308,7 @@ pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
     Ok(VlogAssembleReport {
         output: opts.output.to_string_lossy().into_owned(),
         preset: opts.preset,
+        look: opts.look,
         dimensions: [out_w, out_h],
         scenes: screenplay.edit.scenes.len(),
         total_duration_ms: cur_story_ms,
