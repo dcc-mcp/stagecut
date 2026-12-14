@@ -428,6 +428,7 @@ enum PolicyAction {
 
 #[derive(Serialize)]
 struct DoctorReport {
+    capture_environment: stagecut::record::CaptureEnvironment,
     ffmpeg_configuration: String,
     ffmpeg_license: String,
     scaling_backend: &'static str,
@@ -512,6 +513,7 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
         Command::Doctor => {
             let ff = Ffmpeg::get()?;
             let report = DoctorReport {
+                capture_environment: stagecut::record::detect_capture_environment(),
                 ffmpeg_configuration: ff.configuration(),
                 ffmpeg_license: ff.license(),
                 scaling_backend: "cpu",

@@ -3,7 +3,8 @@
 //! Uses DPI-aware Win32 enumeration (`EnumDisplayMonitors`, `EnumWindows`,
 //! `DwmGetWindowAttribute(DWMWA_CLOAKED)`, `GetClientRect`, `ClientToScreen`)
 //! using canonical source IDs (`"0"`, `"1"`, ... for screens; decimal
-//! `HWND` for windows) with Windows Graphics Capture for HWNDs and GDI for monitors.
+//! `HWND` for windows) with Windows Graphics Capture for both HWNDs and
+//! per-monitor displays, falling back to cached GDI when WGC is unavailable.
 
 mod window;
 
@@ -18,8 +19,9 @@ use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
     EnumDisplayMonitors, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS, HDC, HMONITOR, SRCCOPY,
+    BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, SRCCOPY,
 };
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -37,34 +39,72 @@ fn enable_dpi_awareness() {
     }
 }
 
+/// RAII guard enabling 1 ms Windows timer resolution during live capture so
+/// `thread::sleep` / `recv_timeout` do not overshoot by the default 15.6 ms
+/// timer quantum at 30–60 fps.
+pub(super) struct HighResTimerGuard {
+    active: bool,
+}
+
+impl HighResTimerGuard {
+    pub fn acquire() -> Self {
+        let active = unsafe { timeBeginPeriod(1) == 0 };
+        Self { active }
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+fn enumerate_monitors() -> Vec<(HMONITOR, RECT)> {
+    enable_dpi_awareness();
+    let mut monitors: Vec<(HMONITOR, RECT)> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(monitor_enum_proc),
+            LPARAM(&mut monitors as *mut Vec<(HMONITOR, RECT)> as isize),
+        );
+    }
+    monitors
+}
+
+fn find_monitor_handle(source: &Source) -> Option<HMONITOR> {
+    let idx: usize = source.id.parse().ok()?;
+    let monitors = enumerate_monitors();
+    monitors
+        .into_iter()
+        .filter(|(_, r)| (r.right - r.left) > 0 && (r.bottom - r.top) > 0)
+        .nth(idx)
+        .map(|(hmon, _)| hmon)
+}
+
 pub fn list_sources() -> Result<Listing> {
     enable_dpi_awareness();
     let mut sources: Vec<Source> = Vec::new();
 
     // 1. Enumerate physical monitors in desktop order.
-    unsafe {
-        let mut rects: Vec<RECT> = Vec::new();
-        let _ = EnumDisplayMonitors(
-            None,
-            None,
-            Some(monitor_enum_proc),
-            LPARAM(&mut rects as *mut Vec<RECT> as isize),
-        );
-
-        for (idx, r) in rects.into_iter().enumerate() {
-            let w = (r.right - r.left).max(0) as u32;
-            let h = (r.bottom - r.top).max(0) as u32;
-            if w > 0 && h > 0 {
-                sources.push(Source {
-                    id: idx.to_string(),
-                    kind: SourceKind::Screen,
-                    name: format!("Display {idx}"),
-                    x: r.left,
-                    y: r.top,
-                    width: w,
-                    height: h,
-                });
-            }
+    for (idx, (_, r)) in enumerate_monitors().into_iter().enumerate() {
+        let w = (r.right - r.left).max(0) as u32;
+        let h = (r.bottom - r.top).max(0) as u32;
+        if w > 0 && h > 0 {
+            sources.push(Source {
+                id: idx.to_string(),
+                kind: SourceKind::Screen,
+                name: format!("Display {idx}"),
+                x: r.left,
+                y: r.top,
+                width: w,
+                height: h,
+            });
         }
     }
 
@@ -88,18 +128,19 @@ pub fn list_sources() -> Result<Listing> {
         backend: "windows".to_string(),
         sources,
         status: status.to_string(),
+        environment: Some(super::environment::detect_capture_environment()),
     })
 }
 
 unsafe extern "system" fn monitor_enum_proc(
-    _hmon: HMONITOR,
+    hmon: HMONITOR,
     _hdc: HDC,
     rect: *mut RECT,
     lparam: LPARAM,
 ) -> BOOL {
     if !rect.is_null() {
-        let list = &mut *(lparam.0 as *mut Vec<RECT>);
-        list.push(*rect);
+        let list = &mut *(lparam.0 as *mut Vec<(HMONITOR, RECT)>);
+        list.push((hmon, *rect));
     }
     BOOL(1)
 }
@@ -270,91 +311,6 @@ impl WindowOwner {
     }
 }
 
-fn capture_desktop_region(x: i32, y: i32, w: u32, h: u32, cursor: CursorMode) -> Result<RgbaImage> {
-    enable_dpi_awareness();
-    if w == 0 || h == 0 {
-        bail!("Invalid capture region dimensions");
-    }
-
-    unsafe {
-        let screen_dc = GetDC(None);
-        if screen_dc.is_invalid() {
-            bail!("Failed to acquire desktop device context");
-        }
-
-        let mem_dc = CreateCompatibleDC(Some(screen_dc));
-        if mem_dc.is_invalid() {
-            ReleaseDC(None, screen_dc);
-            bail!("Failed to create compatible device context");
-        }
-
-        let bitmap = CreateCompatibleBitmap(screen_dc, w as i32, h as i32);
-        if bitmap.is_invalid() {
-            let _ = DeleteDC(mem_dc);
-            ReleaseDC(None, screen_dc);
-            bail!("Failed to create capture bitmap");
-        }
-
-        let prev_obj = SelectObject(mem_dc, bitmap.into());
-        let blt_res = BitBlt(
-            mem_dc,
-            0,
-            0,
-            w as i32,
-            h as i32,
-            Some(screen_dc),
-            x,
-            y,
-            SRCCOPY,
-        );
-
-        if blt_res.is_ok() && cursor == CursorMode::Visible {
-            draw_host_cursor(mem_dc, x, y);
-        }
-
-        let mut bmi = BITMAPINFO::default();
-        bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        bmi.bmiHeader.biWidth = w as i32;
-        // Negative height requests a top-down DIB.
-        bmi.bmiHeader.biHeight = -(h as i32);
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB.0;
-
-        let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
-        SelectObject(mem_dc, prev_obj);
-        let lines = if blt_res.is_ok() {
-            GetDIBits(
-                mem_dc,
-                bitmap,
-                0,
-                h,
-                Some(bgra.as_mut_ptr() as *mut c_void),
-                &mut bmi,
-                DIB_RGB_COLORS,
-            )
-        } else {
-            0
-        };
-
-        let _ = DeleteObject(bitmap.into());
-        let _ = DeleteDC(mem_dc);
-        ReleaseDC(None, screen_dc);
-
-        if blt_res.is_err() || lines != h as i32 {
-            bail!("Failed to capture desktop region pixels");
-        }
-
-        // Convert BGRA (opaque desktop pixels) -> RGBA.
-        for px in bgra.chunks_exact_mut(4) {
-            px.swap(0, 2);
-            px[3] = 255;
-        }
-
-        RgbaImage::from_raw(w, h, bgra).ok_or_else(|| anyhow!("Construct captured RGBA image"))
-    }
-}
-
 unsafe fn draw_host_cursor(mem_dc: HDC, region_x: i32, region_y: i32) {
     let mut ci = CURSORINFO {
         cbSize: size_of::<CURSORINFO>() as u32,
@@ -390,17 +346,151 @@ unsafe fn draw_host_cursor(mem_dc: HDC, region_x: i32, region_y: i32) {
     );
 }
 
+struct CachedGdiResources {
+    screen_dc: HDC,
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    prev_obj: HGDIOBJ,
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+}
+
+impl CachedGdiResources {
+    fn create(w: u32, h: u32) -> Result<Self> {
+        if w == 0 || h == 0 {
+            bail!("Invalid capture region dimensions");
+        }
+        unsafe {
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                bail!("Failed to acquire desktop device context");
+            }
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            if mem_dc.is_invalid() {
+                ReleaseDC(None, screen_dc);
+                bail!("Failed to create compatible device context");
+            }
+            let bitmap = CreateCompatibleBitmap(screen_dc, w as i32, h as i32);
+            if bitmap.is_invalid() {
+                let _ = DeleteDC(mem_dc);
+                ReleaseDC(None, screen_dc);
+                bail!("Failed to create capture bitmap");
+            }
+            let prev_obj = SelectObject(mem_dc, bitmap.into());
+            Ok(Self {
+                screen_dc,
+                mem_dc,
+                bitmap,
+                prev_obj,
+                width: w,
+                height: h,
+                bgra: vec![0u8; (w as usize) * (h as usize) * 4],
+            })
+        }
+    }
+
+    fn capture(&mut self, x: i32, y: i32, cursor: CursorMode) -> Result<RgbaImage> {
+        enable_dpi_awareness();
+        unsafe {
+            let blt_res = BitBlt(
+                self.mem_dc,
+                0,
+                0,
+                self.width as i32,
+                self.height as i32,
+                Some(self.screen_dc),
+                x,
+                y,
+                SRCCOPY,
+            );
+            if blt_res.is_ok() && cursor == CursorMode::Visible {
+                draw_host_cursor(self.mem_dc, x, y);
+            }
+
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = self.width as i32;
+            bmi.bmiHeader.biHeight = -(self.height as i32);
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB.0;
+
+            // Deselect bitmap temporarily as required by GetDIBits documentation.
+            SelectObject(self.mem_dc, self.prev_obj);
+            let lines = if blt_res.is_ok() {
+                GetDIBits(
+                    self.mem_dc,
+                    self.bitmap,
+                    0,
+                    self.height,
+                    Some(self.bgra.as_mut_ptr() as *mut c_void),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                )
+            } else {
+                0
+            };
+            self.prev_obj = SelectObject(self.mem_dc, self.bitmap.into());
+
+            if blt_res.is_err() || lines != self.height as i32 {
+                bail!("Failed to capture desktop region pixels");
+            }
+
+            let mut rgba = vec![0u8; self.bgra.len()];
+            for (s, d) in self
+                .bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(rgba.as_chunks_mut::<4>().0)
+            {
+                d.copy_from_slice(&[s[2], s[1], s[0], 255]);
+            }
+            RgbaImage::from_raw(self.width, self.height, rgba)
+                .ok_or_else(|| anyhow!("Construct captured RGBA image"))
+        }
+    }
+}
+
+impl Drop for CachedGdiResources {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.mem_dc, self.prev_obj);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.mem_dc);
+            ReleaseDC(None, self.screen_dc);
+        }
+    }
+}
+
 struct MonitorCapture {
     source: Source,
     cursor: CursorMode,
+    gdi: Option<CachedGdiResources>,
 }
 
 impl PlatformCaptureSession for MonitorCapture {
+    fn capture_mode(&self) -> &'static str {
+        "gdi-cached"
+    }
+
     fn next_frame(&mut self) -> Result<CapturedFrame> {
         let Some((x, y, w, h)) = current_source_rect(&self.source)? else {
             return Ok(CapturedFrame::SourceEnded);
         };
-        let img = capture_desktop_region(x, y, w, h, self.cursor)?;
+        let needs_alloc = self
+            .gdi
+            .as_ref()
+            .is_none_or(|g| g.width != w || g.height != h);
+        if needs_alloc {
+            self.gdi = Some(CachedGdiResources::create(w, h)?);
+        }
+        let img = self
+            .gdi
+            .as_mut()
+            .expect("GDI cache initialized")
+            .capture(x, y, self.cursor)?;
         Ok(CapturedFrame::Image(img))
     }
 }
@@ -410,8 +500,21 @@ pub fn start_session(
     cursor: CursorMode,
 ) -> Result<Box<dyn PlatformCaptureSession>> {
     match source.kind {
-        SourceKind::Screen => Ok(Box::new(MonitorCapture { source, cursor })),
-        SourceKind::Window => Ok(Box::new(window::WindowCapture::open(source, cursor)?)),
+        SourceKind::Screen => {
+            // Prefer per-monitor WGC (`CreateForMonitor`) to isolate multi-screen
+            // refresh rates and DPI scaling; gracefully fall back to cached GDI.
+            if let Some(hmon) = find_monitor_handle(&source) {
+                if let Ok(wgc) = window::WgcCapture::open_monitor(source.clone(), hmon, cursor) {
+                    return Ok(Box::new(wgc));
+                }
+            }
+            Ok(Box::new(MonitorCapture {
+                source,
+                cursor,
+                gdi: None,
+            }))
+        }
+        SourceKind::Window => Ok(Box::new(window::WgcCapture::open_window(source, cursor)?)),
     }
 }
 

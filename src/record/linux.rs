@@ -23,6 +23,7 @@ pub fn list_sources() -> Result<Listing> {
             backend: "x11".to_string(),
             sources: Vec::new(),
             status: "wayland_unsupported".to_string(),
+            environment: Some(super::environment::detect_capture_environment()),
         });
     }
 
@@ -36,6 +37,7 @@ pub fn list_sources() -> Result<Listing> {
                 "display_unavailable"
             }
             .to_string(),
+            environment: Some(super::environment::detect_capture_environment()),
         });
     };
 
@@ -109,6 +111,7 @@ pub fn list_sources() -> Result<Listing> {
         backend: "x11".to_string(),
         sources,
         status: "available".to_string(),
+        environment: Some(super::environment::detect_capture_environment()),
     })
 }
 
@@ -197,6 +200,10 @@ struct X11Session {
 }
 
 impl PlatformCaptureSession for X11Session {
+    fn capture_mode(&self) -> &'static str {
+        "x11"
+    }
+
     fn next_frame(&mut self) -> Result<CapturedFrame> {
         match capture_frame(&self.source, self.cursor) {
             Ok(img) => Ok(CapturedFrame::Image(img)),
