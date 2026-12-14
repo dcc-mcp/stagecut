@@ -420,7 +420,11 @@ pub fn extract_filtered_audio_f32(
             bail!("Audio track contains no decoded frames");
         }
         if !has_overlap {
-            bail!("Audio track has no samples within the selected edit");
+            // The asset decoded frames but none overlap the selected window: a valid
+            // silent tail (e.g. a short slice after the narration/clip ended). Render the
+            // window as silence. Missing/corrupt assets still fail above or in open().
+            let silent = vec![0.0f32; expected_len as usize];
+            return Ok((silent, channels));
         }
 
         // Signal EOF to filter graph and drain remaining filtered samples.

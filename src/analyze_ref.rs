@@ -895,7 +895,12 @@ pub fn analyze_reference_with_options(opts: &AnalyzeRefOptions) -> Result<Refere
     }
 
     let analyzer = analyzer.ok_or_else(|| anyhow!("No video frames found in selected range"))?;
-    let effective_dur = if section_download || requested_span.is_some() {
+    let effective_dur = if section_download
+        || requested_span.is_some()
+        || opts.start_ms.is_some()
+    {
+        // A start-only window on a full-source file must report the selected tail
+        // duration, not the whole source, so the generated template shot length is right.
         (last_pts_ms - slice_start).max(1.0)
     } else {
         info.duration_ms
@@ -950,12 +955,7 @@ pub fn analyze_reference_with_options(opts: &AnalyzeRefOptions) -> Result<Refere
                 tpl_path.display()
             );
         }
-        let stem = Path::new(&redact_reference_source(&opts.source))
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("reference")
-            .to_ascii_lowercase()
-            .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+        let stem = template_id_stem(tpl_path, &opts.source);
         let tpl = build_reference_template(&analysis, &format!("ref_{stem}"));
         if let Some(parent) = tpl_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
@@ -1214,6 +1214,28 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration, label: &str) -> Result<
     #[cfg(windows)]
     let job = new_kill_on_close_job();
 
+    // On Unix the child lives in its own process group, so a terminal Ctrl-C (which
+    // targets the foreground group) would not reach it. Install a handler that forwards
+    // cancellation to that group before this CLI exits, otherwise a stalled downloader
+    // would be orphaned when the worker enforcing the deadline goes away. The pgid is
+    // published only after spawn; before that the handler has nothing to signal.
+    #[cfg(unix)]
+    let child_pgid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    #[cfg(unix)]
+    let handler_installed = {
+        let pgid = child_pgid.clone();
+        ctrlc::set_handler(move || {
+            let g = pgid.load(std::sync::atomic::Ordering::SeqCst);
+            if g > 0 {
+                // kill(2) is async-signal-safe; signal the whole isolated group.
+                unsafe {
+                    libc::kill(-(g as libc::pid_t), libc::SIGTERM);
+                }
+            }
+        })
+        .is_ok()
+    };
+
     let child = cmd.spawn().with_context(|| format!("Invoke {label}"))?;
     let pid = child.id();
 
@@ -1221,6 +1243,9 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration, label: &str) -> Result<
     if let Some(ref j) = job {
         assign_to_job(j, pid);
     }
+
+    #[cfg(unix)]
+    child_pgid.store(pid, std::sync::atomic::Ordering::SeqCst);
 
     let guard = std::sync::Arc::new(std::sync::Mutex::new(ChildGuard {
         active: true,
@@ -1242,7 +1267,7 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration, label: &str) -> Result<
         let _ = out_tx.send(result);
     });
 
-    match out_rx.recv_timeout(timeout) {
+    let outcome = match out_rx.recv_timeout(timeout) {
         Ok(result) => result.with_context(|| format!("Wait for {label}")),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             if let Ok(mut g) = guard_for_kill.lock() {
@@ -1259,7 +1284,14 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration, label: &str) -> Result<
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             bail!("{label} worker exited unexpectedly")
         }
+    };
+    // Disable the forwarded Ctrl-C handler now that the child is gone, so a later
+    // signal in this process cannot target a recycled group id.
+    #[cfg(unix)]
+    if handler_installed {
+        child_pgid.store(0, std::sync::atomic::Ordering::SeqCst);
     }
+    outcome
 }
 
 /// Terminate a timed-out child and all of its descendants.
@@ -1335,6 +1367,20 @@ fn analysis_window(
     } else {
         (requested_start, span)
     }
+}
+
+/// Derive a safe, non-secret, distinct template id stem. The output file name is preferred:
+/// different watch URLs share the same redacted path (`/watch`) and would otherwise collide
+/// in the library. Fall back to the redacted source only when no output name is available.
+fn template_id_stem(out_path: &Path, source: &str) -> String {
+    let from_path = out_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let redacted = redact_reference_source(source);
+    let id_source = from_path.as_deref().unwrap_or(redacted.as_str());
+    id_source.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
 }
 
 fn fetch_via_user_ytdlp(
@@ -1650,6 +1696,20 @@ mod tests {
             (30_000.0, Some(10_000.0))
         );
         assert_eq!(analysis_window(None, None, false), (0.0, None));
+    }
+
+    #[test]
+    fn template_ids_stay_distinct_after_url_redaction() {
+        // Two different watch URLs both redact to ".../watch"; the caller-chosen output
+        // file name keeps their library ids distinct without restoring the token query.
+        let url_a = "https://www.youtube.com/watch?v=secret-token-a";
+        let url_b = "https://www.youtube.com/watch?v=secret-token-b";
+        let a = template_id_stem(Path::new("out/hero_launch.json"), url_a);
+        let b = template_id_stem(Path::new("out/villain_launch.json"), url_b);
+        assert_ne!(a, b);
+        assert_eq!(a, "hero_launch");
+        assert_eq!(b, "villain_launch");
+        assert!(!a.contains("secret"), "id must not leak query data");
     }
 
     #[test]

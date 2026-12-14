@@ -122,10 +122,12 @@ pub(crate) fn mix_soundscape(
         // stay aligned when only a slice is rendered.
         let window_start_frames = window.start.max(0) as usize;
         for f in 0..total_frames {
-            if !bgm.loop_audio && f >= bgm_frames {
+            let story_f = window_start_frames + f;
+            // A non-looping track stops at its end in story time, not at the local frame
+            // index: a slice starting past the track end must render no BGM.
+            if !bgm.loop_audio && story_f >= bgm_frames {
                 break;
             }
-            let story_f = window_start_frames + f;
             let (mut l, mut r) = sample_bgm(story_f);
             // Equal-power 300ms crossfade at loop boundaries so BGM loops without clicks.
             if bgm.loop_audio && xfade_frames > 32 && story_f >= bgm_frames {
@@ -373,11 +375,17 @@ pub fn render_whoosh_sfx(duration_ms: u32) -> Vec<f32> {
 }
 
 fn mix_at_ms(dst: &mut [f32], fx: &[f32], at_ms: f64, gain: f32) {
-    let start_frame = ((at_ms / 1000.0) * SR as f64).round().max(0.0) as usize;
+    // `at_ms` is relative to the rendered window and may be negative for an effect that
+    // started before the slice. Intersect the effect's signed interval with the window:
+    // skip effects that ended before it, and skip the already-elapsed samples for a
+    // partially overlapping effect instead of clamping the offset to zero.
+    let start_frame = ((at_ms / 1000.0) * SR as f64).round() as i64;
     let total_frames = dst.len() / 2;
     let fx_frames = fx.len() / 2;
-    for i in 0..fx_frames {
-        let f = start_frame + i;
+    let skip = start_frame.max(0);
+    let begin = (-start_frame).max(0) as usize; // elapsed fx frames before the window
+    for i in begin..fx_frames {
+        let f = skip as usize + (i - begin);
         if f >= total_frames {
             break;
         }
@@ -405,5 +413,36 @@ fn resolve_path(root: &Path, p: &Path) -> std::path::PathBuf {
         p.to_path_buf()
     } else {
         root.join(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mix_at_ms;
+
+    #[test]
+    fn expired_effect_is_not_placed_at_slice_start() {
+        // A click authored at 1000 ms in a slice starting at 10000 ms lands at
+        // -9000 ms: it ended before the slice and must not play at frame zero.
+        let mut dst = vec![0.0f32; 480 * 2]; // 10 ms window
+        let fx = vec![1.0f32; 480 * 2]; // 10 ms effect
+        mix_at_ms(&mut dst, &fx, -9000.0, 1.0);
+        assert!(dst.iter().all(|&s| s == 0.0), "expired effect must be skipped");
+    }
+
+    #[test]
+    fn partially_overlapping_effect_skips_elapsed_samples() {
+        // A 5 ms effect starting 2.5 ms before a 10 ms window contributes only its
+        // trailing 2.5 ms; the elapsed half must not be re-played at frame zero.
+        let mut dst = vec![0.0f32; 480 * 2]; // 10 ms window (480 frames)
+        let fx = vec![1.0f32; 240 * 2]; // 5 ms effect (240 frames)
+        mix_at_ms(&mut dst, &fx, -2.5, 1.0);
+        // Only the first 120 frames (effect frames 120..240) should be audible.
+        for f in 0..120 {
+            assert_eq!(dst[f * 2], 1.0, "overlapping effect tail missing at frame {f}");
+        }
+        for f in 120..480 {
+            assert_eq!(dst[f * 2], 0.0, "elapsed samples leaked at frame {f}");
+        }
     }
 }
