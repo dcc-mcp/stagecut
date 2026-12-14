@@ -111,7 +111,7 @@ Set `edit.style.cursor_style` to `arrow` (default), `hand`, or `auto` to switch 
 ]
 ```
 
-Omit `duration_ms` for a tap. Held intervals use recording time and follow trims and playback speed. On Windows, `stagecut record --window WINDOW_ID --show-keys --duration-ms 10000 -o ./raw.mp4` samples W/A/S/D, arrows, Space and Ctrl+F during capture. Copy the resulting sidecar's `recording` object into the screenplay. Sampling runs independently of encoding at about 8 ms intervals. Very short taps or scheduling delays may still cause missed presses. The option is off by default. Enable it only during an intended demonstration and stop before entering private text. The video continues in the background. Key sampling pauses whenever the target loses focus and ends any active holds. Keys already down when focus returns are ignored until released and pressed again.
+Omit `duration_ms` for a tap. Held intervals use recording time and follow trims and playback speed. On Windows, `stagecut record --window WINDOW_ID --show-pointer --show-keys --duration-ms 10000 -o ./raw.mp4` samples pointer moves/clicks/double-clicks/drags in window client pixels (~12 ms cadence) alongside W/A/S/D, arrows, Space and Ctrl+F (~8 ms cadence) during capture. Copy the resulting sidecar's `recording` object into the screenplay. Both options are off by default. Enable them only during an intended demonstration and stop before entering private text. The video continues in the background. Both key and pointer sampling pause whenever the target loses focus and end/cancel active holds; keys or mouse buttons already down when focus returns are ignored until released and pressed again.
 
 ## Redactions and local filters
 
@@ -135,7 +135,7 @@ For `stagecut annotate`, the same `redactions` array accepts plain rectangles fo
   - `caption_position`: `"bottom"` (default), `"top"`, or `"auto"` (lifts above bottom spotlights/insets on 16:9 and clears the bottom 22% Douyin/TikTok UI zone on 9:16).
   - `caption_theme`: `"dark"`, `"light"`, or `"auto"` (samples local luma behind the pill).
   - `caption_style`: `"pill"` (default), `"karaoke"` (progressive token highlight), or `"bold_pop"` (high-contrast centered outlined captions for 9:16 social shorts).
-  - `caption_scale` (`0.6..=1.8`), `font_path` (custom TTF/OTF prepended to embedded DejaVu Sans + system CJK fallback).
+  - `caption_scale` (`0.6..=1.8`), `font_path` (custom TTF/OTF prepended to embedded DejaVu Sans + system CJK fallback). Explicit `\n` breaks in `Caption.text` are preserved for bilingual stacked captions (e.g. `"打开插件面板\nOpen the plugin panel"`).
 - **2.5D Perspective Tilt & Motion Blur**:
   - `Camera` keyframes accept `tilt_x`, `tilt_y` (`-15..=15` degrees) and `perspective` (`300..=10000` px).
   - `edit.style.motion_blur` (`0.0..=1.0`) enables velocity-driven cursor trail and camera pan/zoom blur.

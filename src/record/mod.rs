@@ -75,6 +75,7 @@ pub struct RecordRequest {
     pub window: Option<String>,
     pub system_audio: bool,
     pub show_keys: bool,
+    pub show_pointer: bool,
     pub output: Option<PathBuf>,
     pub fps: Option<u32>,
     pub duration_ms: Option<u64>,
@@ -224,6 +225,9 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
     if req.show_keys && (!cfg!(windows) || req.window.is_none()) {
         bail!("--show-keys requires a Windows --window target");
     }
+    if req.show_pointer && (!cfg!(windows) || req.window.is_none()) {
+        bail!("--show-pointer requires a Windows --window target");
+    }
     if req.list {
         let listing = list_sources(req.request_permission)?;
         return Ok(serde_json::to_value(listing)?);
@@ -282,8 +286,7 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
     let env_report = detect_capture_environment();
 
     #[cfg(windows)]
-    let key_owner = req
-        .show_keys
+    let window_owner = (req.show_keys || req.show_pointer)
         .then(|| windows::WindowOwner::bind(&source))
         .transpose()?;
 
@@ -458,7 +461,18 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
     let mut last_frame = crop_to_even(first_img, enc_w, enc_h);
     let rec_start = Instant::now();
     #[cfg(windows)]
-    let keys = key_owner.map(|owner| windows::KeySampler::start(owner, rec_start));
+    let keys = req
+        .show_keys
+        .then(|| window_owner.map(|owner| windows::KeySampler::start(owner, rec_start)))
+        .flatten();
+    #[cfg(windows)]
+    let pointer = req
+        .show_pointer
+        .then(|| {
+            window_owner
+                .map(|owner| windows::PointerSampler::start(owner, rec_start, enc_w, enc_h))
+        })
+        .flatten();
 
     let mut points = vec![0i64];
     encoder.encode_rgba(&last_frame, 0)?;
@@ -562,10 +576,17 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
         .elapsed()
         .min(max_duration.unwrap_or(Duration::MAX));
     #[cfg(windows)]
-    let events = keys
-        .map(|k| k.finish(elapsed))
-        .transpose()?
-        .unwrap_or_default();
+    let events = {
+        let mut combined = keys
+            .map(|k| k.finish(elapsed))
+            .transpose()?
+            .unwrap_or_default();
+        if let Some(p) = pointer {
+            combined.extend(p.finish(elapsed)?);
+        }
+        combined.sort_by_key(|e| e["source_ms"].as_u64().unwrap_or(0));
+        combined
+    };
     #[cfg(not(windows))]
     let events = Vec::new();
 
@@ -609,8 +630,7 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
 
     let report = RecordReport {
         recording: RecordRecordingMeta {
-            platform: req
-                .show_keys
+            platform: (req.show_keys || req.show_pointer)
                 .then_some(crate::screenplay::Platform::Windows),
             path: rel_name,
             dimensions: Dimensions {
