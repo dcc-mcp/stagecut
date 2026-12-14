@@ -11,7 +11,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use tempfile::NamedTempFile;
 
-use super::audio::{extract_filtered_audio_f32, pcm_buffer, AUDIO_SAMPLE_RATE};
+use super::audio::{extract_filtered_audio_f32, pcm_buffer, AudioWindow, AUDIO_SAMPLE_RATE};
 
 const SAMPLES_PER_MS: i64 = AUDIO_SAMPLE_RATE as i64 / 1000;
 
@@ -169,37 +169,41 @@ impl Narration {
         self.source_audio_gain
     }
 
-    pub(crate) fn extract_voice_only_pcm(&self, story_samples: i64) -> Result<Option<Vec<f32>>> {
-        if !self.cues.iter().any(|cue| cue.audio.is_some()) {
+    /// True when at least one cue carries audible narration audio.
+    pub(crate) fn has_audio_cues(&self) -> bool {
+        self.cues.iter().any(|cue| cue.audio.is_some())
+    }
+
+    pub(crate) fn extract_voice_only_pcm(&self, window: AudioWindow) -> Result<Option<Vec<f32>>> {
+        if !self.has_audio_cues() {
             return Ok(None);
         }
-        let (mut voice_pcm, len) = pcm_buffer(story_samples, 2)?;
+        let (mut voice_pcm, len) = pcm_buffer(window.len, 2)?;
         voice_pcm.resize(len, 0.0);
         let scratch = tempfile::tempdir().context("Create narration staging directory")?;
         for (index, cue) in self.cues.iter().enumerate() {
             let Some(voice) = &cue.audio else { continue };
-            let start = cue
-                .start_ms
-                .saturating_mul(SAMPLES_PER_MS)
-                .min(story_samples);
-            let end = cue.end_ms.saturating_mul(SAMPLES_PER_MS).min(story_samples);
+            // Intersect the cue's story interval with the rendered window so a slice only
+            // decodes and stores the frames it actually writes.
+            let cue_start = cue.start_ms.saturating_mul(SAMPLES_PER_MS);
+            let cue_end = cue.end_ms.saturating_mul(SAMPLES_PER_MS);
+            let start = cue_start.max(window.start);
+            let end = cue_end.min(window.end());
             let count = end - start;
             if count <= 0 {
                 continue;
             }
+            let skip = start - cue_start; // frames into the cue to start reading
             let (file, offset_ms) = voice
                 .prepare(&self.root, scratch.path(), index)
                 .with_context(|| format!("Prepare narration at {} ms", cue.start_ms))?;
-            let (pcm, channels) = extract_filtered_audio_f32(
-                &file,
-                0,
-                offset_ms,
-                offset_ms + (count + SAMPLES_PER_MS - 1) / SAMPLES_PER_MS,
-                count,
-            )
-            .with_context(|| format!("Decode narration at {} ms", cue.start_ms))?;
+            let read_start = offset_ms + (skip + SAMPLES_PER_MS - 1) / SAMPLES_PER_MS;
+            let read_end = read_start + (count + SAMPLES_PER_MS - 1) / SAMPLES_PER_MS;
+            let (pcm, channels) = extract_filtered_audio_f32(&file, 0, read_start, read_end, count)
+                .with_context(|| format!("Decode narration at {} ms", cue.start_ms))?;
+            let local = window.local(start).max(0) as usize;
             add_stereo(
-                &mut voice_pcm[(start as usize * 2)..(end as usize * 2)],
+                &mut voice_pcm[(local * 2)..((local + count as usize) * 2)],
                 &pcm,
                 channels,
                 cue.gain,
@@ -211,9 +215,9 @@ impl Narration {
     pub(crate) fn mix_audio(
         &self,
         source: Option<(Vec<f32>, i32)>,
-        story_samples: i64,
+        window: AudioWindow,
     ) -> Result<Option<(Vec<f32>, i32)>> {
-        if !self.cues.iter().any(|cue| cue.audio.is_some()) {
+        if !self.has_audio_cues() {
             return Ok(source.map(|(mut pcm, ch)| {
                 for sample in &mut pcm {
                     *sample = (*sample * self.source_audio_gain).clamp(-1.0, 1.0);
@@ -222,7 +226,7 @@ impl Narration {
             }));
         }
 
-        let (mut mixed, len) = pcm_buffer(story_samples, 2)?;
+        let (mut mixed, len) = pcm_buffer(window.len, 2)?;
         mixed.resize(len, 0.0);
         let scratch = tempfile::tempdir().context("Create narration staging directory")?;
         if let Some((pcm, channels)) = source {
@@ -230,28 +234,25 @@ impl Narration {
         }
         for (index, cue) in self.cues.iter().enumerate() {
             let Some(voice) = &cue.audio else { continue };
-            let start = cue
-                .start_ms
-                .saturating_mul(SAMPLES_PER_MS)
-                .min(story_samples);
-            let end = cue.end_ms.saturating_mul(SAMPLES_PER_MS).min(story_samples);
+            let cue_start = cue.start_ms.saturating_mul(SAMPLES_PER_MS);
+            let cue_end = cue.end_ms.saturating_mul(SAMPLES_PER_MS);
+            let start = cue_start.max(window.start);
+            let end = cue_end.min(window.end());
             let count = end - start;
-            if count == 0 {
+            if count <= 0 {
                 continue;
             }
+            let skip = start - cue_start;
             let (file, offset_ms) = voice
                 .prepare(&self.root, scratch.path(), index)
                 .with_context(|| format!("Prepare narration at {} ms", cue.start_ms))?;
-            let (pcm, channels) = extract_filtered_audio_f32(
-                &file,
-                0,
-                offset_ms,
-                offset_ms + (count + SAMPLES_PER_MS - 1) / SAMPLES_PER_MS,
-                count,
-            )
-            .with_context(|| format!("Decode narration at {} ms", cue.start_ms))?;
+            let read_start = offset_ms + (skip + SAMPLES_PER_MS - 1) / SAMPLES_PER_MS;
+            let read_end = read_start + (count + SAMPLES_PER_MS - 1) / SAMPLES_PER_MS;
+            let (pcm, channels) = extract_filtered_audio_f32(&file, 0, read_start, read_end, count)
+                .with_context(|| format!("Decode narration at {} ms", cue.start_ms))?;
+            let local = window.local(start).max(0) as usize;
             add_stereo(
-                &mut mixed[(start as usize * 2)..(end as usize * 2)],
+                &mut mixed[(local * 2)..((local + count as usize) * 2)],
                 &pcm,
                 channels,
                 cue.gain,
@@ -260,8 +261,10 @@ impl Narration {
         let peak = mixed
             .iter()
             .fold(1.0_f32, |peak, sample| peak.max(sample.abs()));
-        for sample in &mut mixed {
-            *sample /= peak;
+        if peak > 0.0 {
+            for sample in &mut mixed {
+                *sample /= peak;
+            }
         }
         Ok(Some((mixed, 2)))
     }
@@ -776,7 +779,7 @@ mod tests {
                 subtitles: BTreeMap::new(),
             }],
         };
-        let error = plan.mix_audio(None, i64::MAX).unwrap_err();
+        let error = plan.mix_audio(None, AudioWindow::new(0, i64::MAX)).unwrap_err();
         assert!(error.to_string().contains("PCM buffer limit"));
     }
 }

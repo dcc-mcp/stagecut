@@ -764,12 +764,17 @@ pub fn audit_video(path: &Path) -> Result<AuditReport> {
                 Some(am)
             }
             Err(err) => {
+                // A present primary audio track that cannot be measured must not yield a
+                // passing audit (e.g. 5.1 audio rejected by the mono/stereo extractor).
+                // Videos with no audio stream remain eligible for a video-only pass above.
                 issues.push(AuditIssue {
                     code: "audio_decode_warning",
-                    severity: LintSeverity::Info,
+                    severity: LintSeverity::Warning,
                     at_ms: 0,
-                    message: format!("Could not decode primary audio stream for loudness audit: {err}"),
-                    fix: "Check audio codec compatibility via `stagecut inspect`".into(),
+                    message: format!(
+                        "Primary audio stream is present but could not be measured for loudness/clipping: {err}"
+                    ),
+                    fix: "Provide a mono or stereo primary audio track (or mix down 5.1 to stereo) and re-encode; verify codec support via `stagecut inspect`".into(),
                 });
                 None
             }
@@ -778,16 +783,10 @@ pub fn audit_video(path: &Path) -> Result<AuditReport> {
         None
     };
 
-    let warnings = issues
-        .iter()
-        .filter(|i| i.severity == LintSeverity::Warning)
-        .count();
-    let infos = issues.len().saturating_sub(warnings);
-    let penalty = (warnings * 18 + infos * 5).min(100) as u8;
-    let score = 100_u8.saturating_sub(penalty);
+    let (ok, score, warnings, infos) = score_audit(&issues);
 
     Ok(AuditReport {
-        ok: warnings == 0,
+        ok,
         score,
         warnings,
         infos,
@@ -804,10 +803,42 @@ pub fn audit_video(path: &Path) -> Result<AuditReport> {
     })
 }
 
+/// Derive the pass verdict and score from the collected issues. Only warnings fail the
+/// audit; an unmeasurable present audio track is emitted as a warning so it cannot pass.
+fn score_audit(issues: &[AuditIssue]) -> (bool, u8, usize, usize) {
+    let warnings = issues
+        .iter()
+        .filter(|i| i.severity == LintSeverity::Warning)
+        .count();
+    let infos = issues.len().saturating_sub(warnings);
+    let penalty = (warnings * 18 + infos * 5).min(100) as u8;
+    let score = 100_u8.saturating_sub(penalty);
+    (warnings == 0, score, warnings, infos)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use image::Rgba;
+
+    #[test]
+    fn unmeasurable_present_audio_track_fails_the_audit() {
+        let issues = vec![AuditIssue {
+            code: "audio_decode_warning",
+            severity: LintSeverity::Warning,
+            at_ms: 0,
+            message: "5.1 audio could not be measured".into(),
+            fix: "mix down to stereo".into(),
+        }];
+        let (ok, score, warnings, infos) = score_audit(&issues);
+        assert!(!ok, "a present but unmeasurable audio track must not pass");
+        assert_eq!(warnings, 1);
+        assert_eq!(infos, 0);
+        assert!(score <= 82, "a warning must lower the score meaningfully, got {score}");
+
+        // A clean video-only audit (no issues) still passes.
+        assert_eq!(score_audit(&[]), (true, 100, 0, 0));
+    }
 
     fn solid_moving_box(w: u32, h: u32, x_pos: u32, bg: [u8; 3]) -> RgbaImage {
         let mut img = RgbaImage::from_pixel(w, h, Rgba([bg[0], bg[1], bg[2], 255]));

@@ -259,9 +259,18 @@ fn multi_scene_terminal_cards_compare_gif_and_qa_work_end_to_end() {
     assert!(lint.ok, "expected clean lint on vertical auto-positioned screenplay: {:?}", lint.issues);
 
     let review_png = dir.path().join("review.png");
-    let sheet = render_review_sheet(&story, &review_png).unwrap();
+    let sheet = render_review_sheet(&story, &review_png, false).unwrap();
     assert!(review_png.is_file());
     assert!(sheet.frames >= 6);
+    assert!(sheet.blind_review_checklist.is_none());
+
+    let blind_png = dir.path().join("review_blind.png");
+    let blind_sheet = render_review_sheet(&story, &blind_png, true).unwrap();
+    assert!(blind_png.is_file());
+    assert!(
+        blind_sheet.blind_review_checklist.is_some(),
+        "--blind must attach the script-blind review checklist"
+    );
 
     if ffmpeg_available() {
         let out_mp4 = dir.path().join("out.mp4");
@@ -486,7 +495,7 @@ fn explainer_diagrams_render_all_five_variants() {
     assert_ne!(f_a.as_raw(), f_b.as_raw(), "Orbit diagram must animate across timestamps");
 
     let rev = dir.path().join("explainer-review.png");
-    render_review_sheet(&story, &rev).unwrap();
+    render_review_sheet(&story, &rev, false).unwrap();
     assert!(rev.is_file());
 }
 

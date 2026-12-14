@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use schemars::JsonSchema;
@@ -1082,9 +1082,51 @@ fn substitute_value_slots(val: &mut Value, replacements: &[(String, String)]) {
     }
 }
 
+/// A relative path bound to a media slot is interpreted relative to the invocation directory,
+/// not the `.otiod` bundle that later stores it. Convert it to an absolute path when the file
+/// actually exists so the render can still open it. Text bindings, URLs, and missing files are
+/// returned unchanged.
+fn resolve_media_binding(base_dir: &Path, slot_kind: &str, value: &str) -> String {
+    let is_media = matches!(slot_kind, "video" | "image" | "audio" | "lut");
+    if !is_media {
+        return value.to_string();
+    }
+    let p = Path::new(value);
+    if p.is_absolute() || value.trim().is_empty() {
+        return value.to_string();
+    }
+    // Do not rewrite URLs or still-unsubstituted slot placeholders.
+    if value.contains("://") || value.contains("{{") {
+        return value.to_string();
+    }
+    let candidate = base_dir.join(p);
+    if candidate.is_file() {
+        candidate
+            .canonicalize()
+            .unwrap_or(candidate)
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        value.to_string()
+    }
+}
+
 /// Instantiate a `TemplateSpec` into a fresh `.otiod` bundle by resolving `{{slot_id}}` bindings
 /// safely inside JSON string values (preserving Windows backslashes, quotes, and newlines).
 pub fn instantiate_template(
+    template: &TemplateSpec,
+    bindings: &BTreeMap<String, String>,
+    out_otiod: &Path,
+    fps: u32,
+    preset: Option<RenderPreset>,
+) -> Result<CommandReceipt> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    instantiate_template_from(&cwd, template, bindings, out_otiod, fps, preset)
+}
+
+/// Same as [`instantiate_template`] but resolves media-path bindings against `base_dir`.
+pub fn instantiate_template_from(
+    base_dir: &Path,
     template: &TemplateSpec,
     bindings: &BTreeMap<String, String>,
     out_otiod: &Path,
@@ -1102,7 +1144,8 @@ pub fn instantiate_template(
             }
             continue;
         };
-        replacements.push((format!("{{{{{}}}}}", slot.slot_id), val.clone()));
+        let resolved = resolve_media_binding(base_dir, &slot.kind, val);
+        replacements.push((format!("{{{{{}}}}}", slot.slot_id), resolved));
     }
     let mut ops_val = serde_json::to_value(&template.default_ops)?;
     substitute_value_slots(&mut ops_val, &replacements);
@@ -1377,6 +1420,34 @@ mod tests {
     use super::*;
     use crate::effects::stylize::StylizePreset;
     use crate::otio::{create_empty_project_timeline, otio_to_screenplay};
+
+    #[test]
+    fn media_binding_resolves_relative_files_but_leaves_text_and_urls_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("hook.mp4");
+        std::fs::write(&media, b"headers").unwrap();
+        let abs = media.canonicalize().unwrap();
+
+        assert_eq!(
+            PathBuf::from(resolve_media_binding(dir.path(), "video", "./hook.mp4")),
+            abs,
+            "relative media file should resolve against the invocation directory"
+        );
+        assert_eq!(
+            resolve_media_binding(dir.path(), "text", "./hook.mp4"),
+            "./hook.mp4",
+            "text bindings must remain untouched"
+        );
+        assert_eq!(
+            resolve_media_binding(dir.path(), "video", "https://example.com/a.mp4?sig=x"),
+            "https://example.com/a.mp4?sig=x"
+        );
+        assert_eq!(
+            resolve_media_binding(dir.path(), "image", "./missing.png"),
+            "./missing.png",
+            "unresolved paths stay as-authored"
+        );
+    }
 
     #[test]
     fn edit_command_bus_applies_exports_and_undoes_cleanly() {

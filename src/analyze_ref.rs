@@ -163,6 +163,31 @@ pub struct ReferenceAnalysis {
     pub template_output: Option<String>,
 }
 
+/// Return a share-safe label for a reference source: a URL is reduced to its scheme,
+/// host and path (query/fragment stripped), because signed URLs carry access tokens in
+/// their query parameters. Local paths are returned unchanged.
+pub fn redact_reference_source(source: &str) -> String {
+    let trimmed = source.trim();
+    if !trimmed.contains("://") {
+        return trimmed.to_string();
+    }
+    let scheme_end = trimmed.find("://").map(|i| i + 3).unwrap_or(0);
+    let after_scheme = &trimmed[scheme_end..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let mut out = trimmed[..scheme_end].to_string();
+    out.push_str(&after_scheme[..authority_end]);
+    if let Some(rest) = after_scheme[authority_end..].strip_prefix('/') {
+        let path = rest.split(['?', '#']).next().unwrap_or("");
+        if !path.is_empty() {
+            out.push('/');
+            out.push_str(path);
+        }
+    }
+    out
+}
+
 /// Classify a reference input string into a local file path or platform URL.
 pub fn classify_reference_source(source: &str) -> ReferencePlatform {
     let trimmed = source.trim();
@@ -742,6 +767,9 @@ pub fn analyze_reference_with_options(opts: &AnalyzeRefOptions) -> Result<Refere
     let _temp_dir: Option<TempDir>;
     let local_video_path: PathBuf;
     let remote_meta: Option<RemoteRefMetadata>;
+    // Platform fetches with `--download-sections` produce a file whose frames begin near
+    // 0 ms; analyze from the file's own origin rather than the original source offset.
+    let mut section_download = false;
 
     match platform {
         ReferencePlatform::LocalFile => {
@@ -797,6 +825,7 @@ pub fn analyze_reference_with_options(opts: &AnalyzeRefOptions) -> Result<Refere
                 oembed.as_ref(),
             )?;
             local_video_path = fetched;
+            section_download = opts.start_ms.is_some() || opts.end_ms.is_some();
             remote_meta = Some(RemoteRefMetadata {
                 platform,
                 url: opts.source.clone(),
@@ -833,18 +862,19 @@ pub fn analyze_reference_with_options(opts: &AnalyzeRefOptions) -> Result<Refere
     let mut auto_crop_checked = false;
     let mut analyzer: Option<ReferenceStreamAnalyzer> = None;
 
-    let slice_start = opts.start_ms.map(|s| s as f64).unwrap_or(0.0);
-    let slice_end = opts
-        .end_ms
-        .map(|e| e as f64)
-        .unwrap_or(info.duration_ms.max(0.0));
+    let (slice_start, requested_span) = analysis_window(opts.start_ms, opts.end_ms, section_download);
+    let slice_end = if let Some(span) = requested_span {
+        slice_start + span
+    } else {
+        info.duration_ms.max(0.0)
+    };
     let mut last_pts_ms = slice_start;
 
     while let Some((pts_ms, frame)) = reader.next_sequential()? {
         if pts_ms + 1.0 < slice_start {
             continue;
         }
-        if opts.end_ms.is_some() && pts_ms > slice_end + 1.0 {
+        if requested_span.is_some() && pts_ms > slice_end + 1.0 {
             break;
         }
         if resolved_crop.is_none() && opts.auto_crop_bars && !auto_crop_checked {
@@ -865,20 +895,22 @@ pub fn analyze_reference_with_options(opts: &AnalyzeRefOptions) -> Result<Refere
     }
 
     let analyzer = analyzer.ok_or_else(|| anyhow!("No video frames found in selected range"))?;
-    let effective_dur = if opts.start_ms.is_some() || opts.end_ms.is_some() {
+    let effective_dur = if section_download || requested_span.is_some() {
         (last_pts_ms - slice_start).max(1.0)
     } else {
         info.duration_ms
     };
 
     let beats = if info.audio_streams > 0 {
+        // Beats are detected on the (possibly section-downloaded) file, so they share
+        // the same origin as the frames: `slice_start`.
         detect_beats(&local_video_path).ok().map(|b| {
             let shifted: Vec<i64> = b
                 .beats_ms
                 .into_iter()
                 .filter(|&t| {
                     let tf = t as f64;
-                    tf >= slice_start && (opts.end_ms.is_none() || tf <= slice_end)
+                    tf >= slice_start && (requested_span.is_none() || tf <= slice_end)
                 })
                 .map(|t| (t as f64 - slice_start).round() as i64)
                 .collect();
@@ -888,9 +920,16 @@ pub fn analyze_reference_with_options(opts: &AnalyzeRefOptions) -> Result<Refere
         None
     };
 
-    let mut analysis = analyzer.finalize(opts.source.clone(), effective_dur, beats);
+    // Reports and exported blueprints are shareable, so never persist the raw URL: signed
+    // media URLs carry access tokens in the query string.
+    let safe_source = redact_reference_source(&opts.source);
+    let mut analysis = analyzer.finalize(safe_source, effective_dur, beats);
     analysis.platform = platform;
-    analysis.remote_meta = remote_meta;
+    analysis.remote_meta = remote_meta.map(|mut meta| {
+        meta.url = redact_reference_source(&meta.url);
+        meta.thumbnail_url = meta.thumbnail_url.map(|u| redact_reference_source(&u));
+        meta
+    });
     analysis.applied_crop = resolved_crop;
 
     if let Some(sheet_path) = opts.out_sheet.as_deref() {
@@ -911,7 +950,7 @@ pub fn analyze_reference_with_options(opts: &AnalyzeRefOptions) -> Result<Refere
                 tpl_path.display()
             );
         }
-        let stem = Path::new(&opts.source)
+        let stem = Path::new(&redact_reference_source(&opts.source))
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("reference")
@@ -1046,7 +1085,7 @@ fn download_direct_media(url: &str, dst: &Path) -> Result<()> {
         .get(url)
         .header("User-Agent", "StageCut")
         .call()
-        .with_context(|| format!("Download direct reference media {url}"))?;
+        .with_context(|| format!("Download direct reference media {}", redact_reference_source(url)))?;
     let mut reader = resp
         .body_mut()
         .with_config()
@@ -1111,6 +1150,23 @@ fn format_ytdlp_hms(ms: i64) -> String {
     let m = ((total_s % 3600.0) / 60.0).floor() as u64;
     let s = total_s % 60.0;
     format!("{h:02}:{m:02}:{s:05.2}")
+}
+
+/// Resolve the analysis window's time origin. Section-downloaded files begin near 0 ms,
+/// so their frames and beats are analyzed from 0 with the requested duration as the span;
+/// full-source files use the original source start offset.
+fn analysis_window(
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+    section_download: bool,
+) -> (f64, Option<f64>) {
+    let requested_start = start_ms.unwrap_or(0).max(0) as f64;
+    let span = end_ms.map(|e| (e as f64 - requested_start).max(0.0));
+    if section_download {
+        (0.0, span)
+    } else {
+        (requested_start, span)
+    }
 }
 
 fn fetch_via_user_ytdlp(
@@ -1348,6 +1404,34 @@ fn pick_accent_hex(palette: &[String], theme_mode: &str) -> String {
 mod tests {
     use super::*;
     use image::Rgba;
+
+    #[test]
+    fn redacts_url_credentials_from_shareable_labels() {
+        assert_eq!(
+            redact_reference_source("https://cdn.example.com/media/hero.mp4?sig=secret123&x=1"),
+            "https://cdn.example.com/media/hero.mp4"
+        );
+        assert_eq!(
+            redact_reference_source("https://example.com/watch?v=abc#frag"),
+            "https://example.com/watch"
+        );
+        assert_eq!(redact_reference_source("./local/ref.mp4"), "./local/ref.mp4");
+    }
+
+    #[test]
+    fn section_download_uses_the_file_time_origin() {
+        // A 30-40 s platform section is downloaded as a file starting near 0 ms.
+        assert_eq!(
+            analysis_window(Some(30_000), Some(40_000), true),
+            (0.0, Some(10_000.0))
+        );
+        // A local full-source slice keeps the original start offset.
+        assert_eq!(
+            analysis_window(Some(30_000), Some(40_000), false),
+            (30_000.0, Some(10_000.0))
+        );
+        assert_eq!(analysis_window(None, None, false), (0.0, None));
+    }
 
     #[test]
     fn classifies_reference_platforms_and_parses_crop_and_bars() {

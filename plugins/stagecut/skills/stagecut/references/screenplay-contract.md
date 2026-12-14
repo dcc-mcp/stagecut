@@ -126,6 +126,8 @@ Omit `duration_ms` for a tap. Held intervals use recording time and follow trims
 
 Blur and pixelation retain information. Use them only for cosmetic softening. Strength is an integer from 4 to 128 in source pixels. Opaque masks take priority over overlapping filters before zoom, insets and video backdrops sample the source.
 
+**Coordinate space:** single-source renders interpret redaction rectangles in full recording pixels (see Timing and output above). Multi-scene renders (`edit.scenes` / `edit.sources`) instead interpret redaction rectangles in **output-canvas pixels** because the mask is applied to the final composited frame. Express multi-scene `edit.redactions` in the same canvas as `render.width`/`render.height` (the `redaction_out_of_bounds` lint checks these bounds), and remember to scale a source-space rect by the clip's on-screen size. Opaque masks are restored after graphics, cards, and captions so a graphic's own sensitive text cannot reappear over the mask; verify the cover and outro frames too.
+
 For `stagecut annotate`, the same `redactions` array accepts plain rectangles for frosted panels or styled masks without timing fields.
 
 ## Extended v0.5+ Capabilities (Multi-Scene, Terminal, Cards, Vlog, Social, Audio)
