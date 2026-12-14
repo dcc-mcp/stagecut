@@ -227,6 +227,24 @@ def main() -> int:
     if smithery_paths != canonical_paths:
         raise ValueError(f"Smithery manifest coverage mismatch: {smithery_paths} != {canonical_paths}")
 
+    canonical_slugs = {p.name for p in skill_dirs}
+    install_rs = (ROOT / "src/update/install.rs").read_text(encoding="utf-8")
+    m = re.search(r"const\s+SKILLS:\s*\[&str;\s*\d+\]\s*=\s*\[(.*?)\];", install_rs, re.S)
+    if not m:
+        raise ValueError("Missing const SKILLS array in src/update/install.rs")
+    updater_slugs = set(re.findall(r'"([^"]+)"', m.group(1)))
+    if updater_slugs != canonical_slugs:
+        raise ValueError(
+            f"src/update/install.rs SKILLS mismatch: {sorted(updater_slugs)} != {sorted(canonical_slugs)}"
+        )
+
+    dist_cfg = json.loads((ROOT / ".github/distribution.json").read_text(encoding="utf-8"))
+    for installer in dist_cfg.get("agent_installers", []):
+        if installer.get("id") == "skills-cli" and "--skill '*'" not in installer.get("command", ""):
+            raise ValueError(
+                ".github/distribution.json skills-cli command must install all canonical skills via --skill '*'"
+            )
+
     # Optional dcc_mcp_core validator if installed
     try:
         import dcc_mcp_core  # type: ignore

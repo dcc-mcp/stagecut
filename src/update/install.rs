@@ -12,7 +12,17 @@ use sha2::{Digest, Sha256};
 
 use super::{client, file_lock, home, stable, Status, UpdatePolicy, CURRENT, RELEASES};
 
-const SKILLS: [&str; 3] = ["stagecut", "pr-demo-video", "dcc-demo-video"];
+const SKILLS: [&str; 9] = [
+    "dcc-demo-video",
+    "pr-demo-video",
+    "stagecut",
+    "stagecut-capture-demo",
+    "stagecut-capture-screenshot",
+    "stagecut-plan-demo",
+    "stagecut-pr-demo-settings",
+    "stagecut-setup",
+    "stagecut-share-demo",
+];
 const AGENT_SKILL_DIRS: [&str; 17] = [
     ".agents",
     ".codex",

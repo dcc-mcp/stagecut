@@ -19,7 +19,7 @@
       "name": "Universal Agent Skills (skills.sh)",
       "kind": "skills-cli",
       "target": "Cursor, Windsurf, Gemini CLI, GitHub Copilot, OpenCode, Cline, Roo Code, Kiro, Amp",
-      "command": "npx --yes skills@1.5.22 add dcc-mcp/stagecut --skill stagecut pr-demo-video dcc-demo-video --copy --yes"
+      "command": "npx --yes skills@1.5.22 add dcc-mcp/stagecut --skill '*' --copy --yes"
     },
     {
       "id": "codex",
