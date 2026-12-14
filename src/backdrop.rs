@@ -86,6 +86,13 @@ impl CompiledBackdrop {
         })
     }
 
+    pub fn desktop_preset(&self) -> Option<DesktopPreset> {
+        match &self.source {
+            Wallpaper::Desktop(preset) => Some(*preset),
+            _ => None,
+        }
+    }
+
     pub fn chrome_header_height(&self) -> u32 {
         match &self.chrome {
             None => 0,

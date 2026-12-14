@@ -166,6 +166,8 @@ struct HistoryEntry {
     previous_revision: u64,
     ops: Vec<EditCommand>,
     inverse_ops: Vec<EditCommand>,
+    #[serde(default)]
+    dirty_ranges: Vec<DirtyRange>,
     snapshot_before: Timeline,
 }
 
@@ -961,6 +963,7 @@ pub fn apply_commands(
         previous_revision,
         ops: ops.to_vec(),
         inverse_ops: inverse_ops.clone(),
+        dirty_ranges: dirty_ranges.clone(),
         snapshot_before,
     };
     let mut file = OpenOptions::new()
@@ -999,6 +1002,41 @@ pub fn undo_last(bundle: &OtiodBundle) -> Result<Timeline> {
     Ok(restored)
 }
 
+/// Compute the merged `[start_ms, end_ms]` dirty window from the most recent atomic edit
+/// recorded in `.stagecut_history.jsonl`, padded by `pad_ms` on both ends so transition
+/// seams around edited beats can be fast-previewed without re-rendering the entire timeline.
+pub fn latest_dirty_range_ms(bundle: &OtiodBundle, pad_ms: i64) -> Result<Option<(i64, i64)>> {
+    let hpath = bundle.history_path();
+    if !hpath.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&hpath)?;
+    let Some(last) = raw.lines().rev().find(|l| !l.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let entry: HistoryEntry = serde_json::from_str(last)?;
+    if entry.dirty_ranges.is_empty() {
+        return Ok(None);
+    }
+    let mut min_s = f64::INFINITY;
+    let mut max_s = f64::NEG_INFINITY;
+    for r in &entry.dirty_ranges {
+        if r.start_s < min_s {
+            min_s = r.start_s;
+        }
+        if r.end_s > max_s {
+            max_s = r.end_s;
+        }
+    }
+    if !min_s.is_finite() || !max_s.is_finite() || max_s <= min_s {
+        return Ok(None);
+    }
+    let pad = pad_ms.max(0);
+    let start_ms = ((min_s * 1000.0).floor() as i64 - pad).max(0);
+    let end_ms = ((max_s * 1000.0).ceil() as i64 + pad).max(start_ms + 100);
+    Ok(Some((start_ms, end_ms)))
+}
+
 /// Declarative reusable project template (`stagecut.template.v1`) with typed swappable slots.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TemplateSpec {
@@ -1021,7 +1059,31 @@ pub struct TemplateSlot {
     pub default_value: Option<String>,
 }
 
-/// Instantiate a `TemplateSpec` into a fresh `.otiod` bundle by resolving `{{slot_id}}` bindings.
+fn substitute_value_slots(val: &mut Value, replacements: &[(String, String)]) {
+    match val {
+        Value::String(s) => {
+            for (needle, rep) in replacements {
+                if s.contains(needle.as_str()) {
+                    *s = s.replace(needle.as_str(), rep);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                substitute_value_slots(item, replacements);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                substitute_value_slots(v, replacements);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Instantiate a `TemplateSpec` into a fresh `.otiod` bundle by resolving `{{slot_id}}` bindings
+/// safely inside JSON string values (preserving Windows backslashes, quotes, and newlines).
 pub fn instantiate_template(
     template: &TemplateSpec,
     bindings: &BTreeMap<String, String>,
@@ -1029,22 +1091,23 @@ pub fn instantiate_template(
     fps: u32,
     preset: Option<RenderPreset>,
 ) -> Result<CommandReceipt> {
+    let mut replacements = Vec::with_capacity(template.slots.len());
     for slot in &template.slots {
-        if slot.required && !bindings.contains_key(&slot.slot_id) && slot.default_value.is_none() {
-            bail!("Missing required template slot '{}'", slot.slot_id);
-        }
-    }
-    let mut rendered_json = serde_json::to_string(&template.default_ops)?;
-    for slot in &template.slots {
-        if let Some(val) = bindings
+        let Some(val) = bindings
             .get(&slot.slot_id)
             .or(slot.default_value.as_ref())
-        {
-            rendered_json = rendered_json.replace(&format!("{{{{{}}}}}", slot.slot_id), val);
-        }
+        else {
+            if slot.required {
+                bail!("Missing required template slot '{}'", slot.slot_id);
+            }
+            continue;
+        };
+        replacements.push((format!("{{{{{}}}}}", slot.slot_id), val.clone()));
     }
+    let mut ops_val = serde_json::to_value(&template.default_ops)?;
+    substitute_value_slots(&mut ops_val, &replacements);
     let resolved_ops: Vec<EditCommand> =
-        serde_json::from_str(&rendered_json).context("Resolve template operations")?;
+        serde_json::from_value(ops_val).context("Resolve template operations")?;
     let mut tl = crate::otio::create_empty_project_timeline(&template.name, fps, preset);
     if let Some(sc) = tl.metadata.get_mut("stagecut").and_then(Value::as_object_mut) {
         sc.insert("template_id".to_string(), json!(template.id));

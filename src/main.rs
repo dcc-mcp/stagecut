@@ -1,6 +1,7 @@
 mod cua;
 mod update;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -8,16 +9,24 @@ use anyhow::{bail, Result};
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
+use stagecut::analyze_ref::{
+    analyze_reference_with_options, parse_crop_spec, AnalyzeRefOptions,
+};
 use stagecut::annotation::annotate_screenshot;
+use stagecut::audit::audit_video;
 use stagecut::auto_camera::{
     detect_idle_clips, generate_auto_camera, keyframes_to_screenplay_camera,
 };
 use stagecut::capture::encode_capture;
 use stagecut::effects::lut3d::{build_preset_lut, LutPreset};
 use stagecut::ffmpeg_ffi::Ffmpeg;
+use stagecut::library::{
+    delete_library_item, find_library_item, list_library_entries, resolve_template_spec,
+    save_library_item_from_file, LibraryKind, LibraryScope,
+};
 use stagecut::media::beats::detect_beats;
 use stagecut::media::{
-    available_video_formats, inspect_video, render_screenplay_with_narration, render_single_frame,
+    available_video_formats, inspect_video, render_screenplay_range, render_single_frame,
 };
 use stagecut::model::CompiledStory;
 use stagecut::motion::sample_motion_curve;
@@ -29,9 +38,13 @@ use stagecut::otio::{
 use stagecut::presets::{find_preset, list_presets};
 use stagecut::profile::{load_profile, save_profile};
 use stagecut::project::{
-    apply_commands, effect_manifest_registry, inspect_project, undo_last, EditCommand,
+    apply_commands, effect_manifest_registry, inspect_project, instantiate_template,
+    latest_dirty_range_ms, undo_last, EditCommand,
 };
-use stagecut::qa::{lint_screenplay, render_review_sheet};
+use stagecut::qa::{
+    lint_screenplay, render_review_sheet, render_review_sheet_from_video,
+    render_review_strip_from_story, render_review_strip_from_video,
+};
 use stagecut::record::{run_record, run_screenshot, CursorMode, RecordRequest, ScreenshotRequest};
 use stagecut::screenplay::{
     load_screenplay, screenplay_schema, AutoCameraConfig, CaptionPosition, CaptionTheme,
@@ -200,6 +213,12 @@ enum Command {
         /// Timed speech, recorded dialogue and multilingual subtitle cues
         #[arg(long)]
         narration: Option<PathBuf>,
+        /// Optional slice start in story milliseconds for fast partial preview renders
+        #[arg(long)]
+        start_ms: Option<i64>,
+        /// Optional slice end in story milliseconds for fast partial preview renders
+        #[arg(long)]
+        end_ms: Option<i64>,
     },
 
     Frame {
@@ -214,6 +233,38 @@ enum Command {
         video: PathBuf,
     },
 
+    /// Audit an encoded video for cadence stutter, dead frames, flash/black glitches, and EBU R128 loudness
+    Audit {
+        video: PathBuf,
+    },
+
+    /// Deconstruct a local or public HTTPS reference video into shot cuts, pacing, palette, beat sync, storyboard sheet, and template
+    AnalyzeRef {
+        /// Local video path OR public https:// URL (direct .mp4/.webm, YouTube, Bilibili, Vimeo)
+        video: String,
+        /// Optional path to write a reusable `stagecut.template.v1` JSON matching the reference rhythm
+        #[arg(long)]
+        out_template: Option<PathBuf>,
+        /// Optional path to write a shot-by-shot midpoint storyboard PNG for visual study
+        #[arg(long)]
+        out_sheet: Option<PathBuf>,
+        /// Optional crop rectangle `x,y,width,height` to isolate a browser player from chrome/sidebars
+        #[arg(long)]
+        crop: Option<String>,
+        /// Automatically detect and crop dark letterbox/pillarbox bars
+        #[arg(long)]
+        auto_crop_bars: bool,
+        /// Optional study window start in milliseconds
+        #[arg(long)]
+        start_ms: Option<i64>,
+        /// Optional study window end in milliseconds
+        #[arg(long)]
+        end_ms: Option<i64>,
+        /// Explicit browser name (`chrome`, `edge`, `firefox`, `safari`, `brave`) for user-installed `yt-dlp --cookies-from-browser`
+        #[arg(long)]
+        cookies_from_browser: Option<String>,
+    },
+
     /// Audit a screenplay for pacing, caption readability, social safe zones, and potential leaks
     Lint {
         screenplay: PathBuf,
@@ -221,11 +272,35 @@ enum Command {
         platform: Option<CliPreset>,
     },
 
-    /// Render a 3x3 labeled review contact-sheet PNG of key moments
+    /// Render a 3x3 labeled review contact-sheet PNG from a screenplay JSON or encoded video
     ReviewSheet {
+        /// Screenplay `.json` OR encoded `.mp4`/`.webm`/`.mov` video
         screenplay: PathBuf,
         #[arg(short = 'o', long)]
         output: PathBuf,
+        /// Omit script-hint annotations and emit a script-blind muted review checklist
+        #[arg(long)]
+        blind: bool,
+    },
+
+    /// Render a high-res consecutive micro-burst PNG strip around a click, drag, or transition seam
+    ReviewStrip {
+        /// Screenplay `.json` OR encoded `.mp4`/`.webm`/`.mov` video
+        input: PathBuf,
+        /// Starting timestamp in milliseconds
+        #[arg(long)]
+        at_ms: i64,
+        /// Number of consecutive frames to render (2..=12)
+        #[arg(long, default_value_t = 6)]
+        count: usize,
+        /// Step between frames in milliseconds (default 67 ms ≈ 2 frames @ 30 fps)
+        #[arg(long, default_value_t = 67)]
+        step_ms: i64,
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+        /// Suppress motion-delta numbers and attach a script-blind muted review checklist
+        #[arg(long)]
+        blind: bool,
     },
 
     /// Generate click-clustered auto-camera keyframes (and optionally speed up idle gaps)
@@ -328,6 +403,18 @@ enum Command {
     Lut {
         #[command(subcommand)]
         action: LutAction,
+    },
+
+    /// Manage reusable camera curves, Vibe recipes, cards, looks, and `.otiod` templates
+    Library {
+        #[command(subcommand)]
+        action: Option<LibraryAction>,
+    },
+
+    /// Instantiate a parameterized `stagecut.template.v1` JSON or library template into an `.otiod` project
+    Template {
+        #[command(subcommand)]
+        action: TemplateAction,
     },
 
     /// Print the AI-friendly self-describing EffectManifest & plugin protocol registry
@@ -446,6 +533,76 @@ enum ProjectAction {
         #[arg(short = 'o', long)]
         output: PathBuf,
     },
+    /// Export and render an `.otiod` project (full timeline or fast `--dirty-only` preview of the latest edit)
+    Render {
+        project: PathBuf,
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+        /// Timed narration JSON (optional)
+        #[arg(long)]
+        narration: Option<PathBuf>,
+        /// Render only the merged dirty range from the latest atomic edit (±pad_ms) for fast iteration
+        #[arg(long)]
+        dirty_only: bool,
+        /// Padding in milliseconds around `--dirty-only` edit windows (default 350 ms)
+        #[arg(long, default_value_t = 350)]
+        pad_ms: i64,
+        /// Optional explicit slice start in milliseconds
+        #[arg(long)]
+        start_ms: Option<i64>,
+        /// Optional explicit slice end in milliseconds
+        #[arg(long)]
+        end_ms: Option<i64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum LibraryAction {
+    /// List available motion components and templates (project > user > builtin)
+    List {
+        #[arg(long, value_enum)]
+        kind: Option<LibraryKind>,
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// Show the full JSON payload and metadata for a library item by id
+    Show { id: String },
+    /// Save a `stagecut.library_item.v1` or `stagecut.template.v1` JSON into the reusable library
+    Save {
+        file: PathBuf,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, value_enum, default_value_t = LibraryScope::User)]
+        scope: LibraryScope,
+        /// Optional preview PNG/GIF copied into library `previews/`
+        #[arg(long)]
+        preview: Option<PathBuf>,
+    },
+    /// Delete a saved item from the user or project library
+    Delete {
+        id: String,
+        #[arg(long, value_enum, default_value_t = LibraryScope::User)]
+        scope: LibraryScope,
+    },
+}
+
+#[derive(Subcommand)]
+enum TemplateAction {
+    /// Instantiate a template file or library template id into a fresh `.otiod` project
+    Instantiate {
+        /// Path to a `stagecut.template.v1` JSON file OR a library template id (e.g. `tpl_product_launch_3beat`)
+        source: String,
+        /// Destination `.otiod` directory
+        #[arg(short = 'o', long)]
+        out: PathBuf,
+        /// Slot bindings as `slot_id=value` (repeatable)
+        #[arg(long = "var")]
+        vars: Vec<String>,
+        #[arg(long, default_value_t = DEFAULT_FPS)]
+        fps: u32,
+        #[arg(long, value_enum)]
+        preset: Option<CliPreset>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -550,6 +707,30 @@ fn emit_json<T: Serialize>(value: &T, compact: bool) -> Result<()> {
     };
     println!("{text}");
     Ok(())
+}
+
+fn is_video_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mp4" | "webm" | "mov" | "mkv" | "m4v" | "avi"
+            )
+        })
+}
+
+fn resolve_cli_range(
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+    story_duration_ms: f64,
+) -> Result<Option<(i64, i64)>> {
+    match (start_ms, end_ms) {
+        (None, None) => Ok(None),
+        (Some(s), Some(e)) => Ok(Some((s, e))),
+        (Some(s), None) => Ok(Some((s, story_duration_ms.ceil().max((s + 1) as f64) as i64))),
+        (None, Some(e)) => Ok(Some((0, e))),
+    }
 }
 
 fn load_and_compile(screenplay_path: &PathBuf) -> Result<CompiledStory> {
@@ -700,10 +881,13 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             screenplay,
             output,
             narration,
+            start_ms,
+            end_ms,
         } => {
             let story = load_and_compile(&screenplay)?;
+            let range = resolve_cli_range(start_ms, end_ms, story.story_duration_ms)?;
             let output = output.unwrap_or_else(|| screenplay.with_extension("mp4"));
-            let report = render_screenplay_with_narration(&story, &output, narration.as_deref())?;
+            let report = render_screenplay_range(&story, &output, narration.as_deref(), range)?;
             emit_json(&report, compact)?;
         }
         Command::Frame {
@@ -718,6 +902,33 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             let info = inspect_video(&video)?;
             emit_json(&info, compact)?;
         }
+        Command::Audit { video } => {
+            let report = audit_video(&video)?;
+            emit_json(&report, compact)?;
+        }
+        Command::AnalyzeRef {
+            video,
+            out_template,
+            out_sheet,
+            crop,
+            auto_crop_bars,
+            start_ms,
+            end_ms,
+            cookies_from_browser,
+        } => {
+            let parsed_crop = crop.as_deref().map(parse_crop_spec).transpose()?;
+            let report = analyze_reference_with_options(&AnalyzeRefOptions {
+                source: video,
+                out_template,
+                out_sheet,
+                crop: parsed_crop,
+                auto_crop_bars,
+                start_ms,
+                end_ms,
+                cookies_from_browser,
+            })?;
+            emit_json(&report, compact)?;
+        }
         Command::Lint {
             screenplay,
             platform,
@@ -727,9 +938,33 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             let report = lint_screenplay(&story, &sp, platform.map(Into::into));
             emit_json(&report, compact)?;
         }
-        Command::ReviewSheet { screenplay, output } => {
-            let story = load_and_compile(&screenplay)?;
-            let report = render_review_sheet(&story, &output)?;
+        Command::ReviewSheet {
+            screenplay,
+            output,
+            blind,
+        } => {
+            let report = if is_video_path(&screenplay) {
+                render_review_sheet_from_video(&screenplay, &output, blind)?
+            } else {
+                let story = load_and_compile(&screenplay)?;
+                render_review_sheet(&story, &output)?
+            };
+            emit_json(&report, compact)?;
+        }
+        Command::ReviewStrip {
+            input,
+            at_ms,
+            count,
+            step_ms,
+            output,
+            blind,
+        } => {
+            let report = if is_video_path(&input) {
+                render_review_strip_from_video(&input, at_ms, count, step_ms, &output, blind)?
+            } else {
+                let story = load_and_compile(&input)?;
+                render_review_strip_from_story(&story, at_ms, count, step_ms, &output, blind)?
+            };
             emit_json(&report, compact)?;
         }
         Command::AutoCamera {
@@ -932,124 +1167,10 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
                 emit_json(&preset, compact)?;
             }
         },
-        Command::Project { action } => match action {
-            ProjectAction::Init {
-                output,
-                from_screenplay,
-                name,
-                preset,
-                fps,
-            } => {
-                if output.join("content.otio").exists() {
-                    bail!(
-                        "Refusing to overwrite existing project {}",
-                        output.display()
-                    );
-                }
-                let tl = if let Some(sp_path) = from_screenplay {
-                    let sp = load_screenplay(&sp_path)?;
-                    otio_from_screenplay(&sp, name.as_deref())
-                } else {
-                    create_empty_project_timeline(
-                        name.as_deref().unwrap_or("StageCut Project"),
-                        fps,
-                        preset.map(Into::into),
-                    )
-                };
-                let bundle = OtiodBundle::create(&output, &tl)?;
-                let report = inspect_project(&bundle, &tl);
-                emit_json(&report, compact)?;
-            }
-            ProjectAction::Validate { project } => {
-                let (bundle, tl) = OtiodBundle::open(&project)?;
-                let report = validate_otio(&tl, Some(&bundle))?;
-                emit_json(&report, compact)?;
-                if !report.valid {
-                    bail!("OTIO project validation failed with {} errors", report.errors.len());
-                }
-            }
-            ProjectAction::Inspect { project } => {
-                let (bundle, tl) = OtiodBundle::open(&project)?;
-                let report = inspect_project(&bundle, &tl);
-                emit_json(&report, compact)?;
-            }
-            ProjectAction::ApplyOps { project, ops_file } => {
-                let (bundle, mut tl) = OtiodBundle::open(&project)?;
-                let raw = std::fs::read_to_string(&ops_file)?;
-                let trimmed = raw.trim_start_matches('\u{feff}').trim();
-                let ops: Vec<EditCommand> = if trimmed.starts_with('[') {
-                    serde_json::from_str(trimmed)?
-                } else {
-                    vec![serde_json::from_str(trimmed)?]
-                };
-                let receipt = apply_commands(&bundle, &mut tl, &ops)?;
-                emit_json(&receipt, compact)?;
-            }
-            ProjectAction::Undo { project } => {
-                let (bundle, _) = OtiodBundle::open(&project)?;
-                let restored = undo_last(&bundle)?;
-                let report = inspect_project(&bundle, &restored);
-                emit_json(&report, compact)?;
-            }
-            ProjectAction::ExportScreenplay { project, output } => {
-                if output.exists() {
-                    bail!("Refusing to overwrite existing screenplay {}", output.display());
-                }
-                let (_, tl) = OtiodBundle::open(&project)?;
-                let sp = otio_to_screenplay(&tl)?;
-                let out_dir = output
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| std::path::Path::new("."));
-                if !out_dir.exists() {
-                    std::fs::create_dir_all(out_dir)?;
-                }
-                let mut tmp = tempfile::NamedTempFile::new_in(out_dir)?;
-                serde_json::to_writer_pretty(&mut tmp, &sp)?;
-                tmp.persist_noclobber(&output)?;
-                emit_json(
-                    &serde_json::json!({
-                        "output": output.to_string_lossy(),
-                        "scenes": sp.edit.scenes.len(),
-                        "captions": sp.edit.captions.len(),
-                        "revision": tl.revision(),
-                    }),
-                    compact,
-                )?;
-            }
-        },
-        Command::Lut { action } => match action {
-            LutAction::List => {
-                emit_json(
-                    &serde_json::json!({ "presets": LutPreset::all_names() }),
-                    compact,
-                )?;
-            }
-            LutAction::Generate {
-                preset,
-                output,
-                size,
-            } => {
-                let Some(lut_preset) = LutPreset::from_name(&preset) else {
-                    bail!(
-                        "Unknown LUT preset '{preset}'. Available: {}",
-                        LutPreset::all_names().join(", ")
-                    );
-                };
-                let lut = build_preset_lut(lut_preset, size)?;
-                lut.write_file(&output)?;
-                emit_json(
-                    &serde_json::json!({
-                        "output": output.to_string_lossy(),
-                        "preset": lut_preset.as_str(),
-                        "title": lut.title,
-                        "size": lut.size,
-                        "entries": lut.data.len(),
-                    }),
-                    compact,
-                )?;
-            }
-        },
+        Command::Project { action } => run_project_action(action, compact)?,
+        Command::Library { action } => run_library_action(action, compact)?,
+        Command::Template { action } => run_template_action(action, compact)?,
+        Command::Lut { action } => run_lut_action(action, compact)?,
         Command::Registry => {
             let reg = effect_manifest_registry();
             emit_json(&reg, compact)?;
@@ -1064,6 +1185,248 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             let story = load_and_compile(&screenplay)?;
             let points = sample_motion_curve(&story, step_ms);
             emit_json(&points, compact)?;
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn run_project_action(action: ProjectAction, compact: bool) -> Result<()> {
+    match action {
+        ProjectAction::Init {
+            output,
+            from_screenplay,
+            name,
+            preset,
+            fps,
+        } => {
+            if output.join("content.otio").exists() {
+                bail!(
+                    "Refusing to overwrite existing project {}",
+                    output.display()
+                );
+            }
+            let tl = if let Some(sp_path) = from_screenplay {
+                let sp = load_screenplay(&sp_path)?;
+                otio_from_screenplay(&sp, name.as_deref())
+            } else {
+                create_empty_project_timeline(
+                    name.as_deref().unwrap_or("StageCut Project"),
+                    fps,
+                    preset.map(Into::into),
+                )
+            };
+            let bundle = OtiodBundle::create(&output, &tl)?;
+            let report = inspect_project(&bundle, &tl);
+            emit_json(&report, compact)?;
+        }
+        ProjectAction::Validate { project } => {
+            let (bundle, tl) = OtiodBundle::open(&project)?;
+            let report = validate_otio(&tl, Some(&bundle))?;
+            emit_json(&report, compact)?;
+            if !report.valid {
+                bail!(
+                    "OTIO project validation failed with {} errors",
+                    report.errors.len()
+                );
+            }
+        }
+        ProjectAction::Inspect { project } => {
+            let (bundle, tl) = OtiodBundle::open(&project)?;
+            let report = inspect_project(&bundle, &tl);
+            emit_json(&report, compact)?;
+        }
+        ProjectAction::ApplyOps { project, ops_file } => {
+            let (bundle, mut tl) = OtiodBundle::open(&project)?;
+            let raw = std::fs::read_to_string(&ops_file)?;
+            let trimmed = raw.trim_start_matches('\u{feff}').trim();
+            let ops: Vec<EditCommand> = if trimmed.starts_with('[') {
+                serde_json::from_str(trimmed)?
+            } else {
+                vec![serde_json::from_str(trimmed)?]
+            };
+            let receipt = apply_commands(&bundle, &mut tl, &ops)?;
+            emit_json(&receipt, compact)?;
+        }
+        ProjectAction::Undo { project } => {
+            let (bundle, _) = OtiodBundle::open(&project)?;
+            let restored = undo_last(&bundle)?;
+            let report = inspect_project(&bundle, &restored);
+            emit_json(&report, compact)?;
+        }
+        ProjectAction::ExportScreenplay { project, output } => {
+            if output.exists() {
+                bail!(
+                    "Refusing to overwrite existing screenplay {}",
+                    output.display()
+                );
+            }
+            let (_, tl) = OtiodBundle::open(&project)?;
+            let sp = otio_to_screenplay(&tl)?;
+            let out_dir = output
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            if !out_dir.exists() {
+                std::fs::create_dir_all(out_dir)?;
+            }
+            let mut tmp = tempfile::NamedTempFile::new_in(out_dir)?;
+            serde_json::to_writer_pretty(&mut tmp, &sp)?;
+            tmp.persist_noclobber(&output)?;
+            emit_json(
+                &serde_json::json!({
+                    "output": output.to_string_lossy(),
+                    "scenes": sp.edit.scenes.len(),
+                    "captions": sp.edit.captions.len(),
+                    "revision": tl.revision(),
+                }),
+                compact,
+            )?;
+        }
+        ProjectAction::Render {
+            project,
+            output,
+            narration,
+            dirty_only,
+            pad_ms,
+            start_ms,
+            end_ms,
+        } => {
+            let (bundle, tl) = OtiodBundle::open(&project)?;
+            let sp = otio_to_screenplay(&tl)?;
+            let sp_anchor = bundle.root.join("content.otio");
+            let story = CompiledStory::compile_auto(&sp, &sp_anchor)?;
+            let range = if start_ms.is_some() || end_ms.is_some() {
+                resolve_cli_range(start_ms, end_ms, story.story_duration_ms)?
+            } else if dirty_only {
+                latest_dirty_range_ms(&bundle, pad_ms)?
+            } else {
+                None
+            };
+            let report = render_screenplay_range(&story, &output, narration.as_deref(), range)?;
+            emit_json(&report, compact)?;
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn run_library_action(action: Option<LibraryAction>, compact: bool) -> Result<()> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match action.unwrap_or(LibraryAction::List {
+        kind: None,
+        tag: None,
+    }) {
+        LibraryAction::List { kind, tag } => {
+            let entries = list_library_entries(&cwd, kind, tag.as_deref());
+            emit_json(&entries, compact)?;
+        }
+        LibraryAction::Show { id } => {
+            let Some(item) = find_library_item(&cwd, &id) else {
+                bail!(
+                    "Library item '{id}' not found. Run `stagecut library list` to browse available components."
+                );
+            };
+            emit_json(&item, compact)?;
+        }
+        LibraryAction::Save {
+            file,
+            id,
+            scope,
+            preview,
+        } => {
+            let saved = save_library_item_from_file(
+                &cwd,
+                &file,
+                scope,
+                id.as_deref(),
+                preview.as_deref(),
+            )?;
+            emit_json(&saved, compact)?;
+        }
+        LibraryAction::Delete { id, scope } => {
+            let removed = delete_library_item(&cwd, &id, scope)?;
+            emit_json(
+                &serde_json::json!({
+                    "deleted": id,
+                    "path": removed.to_string_lossy(),
+                }),
+                compact,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn run_template_action(action: TemplateAction, compact: bool) -> Result<()> {
+    match action {
+        TemplateAction::Instantiate {
+            source,
+            out,
+            vars,
+            fps,
+            preset,
+        } => {
+            if out.join("content.otio").exists() {
+                bail!("Refusing to overwrite existing project {}", out.display());
+            }
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let tpl = resolve_template_spec(&cwd, &source)?;
+            let mut bindings = BTreeMap::new();
+            for pair in vars {
+                let Some((k, v)) = pair.split_once('=') else {
+                    bail!("Invalid --var '{pair}': expected `slot_id=value`");
+                };
+                bindings.insert(k.trim().to_string(), v.to_string());
+            }
+            let receipt =
+                instantiate_template(&tpl, &bindings, &out, fps, preset.map(Into::into))?;
+            emit_json(
+                &serde_json::json!({
+                    "project": out.to_string_lossy(),
+                    "template_id": tpl.id,
+                    "receipt": receipt,
+                }),
+                compact,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn run_lut_action(action: LutAction, compact: bool) -> Result<()> {
+    match action {
+        LutAction::List => {
+            emit_json(
+                &serde_json::json!({ "presets": LutPreset::all_names() }),
+                compact,
+            )?;
+        }
+        LutAction::Generate {
+            preset,
+            output,
+            size,
+        } => {
+            let Some(lut_preset) = LutPreset::from_name(&preset) else {
+                bail!(
+                    "Unknown LUT preset '{preset}'. Available: {}",
+                    LutPreset::all_names().join(", ")
+                );
+            };
+            let lut = build_preset_lut(lut_preset, size)?;
+            lut.write_file(&output)?;
+            emit_json(
+                &serde_json::json!({
+                    "output": output.to_string_lossy(),
+                    "preset": lut_preset.as_str(),
+                    "title": lut.title,
+                    "size": lut.size,
+                    "entries": lut.data.len(),
+                }),
+                compact,
+            )?;
         }
     }
     Ok(())
@@ -1341,6 +1704,91 @@ mod tests {
             "demo.otiod",
             "--preset",
             "wechat"
+        ])
+        .is_ok());
+
+        // 0.8.0 director workflow commands: audit, analyze-ref, review-strip, library, template, slice render
+        assert!(Cli::try_parse_from(["stagecut", "audit", "demo.mp4", "--json"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "stagecut",
+            "analyze-ref",
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            "--out-template",
+            "ref_tpl.json",
+            "--out-sheet",
+            "ref_shots.png",
+            "--crop",
+            "100,80,1280,720",
+            "--auto-crop-bars",
+            "--start-ms",
+            "0",
+            "--end-ms",
+            "30000",
+            "--cookies-from-browser",
+            "edge",
+            "--json"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "stagecut",
+            "review-sheet",
+            "demo.mp4",
+            "-o",
+            "sheet.png",
+            "--blind"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "stagecut",
+            "review-strip",
+            "demo.mp4",
+            "--at-ms",
+            "1200",
+            "--count",
+            "6",
+            "--step-ms",
+            "67",
+            "-o",
+            "strip.png",
+            "--blind"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "stagecut",
+            "render",
+            "sp.json",
+            "--start-ms",
+            "1000",
+            "--end-ms",
+            "3000",
+            "-o",
+            "slice.mp4"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "stagecut",
+            "project",
+            "render",
+            "demo.otiod",
+            "-o",
+            "dirty.mp4",
+            "--dirty-only"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["stagecut", "library", "list", "--kind", "template"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "stagecut",
+            "template",
+            "instantiate",
+            "tpl_styleframe_dcc_reveal",
+            "-o",
+            "out.otiod",
+            "--var",
+            "styleframe_image=concept.png",
+            "--var",
+            "dcc_viewport_clip=blender.mp4",
+            "--var",
+            "final_render_clip=final.mp4"
         ])
         .is_ok());
     }

@@ -70,9 +70,9 @@ Use StageCut (`stagecut`) to turn live desktop/browser/DCC workflows, CLI instal
 
 ## Director Brief, Editing Craft & Pacing Rules
 
-- **Style Presets (`stagecut preset list`)**: Choose a coordinated preset (`tech_dark`, `kurzgesagt_cosmos`, `apple_clean`, `cyber_terminal`, `cinematic_vlog`, `wechat_friends_vlog`, `valorant_stylized`, `douyin_viral`, `vibe_poster`) before authoring JSON. See [Editing Craft](references/editing-craft.md).
-- **Non-Linear Editable Projects (`.otiod`) & 3D LUTs**: For multi-turn iteration without re-recording or rewriting whole JSON files, manage timelines via `stagecut project init / validate / inspect / apply-ops / undo / export-screenplay` (pure-Rust OpenTimelineIO v0.17+). Generate or export standard Iridas `.cube` 3D LUTs via `stagecut lut list` and `stagecut lut generate --preset <preset> -o look.cube`, or reference external `.cube` files via `edit.color.lut_path` + `lut_intensity` + `halation`.
-- **Director Brief (for >15 s or creative requests)**: Before recording or assembling a multi-scene piece, align on a concise beat table: **Target audience, Hook, Beat-by-beat visual & voiceover script, Audio/BGM plan, Output preset** (skip prompting if the user asked for a quick PR cut or said "just build it").
+- **Style Presets (`stagecut preset list`) & Motion Library (`stagecut library list`)**: Choose a coordinated preset (`tech_dark`, `kurzgesagt_cosmos`, `apple_clean`, `cyber_terminal`, `cinematic_vlog`, `wechat_friends_vlog`, `valorant_stylized`, `douyin_viral`, `vibe_poster`) and browse reusable camera curves, Vibe recipes, and `.otiod` templates (`stagecut library list --json`) before authoring from scratch. Save refined recipes back with `stagecut library save` so every production compounds. See [Editing Craft](references/editing-craft.md) and [Director Loop](references/director-loop.md).
+- **Reference Study & Non-Linear Projects (`.otiod`)**: When given a local reference video or public YouTube/Bilibili/Vimeo/direct HTTPS link, run `stagecut analyze-ref <video_or_url> --out-sheet ref_shots.png --out-template ref_tpl.json --json` (supports `--crop x,y,w,h`, `--auto-crop-bars`, `--start-ms/--end-ms`, and optional `--cookies-from-browser` with user-installed `yt-dlp`; for authenticated/restricted browser playback, never bypass login/CAPTCHA/DRM — instead capture 15–45 s from the user's real signed-in Chrome/Edge window with `stagecut record --window <HWND>` and analyze the cropped player region). For multi-turn iteration, use `stagecut project init / validate / inspect / apply-ops / undo / export-screenplay / render --dirty-only` (pure-Rust OpenTimelineIO v0.17+) and `stagecut template instantiate <id_or_file> -o project.otiod`. Generate standard Iridas `.cube` 3D LUTs via `stagecut lut list` and `stagecut lut generate --preset <preset> -o look.cube`.
+- **Director Brief, Concept Pitch & Styleframe Lock (for >15 s or creative requests)**: Before recording or assembling a multi-scene piece, propose 3–4 crisp concept pitches (or align on a beat table: **Target audience, Hook, Beat-by-beat visual & voiceover script, Audio/BGM plan, Output preset**), and lock 2–3 hero Styleframes (`stagecut frame` or ImageGen -> Blender/Maya via DCC-MCP) before full rendering (skip prompting if the user asked for a quick PR cut or said "just build it").
 - **Value-First Hook & Zero Static Dead Frames**: Open on the outcome, visual question, or crisp `TitleCard` — never on blank loading spinners. Never leave any frame visually static for >3.5 s (use zoom, tilt, micro-zoom, Ken Burns, animated diagrams, or typing).
 - **Audio-First Narration & Beat-First Timing**:
   - Explainers & tutorials with narration: write conversational `voiceover` per scene, run `stagecut narrate screenplay.json -o narration.json --out-screenplay paced.json` (uses neural Edge TTS / `uvx edge-tts` with offline `SystemTts` fallback) so scene durations auto-fit speech cleanly, then render with `--narration narration.json` (BGM auto-ducks `-14 dB`).
@@ -80,7 +80,7 @@ Use StageCut (`stagecut`) to turn live desktop/browser/DCC workflows, CLI instal
 - **Pre-Flight Gap Check**: Scan before delivering — never ship an explainer without spoken voiceover unless requested silent, >12 s narrative/promo reels without ducked BGM, or complex 3D/custom motion segments without offering `/hyperframes` + `/media-use` hybrid composition.
 - **Anti-Robotic Capture**: Wait for UI stabilization before acting, leave a 400–800 ms opening hold, pause 300–500 ms before clicks, sample drags smoothly (~25–35 ms), and hold 1.5–2.5 s on verified outcomes. Use [`stagecut storyboard`](references/storyboards.md) when marked screenshots or words to locate are provided.
 
-See [Editing Craft](references/editing-craft.md), [Ecosystem Interop](references/ecosystem-interop.md), [Demo formats](references/demo-formats.md), and [Tool demo production](references/tool-demo-production.md).
+See [Director Loop](references/director-loop.md), [Editing Craft](references/editing-craft.md), [Ecosystem Interop](references/ecosystem-interop.md), [Demo formats](references/demo-formats.md), and [Tool demo production](references/tool-demo-production.md).
 
 ## 1. Preflight & auto-bootstrap the StageCut CLI
 
@@ -201,26 +201,33 @@ stagecut annotate /abs/path/raw.png /abs/path/annotations.json -o /abs/path/anno
    - Default to **30 fps** (`render.fps = 30`, `record --fps 30`, `encode-capture --fps 30`) for smooth real-time playback unless the user explicitly requests a different frame rate or slowdown.
    - Keep burned-in segmented chapter bars **opt-in by default** (omit `edit.chapters` unless the user explicitly requests a chaptered progress bar). When requested, `edit.chapters` renders along the **top edge by default** (`edit.style.chapter_bar_position: "top"` so player bottom controls never cover it).
    - Hold on the outcome before fading out. Use `edit.cover.at_ms = 0` for an opening fade, and export a separate thumbnail from the clearest outcome.
-3. Run the **mandatory QA loop** before final encoding:
+3. Run the **mandatory pre-encode + post-render QA loop**:
 
    ```bash
+   # Pre-encode static lint & contact sheet (use --start-ms/--end-ms for fast slice previews while iterating)
    stagecut validate /abs/path/screenplay.json --json
    stagecut lint /abs/path/screenplay.json --json        # add --platform douyin for 9:16 social cuts
    stagecut review-sheet /abs/path/screenplay.json -o /abs/path/review.png --json
    ```
 
-   Fix every `lint` warning (fast captions, short holds, 9:16 safe-zone collisions, leaked tokens/paths; also act on `silent_explainer` advisories for concept videos), visually inspect the 3×3 `review.png` contact sheet (plus any specific `stagecut frame` exports as needed), and confirm legible text, clean framing, and accurate redactions.
-4. Synthesize narration (when using `voiceover` / `--from-captions`) and render to MP4, VP9 WebM, or seamless looping GIF:
+   Fix every `lint` warning (`caption_too_fast`, `static_scene_hold`, `multi_scene_ignored_overlay`, short holds, 9:16 safe-zone collisions, leaked tokens/paths; also act on `no_camera_motion` / `silent_explainer` advisories), and visually inspect the 3×3 `review.png` contact sheet.
+4. Synthesize narration (when using `voiceover` / `--from-captions`), render to MP4 / VP9 WebM / GIF, and run **post-render audit + script-blind muted review** on the encoded video:
 
    ```bash
    stagecut narrate /abs/path/screenplay.json -o /abs/path/narration.json --out-screenplay /abs/path/paced.json --json
    stagecut render /abs/path/paced.json --narration /abs/path/narration.json -o /abs/path/demo.mp4 --json
+   stagecut audit /abs/path/demo.mp4 --json
+   stagecut review-sheet /abs/path/demo.mp4 -o /abs/path/demo_blind_sheet.png --blind --json
+   stagecut review-strip /abs/path/demo.mp4 --at-ms 1500 --count 6 --step-ms 67 -o /abs/path/seam.png --blind --json
    ```
+
+   Resolve any `audit` warnings (`cadence_mismatch` stutter, `flash_frame`, `mid_video_black_gap`, `audio_clipping`, loudness extremes). Perform a **Two-Pass Blind Review** ([Director Loop](references/director-loop.md)): first inspect the encoded video/contact strips **muted and without screenplay bias** (list what actually moved, cuts, text legibility, privacy coverage), diff against the brief, then verify audio/narration sync unmuted.
 
 ## 4. Specialized workflows
 
 Read the reference matching your task:
 
+- **Director operating loop** (`analyze-ref`, concept pitches, Styleframe -> DCC -> StageCut, fast `--dirty-only`/slice iteration, `audit` + blind muted review, `library` / `template`): [Director loop](references/director-loop.md)
 - **Editing craft & coordinated style presets** (`stagecut preset`, hook timing, motion rhythm, 3-layer sound mix): [Editing craft](references/editing-craft.md)
 - **Vibe Motion & AI-image creative workflows** (model-agnostic image generation + `float_3d`, `beat_pulse`, `light_leak`, particles, kinetic headlines): [Vibe Motion](references/vibe-motion.md)
 - **HyperFrames, Remotion & `media-use` hybrid workflows**: [Ecosystem interop](references/ecosystem-interop.md)

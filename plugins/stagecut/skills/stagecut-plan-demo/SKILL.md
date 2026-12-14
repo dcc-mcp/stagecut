@@ -21,7 +21,9 @@ metadata:
 
 # Plan a Demo
 
-Read `stagecut profile show --json`, `stagecut preset list --json`, and `stagecut registry --json` for standing preferences, coordinated visual styles, and available effect manifests, then read the PR diff, `README.md`, or media folder context.
+Read `stagecut profile show --json`, `stagecut preset list --json`, `stagecut library list --json`, and `stagecut registry --json` for standing preferences, coordinated visual styles, reusable motion components/templates, and available effect manifests, then read the PR diff, `README.md`, or media folder context. If the user supplied a reference video, run `stagecut analyze-ref <ref.mp4> --json` first to extract its shot pacing, color mood, and beat alignment.
+
+**Multi-Concept Pitch (Creative / Launch Briefs):** For open-ended launches or creative reels (>15 s), offer 3–4 concise distinct concept pitches so the human director can pick or merge beats before heavy recording or rendering; for targeted PR demos or when asked to "just build it", proceed directly to a single shot list.
 
 **Context-Aware Guided Intake (Ask Only When Unclear):** If the request is broad or starts in a fresh session without clear platform, framing, or style context (e.g., "帮我做个视频" / "make a video"), ask **one concise bundled question** before drafting the shot list: (1) target platform/destination (`wechat`, `wecom`, `douyin`/`tiktok`/`shorts`, `xiaohongshu`, `youtube`, `bilibili4k`, `pr`, or custom), (2) visual framing (`fullscreen` for camera vlogs vs `studio_backdrop` for desktop/UI/DCC demos), (3) look & color grade (note that `wechat`/`wecom` vlogs optionally apply the calibrated `mobile_bright_film` 3D LUT by default via `--look auto`, or keep raw colors with `--look none`), and (4) audio/subtitles preference. Skip asking when the repository, PR diff, or user prompt already specifies these details.
 

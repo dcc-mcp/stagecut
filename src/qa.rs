@@ -9,9 +9,10 @@ use serde::Serialize;
 use tiny_skia::{FillRule, Paint, Pixmap, Stroke, Transform};
 
 use crate::annotation::{save_png_no_overwrite, validate_png_output_path};
+use crate::audit::{default_blind_review_checklist, FrameSignature};
 use crate::compositor::rounded_rect_path;
 use crate::fonts::FontChain;
-use crate::media::compose_frame_at_ms;
+use crate::media::{compose_frame_at_ms, inspect_video, VideoReader};
 use crate::model::CompiledStory;
 use crate::screenplay::{
     CaptionPosition, CardSpec, RenderPreset, Scene, Screenplay, TerminalInput, TerminalStep,
@@ -166,6 +167,109 @@ pub fn lint_screenplay(
         }
     }
 
+    // 4b. Static single-source camera check (no zoom, pan, or tilt over >= 5s walkthrough)
+    if story.compiled_scenes.is_empty() && dur >= 5000.0 {
+        let first_center = story.camera.first().map(|k| k.center_norm);
+        let has_camera_motion = story.camera.iter().any(|k| {
+            k.zoom > 1.02
+                || k.tilt_x.abs() > 0.25
+                || k.tilt_y.abs() > 0.25
+                || first_center.is_some_and(|fc| {
+                    (k.center_norm[0] - fc[0]).abs() > 0.015
+                        || (k.center_norm[1] - fc[1]).abs() > 0.015
+                })
+        });
+        if !has_camera_motion {
+            issues.push(LintIssue {
+                code: "no_camera_motion",
+                severity: LintSeverity::Info,
+                at_ms: 0,
+                message: format!(
+                    "Single-source recording ({:.1}s) has no camera zoom, pan, or 2.5D tilt",
+                    dur / 1000.0
+                ),
+                fix: "Add edit.camera keyframes ([hold, arrive, dwell, return] at 1.2x-1.6x) or run `stagecut auto-camera`".into(),
+            });
+        }
+    }
+
+    // 4c. Multi-scene static dead-frame check (>3.5s still image with no Ken Burns or Vibe motion)
+    if !screenplay.edit.scenes.is_empty() {
+        for (idx, sc) in screenplay.edit.scenes.iter().enumerate() {
+            if let Scene::Image {
+                duration_ms,
+                ken_burns,
+                vibe,
+                ..
+            } = sc
+            {
+                let has_vibe = vibe.as_ref().is_some_and(crate::vibe::is_vibe_active);
+                if *duration_ms > 3500 && ken_burns.is_none() && !has_vibe {
+                    let at_ms = story
+                        .compiled_scenes
+                        .get(idx)
+                        .map(|c| c.story_start_ms.round() as i64)
+                        .unwrap_or(0);
+                    issues.push(LintIssue {
+                        code: "static_scene_hold",
+                        severity: LintSeverity::Warning,
+                        at_ms,
+                        message: format!(
+                            "Image scene #{idx} holds statically for {:.1}s (>3.5s) with no Ken Burns drift or Vibe motion",
+                            *duration_ms as f64 / 1000.0
+                        ),
+                        fix: "Add `ken_burns: { \"kind\": \"zoom_in\" }` or `vibe` motion, or trim duration <= 3500 ms".into(),
+                    });
+                }
+            }
+        }
+
+        // 4d. Warn when single-source-only overlays are attached to a multi-scene screenplay
+        let mut ignored = Vec::new();
+        if !screenplay.edit.camera.is_empty() {
+            ignored.push("edit.camera");
+        }
+        if !screenplay.edit.spotlights.is_empty() {
+            ignored.push("edit.spotlights");
+        }
+        if !screenplay.edit.highlights.is_empty() {
+            ignored.push("edit.highlights");
+        }
+        if !screenplay.edit.insets.is_empty() {
+            ignored.push("edit.insets");
+        }
+        if !ignored.is_empty() {
+            issues.push(LintIssue {
+                code: "multi_scene_ignored_overlay",
+                severity: LintSeverity::Warning,
+                at_ms: 0,
+                message: format!(
+                    "Multi-scene screenplay defines {} which only bind to single-source recording coordinates and are not applied to edit.scenes",
+                    ignored.join(", ")
+                ),
+                fix: "Use a single-source screenplay for pointer/spotlight/camera/inset walkthroughs, or pre-render the UI clip with overlays and stitch it into edit.sources".into(),
+            });
+        }
+
+        // 4e. Verify multi-scene redactions sit inside output canvas bounds
+        let cw = story.output_width as f64;
+        let ch = story.output_height as f64;
+        for red in &screenplay.edit.redactions {
+            if red.rect.x >= cw || red.rect.y >= ch || red.rect.x + red.rect.width <= 0.0 || red.rect.y + red.rect.height <= 0.0 {
+                issues.push(LintIssue {
+                    code: "redaction_out_of_bounds",
+                    severity: LintSeverity::Warning,
+                    at_ms: red.start_ms,
+                    message: format!(
+                        "Multi-scene redaction rect ({:.0},{:.0} {:.0}x{:.0}) lies outside output canvas {}x{}",
+                        red.rect.x, red.rect.y, red.rect.width, red.rect.height, story.output_width, story.output_height
+                    ),
+                    fix: "Specify multi-scene edit.redactions coordinates in output canvas pixels".into(),
+                });
+            }
+        }
+    }
+
     // 5. Missing fade_in / fade_out on multi-scene exports
     if story.compiled_scenes.len() >= 2 && (story.fade_in_ms.is_none() || story.fade_out_ms.is_none()) {
         issues.push(LintIssue {
@@ -271,6 +375,10 @@ pub struct ReviewSheetReport {
     pub frames: usize,
     pub timestamps_ms: Vec<i64>,
     pub dimensions: [u32; 2],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub motion_mads: Vec<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blind_review_checklist: Option<Vec<String>>,
 }
 
 /// Render up to 9 salient timestamps into a labeled 3x3 contact-sheet PNG for rapid Agent QA.
@@ -280,12 +388,135 @@ pub fn render_review_sheet(story: &CompiledStory, output_path: &Path) -> Result<
     if timestamps.is_empty() {
         bail!("No frames available for review sheet");
     }
+    let mut frames = Vec::with_capacity(timestamps.len());
+    for &ts in &timestamps {
+        frames.push((ts, compose_frame_at_ms(story, ts)?));
+    }
+    compose_contact_sheet(
+        &frames,
+        story.output_width,
+        story.output_height,
+        3,
+        480,
+        output_path,
+        false,
+        false,
+    )
+}
 
-    let cols = 3_u32;
-    let rows = ((timestamps.len() as u32) + cols - 1) / cols;
-    let tile_w = 480_u32;
-    let aspect = story.output_height as f64 / story.output_width.max(1) as f64;
-    let tile_h = ((tile_w as f64 * aspect).round() as u32).clamp(180, 860);
+/// Render a 3x3 contact-sheet PNG directly from an encoded `.mp4`/`.webm` video so visual QA
+/// inspects the real post-encode pixels (catching compression artifacts, color shifts, cover flashes).
+pub fn render_review_sheet_from_video(
+    video_path: &Path,
+    output_path: &Path,
+    blind: bool,
+) -> Result<ReviewSheetReport> {
+    validate_png_output_path(output_path)?;
+    let info = inspect_video(video_path)?;
+    let dur = info.duration_ms.floor().max(0.0) as i64;
+    let mut timestamps = Vec::with_capacity(9);
+    if dur <= 0 {
+        timestamps.push(0);
+    } else {
+        for i in 0..9 {
+            let t = if i == 8 {
+                (dur - 120).max(0)
+            } else {
+                ((dur as f64 * i as f64) / 8.0).round() as i64
+            };
+            if timestamps.last().copied() != Some(t) {
+                timestamps.push(t.clamp(0, dur));
+            }
+        }
+    }
+    let mut reader = VideoReader::open(video_path)?;
+    let mut frames = Vec::with_capacity(timestamps.len());
+    for &ts in &timestamps {
+        let img = reader.frame_at(ts as f64)?.clone();
+        frames.push((ts, img));
+    }
+    compose_contact_sheet(&frames, info.width, info.height, 3, 480, output_path, blind, false)
+}
+
+/// Render a high-resolution micro-burst temporal strip from a screenplay around `at_ms`
+/// for auditing drags, clicks, transitions, and frame-to-frame motion smoothness.
+pub fn render_review_strip_from_story(
+    story: &CompiledStory,
+    at_ms: i64,
+    count: usize,
+    step_ms: i64,
+    output_path: &Path,
+    blind: bool,
+) -> Result<ReviewSheetReport> {
+    validate_png_output_path(output_path)?;
+    let n = count.clamp(2, 12);
+    let step = step_ms.max(1);
+    let dur = story.story_duration_ms.floor().max(0.0) as i64;
+    let start = at_ms.clamp(0, dur);
+    let mut frames = Vec::with_capacity(n);
+    for i in 0..n {
+        let ts = (start + (i as i64) * step).clamp(0, dur);
+        frames.push((ts, compose_frame_at_ms(story, ts)?));
+    }
+    let cols = if n <= 4 { n as u32 } else { 3 };
+    compose_contact_sheet(
+        &frames,
+        story.output_width,
+        story.output_height,
+        cols,
+        640,
+        output_path,
+        blind,
+        true,
+    )
+}
+
+/// Render a high-resolution micro-burst temporal strip directly from an encoded video around `at_ms`.
+pub fn render_review_strip_from_video(
+    video_path: &Path,
+    at_ms: i64,
+    count: usize,
+    step_ms: i64,
+    output_path: &Path,
+    blind: bool,
+) -> Result<ReviewSheetReport> {
+    validate_png_output_path(output_path)?;
+    let info = inspect_video(video_path)?;
+    let n = count.clamp(2, 12);
+    let step = step_ms.max(1);
+    let dur = info.duration_ms.floor().max(0.0) as i64;
+    let start = at_ms.clamp(0, dur);
+    let mut reader = VideoReader::open(video_path)?;
+    let mut frames = Vec::with_capacity(n);
+    for i in 0..n {
+        let ts = (start + (i as i64) * step).clamp(0, dur);
+        let img = reader.frame_at(ts as f64)?.clone();
+        frames.push((ts, img));
+    }
+    let cols = if n <= 4 { n as u32 } else { 3 };
+    compose_contact_sheet(&frames, info.width, info.height, cols, 640, output_path, blind, true)
+}
+
+/// Render an arbitrary list of `(label, frame)` tiles into a crisp 3-column studio contact sheet PNG
+/// (used by `stagecut analyze-ref --out-sheet` for shot-by-shot visual reference storyboards).
+pub(crate) fn render_custom_labeled_sheet(
+    items: &[(String, RgbaImage)],
+    tile_w: u32,
+    output_path: &Path,
+) -> Result<[u32; 2]> {
+    validate_png_output_path(output_path)?;
+    if items.is_empty() {
+        bail!("No frames available for storyboard sheet");
+    }
+    let cols = if items.len() <= 2 {
+        items.len() as u32
+    } else {
+        3_u32
+    };
+    let rows = ((items.len() as u32) + cols - 1) / cols;
+    let first = &items[0].1;
+    let aspect = first.height() as f64 / first.width().max(1) as f64;
+    let tile_h = ((tile_w as f64 * aspect).round() as u32).clamp(180, 960);
     let pad = 16_u32;
     let sheet_w = cols * tile_w + (cols + 1) * pad;
     let sheet_h = rows * tile_h + (rows + 1) * pad;
@@ -293,18 +524,18 @@ pub fn render_review_sheet(story: &CompiledStory, output_path: &Path) -> Result<
     let mut sheet = RgbaImage::from_pixel(sheet_w, sheet_h, Rgba([16, 19, 25, 255]));
     let fonts = FontChain::default_ui();
 
-    for (idx, &ts) in timestamps.iter().enumerate() {
-        let frame = compose_frame_at_ms(story, ts)?;
-        let thumb = imageops::resize(&frame, tile_w, tile_h, imageops::FilterType::Triangle);
+    for (idx, (label, frame)) in items.iter().enumerate() {
+        let thumb = imageops::resize(frame, tile_w, tile_h, imageops::FilterType::Triangle);
         let col = (idx as u32) % cols;
         let row = (idx as u32) / cols;
         let ox = pad + col * (tile_w + pad);
         let oy = pad + row * (tile_h + pad);
         imageops::replace(&mut sheet, &thumb, ox.into(), oy.into());
 
-        // Crisp border around tile
         if let Some(mut pm) = Pixmap::new(sheet_w, sheet_h) {
-            if let Some(border) = rounded_rect_path(ox as f32, oy as f32, tile_w as f32, tile_h as f32, 6.0) {
+            if let Some(border) =
+                rounded_rect_path(ox as f32, oy as f32, tile_w as f32, tile_h as f32, 6.0)
+            {
                 let mut bp = Paint::default();
                 bp.anti_alias = true;
                 bp.set_color_rgba8(74, 86, 108, 190);
@@ -312,7 +543,97 @@ pub fn render_review_sheet(story: &CompiledStory, output_path: &Path) -> Result<
                 st.width = 1.5;
                 pm.stroke_path(&border, &bp, &st, Transform::identity(), None);
             }
-            let label = format!("#{}  {:.2}s", idx + 1, ts as f64 / 1000.0);
+            let max_lw = (tile_w as f32 - 16.0).max(40.0);
+            let lw = (fonts.measure_text_width(label, 13.5) + 16.0).min(max_lw);
+            if let Some(pill) = rounded_rect_path(ox as f32 + 8.0, oy as f32 + 8.0, lw, 24.0, 12.0)
+            {
+                let mut fp = Paint::default();
+                fp.anti_alias = true;
+                fp.set_color_rgba8(12, 14, 20, 224);
+                pm.fill_path(&pill, &fp, FillRule::Winding, Transform::identity(), None);
+            }
+            composite_pm(&mut sheet, &pm);
+            fonts.draw_text_centered_y(
+                &mut sheet,
+                label,
+                ox as f32 + 16.0,
+                oy as f32 + 20.0,
+                13.5,
+                [245, 248, 255],
+                1.0,
+            );
+        }
+    }
+
+    save_png_no_overwrite(&sheet, output_path)?;
+    Ok([sheet_w, sheet_h])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_contact_sheet(
+    frames: &[(i64, RgbaImage)],
+    src_w: u32,
+    src_h: u32,
+    cols: u32,
+    tile_w: u32,
+    output_path: &Path,
+    blind: bool,
+    show_motion_delta: bool,
+) -> Result<ReviewSheetReport> {
+    if frames.is_empty() {
+        bail!("No frames available for review sheet");
+    }
+    let cols = cols.max(1);
+    let rows = ((frames.len() as u32) + cols - 1) / cols;
+    let aspect = src_h as f64 / src_w.max(1) as f64;
+    let tile_h = ((tile_w as f64 * aspect).round() as u32).clamp(180, 960);
+    let pad = 16_u32;
+    let sheet_w = cols * tile_w + (cols + 1) * pad;
+    let sheet_h = rows * tile_h + (rows + 1) * pad;
+
+    let mut sheet = RgbaImage::from_pixel(sheet_w, sheet_h, Rgba([16, 19, 25, 255]));
+    let fonts = FontChain::default_ui();
+
+    let mut motion_mads = Vec::with_capacity(frames.len());
+    let mut prev_sig: Option<FrameSignature> = None;
+    let mut timestamps = Vec::with_capacity(frames.len());
+
+    for (idx, (ts, frame)) in frames.iter().enumerate() {
+        timestamps.push(*ts);
+        let sig = FrameSignature::extract(*ts as f64, frame);
+        let mad = prev_sig
+            .as_ref()
+            .map(|p| (p.luma_mad(&sig) * 100.0).round() / 100.0)
+            .unwrap_or(0.0);
+        motion_mads.push(mad);
+        prev_sig = Some(sig);
+
+        let thumb = imageops::resize(frame, tile_w, tile_h, imageops::FilterType::Triangle);
+        let col = (idx as u32) % cols;
+        let row = (idx as u32) / cols;
+        let ox = pad + col * (tile_w + pad);
+        let oy = pad + row * (tile_h + pad);
+        imageops::replace(&mut sheet, &thumb, ox.into(), oy.into());
+
+        // Crisp border & timestamp pill around each tile
+        if let Some(mut pm) = Pixmap::new(sheet_w, sheet_h) {
+            if let Some(border) =
+                rounded_rect_path(ox as f32, oy as f32, tile_w as f32, tile_h as f32, 6.0)
+            {
+                let mut bp = Paint::default();
+                bp.anti_alias = true;
+                bp.set_color_rgba8(74, 86, 108, 190);
+                let mut st = Stroke::default();
+                st.width = 1.5;
+                pm.stroke_path(&border, &bp, &st, Transform::identity(), None);
+            }
+            let label = if !blind && show_motion_delta && idx > 0 {
+                format!("#{}  {:.3}s  Δ{:.1}", idx + 1, *ts as f64 / 1000.0, mad)
+            } else if show_motion_delta {
+                format!("#{}  {:.3}s", idx + 1, *ts as f64 / 1000.0)
+            } else {
+                format!("#{}  {:.2}s", idx + 1, *ts as f64 / 1000.0)
+            };
             let lw = fonts.measure_text_width(&label, 14.0) + 16.0;
             if let Some(pill) = rounded_rect_path(ox as f32 + 8.0, oy as f32 + 8.0, lw, 24.0, 12.0) {
                 let mut fp = Paint::default();
@@ -340,6 +661,8 @@ pub fn render_review_sheet(story: &CompiledStory, output_path: &Path) -> Result<
         frames: timestamps.len(),
         timestamps_ms: timestamps,
         dimensions: [sheet_w, sheet_h],
+        motion_mads: if show_motion_delta { motion_mads } else { Vec::new() },
+        blind_review_checklist: blind.then(default_blind_review_checklist),
     })
 }
 

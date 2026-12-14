@@ -2,9 +2,9 @@
 
 Apply these production rules to every video so output feels directed rather than mechanically assembled.
 
-## 1. Six Coordinated Style Presets (`stagecut preset`)
+## 1. Nine Coordinated Style Presets (`stagecut preset`)
 
-Run `stagecut preset list --json` or `stagecut preset show <id> --json` before drafting `screenplay.json` so backdrop, accent, diagram theme, color grade, caption style, transition, and neural voice match harmoniously:
+Run `stagecut preset list --json` or `stagecut preset show <id> --json` (and `stagecut library list --json` for reusable motion components) before drafting `screenplay.json` so backdrop, accent, diagram theme, color grade, caption style, transition, and neural voice match harmoniously:
 
 | Preset ID | Vibe & Visual Tokens | Ideal Scenarios |
 | --- | --- | --- |
@@ -13,6 +13,8 @@ Run `stagecut preset list --json` or `stagecut preset show <id> --json` before d
 | `apple_clean` | `dawn` backdrop, `#2563eb`, `paper` light diagrams, dark glass `pill` captions, `slide_left` | Protocol breakdowns, PR before/afters, browser tutorials |
 | `cyber_terminal` | `ocean`, `#38bdf8`, `blueprint` diagrams, `Catppuccin Mocha` terminal, `whip_pan`, keycaps | CLI installs, SDK quickstarts, API debugging |
 | `cinematic_vlog` | `cinematic_teal_orange` look, grain + vignette, `BlurFill`, `KenBurns`, `whip_pan` | Travel vlogs, behind-the-scenes studio reels |
+| `wechat_friends_vlog` | Full-bleed 1080p BT.709, `mobile_bright_film` 3D LUT (+0.4 EV lift), `film_burn_leak` | WeChat Moments, WeCom sharing, bright mobile OLED vlogs |
+| `valorant_stylized` | Kuwahara brushwork, Sobel obsidian ink, 45° halftones, `valorant_graphic` LUT, `diagonal_slash` | Stylized game-art montages, high-energy reels, graphic teasers |
 | `douyin_viral` | `1080×1920`, `#facc15`, `bold_pop` (kinetic active-word scale), beat-cut transitions | Douyin, TikTok, YouTube Shorts high-retention cuts |
 | `vibe_poster` | `dusk`, `#38bdf8`, `float_3d` + `beat_pulse` + `light_leak` + `embers` + `glitch_split` | AI art openers, hype trailers, creative explainer hooks |
 
@@ -35,4 +37,4 @@ Run `stagecut preset list --json` or `stagecut preset show <id> --json` before d
   - Same-context step progression → `crossfade` (`240–300 ms`) or `slide_left` (`260 ms`).
   - Scene jump / beat drop → `whip_pan` (`220–260 ms`) or `zoom_through` (`260–320 ms`).
   - Section reset → `dip_to_black` (`360 ms`).
-- **Pre-Flight Self-Audit**: Always run `stagecut lint` + `stagecut review-sheet` before final render. If `lint` reports `silent_explainer`, `no_camera_motion`, or `fast_captions`, fix them or proactively suggest the upgrade before delivering.
+- **Pre-Flight & Post-Render Self-Audit**: Always run `stagecut lint` + `stagecut review-sheet` before encoding, and `stagecut audit final.mp4 --json` + `stagecut review-sheet final.mp4 --blind` (and `stagecut review-strip` on cuts/drags) **after** encoding. Fix `lint` findings (`caption_too_fast`, `static_scene_hold`, `multi_scene_ignored_overlay`, `no_camera_motion`, `silent_explainer`, `potential_secret_or_local_path`) and `audit` warnings (`cadence_mismatch`, `flash_frame`, `mid_video_black_gap`, `audio_clipping`, loudness extremes). See [Director Loop](director-loop.md).

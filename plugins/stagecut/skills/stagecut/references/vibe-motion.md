@@ -3,7 +3,8 @@
 StageCut strictly separates **Truthful Evidence** from **Creative Motion Design**:
 
 - **Real Software, CLI, PR & DCC-MCP Demos** (`record`, `record-cli`, `cua`, `Compare`): always record real interfaces and real runs; never replace actual software UI with synthetic AI illustrations.
-- **Science Explainers, Product Hype Openers, Brand Promos & Vlog Chapter Hooks**: pair bespoke AI-generated illustrations (clean artwork, zero baked gibberish text, generous negative space) with StageCut's pure-Rust **Vibe Motion** shader/typography engine (`scene.vibe`) + neural voiceover (`stagecut narrate`).
+- **Styleframe-First -> 3D / DCC Production** (`tpl_styleframe_dcc_reveal`): generate a clean, text-free target **Styleframe** image first to lock silhouette, lighting, and palette, then reconstruct and animate the actual 3D scene in **Blender / Maya / Houdini** via `dccmcp`, verify visual parity, and stitch the reveal in StageCut. See [Director Loop](director-loop.md).
+- **Science Explainers, Product Hype Openers, Brand Promos & Vlog Chapter Hooks**: pair bespoke AI-generated illustrations (clean artwork, zero baked gibberish text, generous negative space) with StageCut's pure-Rust **Vibe Motion** shader/typography engine (`scene.vibe`) + neural voiceover (`stagecut narrate`), and save proven stacks into `stagecut library` (`stagecut library list --kind vibe_recipe`).
 
 ## 1. Model-Agnostic Image Generation Routing
 
