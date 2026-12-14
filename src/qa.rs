@@ -382,7 +382,14 @@ pub struct ReviewSheetReport {
 }
 
 /// Render up to 9 salient timestamps into a labeled 3x3 contact-sheet PNG for rapid Agent QA.
-pub fn render_review_sheet(story: &CompiledStory, output_path: &Path) -> Result<ReviewSheetReport> {
+///
+/// When `blind` is true, frame labels omit motion deltas and the report carries the
+/// script-blind review checklist, matching the encoded-video path.
+pub fn render_review_sheet(
+    story: &CompiledStory,
+    output_path: &Path,
+    blind: bool,
+) -> Result<ReviewSheetReport> {
     validate_png_output_path(output_path)?;
     let timestamps = select_salient_timestamps(story);
     if timestamps.is_empty() {
@@ -399,7 +406,7 @@ pub fn render_review_sheet(story: &CompiledStory, output_path: &Path) -> Result<
         3,
         480,
         output_path,
-        false,
+        blind,
         false,
     )
 }

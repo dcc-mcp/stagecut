@@ -38,7 +38,7 @@ use stagecut::otio::{
 use stagecut::presets::{find_preset, list_presets};
 use stagecut::profile::{load_profile, save_profile};
 use stagecut::project::{
-    apply_commands, effect_manifest_registry, inspect_project, instantiate_template,
+    apply_commands, effect_manifest_registry, inspect_project, instantiate_template_from,
     latest_dirty_range_ms, undo_last, EditCommand,
 };
 use stagecut::qa::{
@@ -947,7 +947,7 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
                 render_review_sheet_from_video(&screenplay, &output, blind)?
             } else {
                 let story = load_and_compile(&screenplay)?;
-                render_review_sheet(&story, &output)?
+                render_review_sheet(&story, &output, blind)?
             };
             emit_json(&report, compact)?;
         }
@@ -1381,7 +1381,7 @@ fn run_template_action(action: TemplateAction, compact: bool) -> Result<()> {
                 bindings.insert(k.trim().to_string(), v.to_string());
             }
             let receipt =
-                instantiate_template(&tpl, &bindings, &out, fps, preset.map(Into::into))?;
+                instantiate_template_from(&cwd, &tpl, &bindings, &out, fps, preset.map(Into::into))?;
             emit_json(
                 &serde_json::json!({
                     "project": out.to_string_lossy(),

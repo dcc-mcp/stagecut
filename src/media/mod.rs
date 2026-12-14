@@ -37,7 +37,7 @@ use crate::ffmpeg_ffi::{
 use crate::graphics::Graphics;
 use crate::media::audio::{
     extract_filtered_audio_f32, pcm_buffer, verify_rendered_audio_for_codec, AudioStreamEncoder,
-    AUDIO_SAMPLE_RATE,
+    AudioWindow, AUDIO_SAMPLE_RATE,
 };
 use crate::model::{CompiledCompareSide, CompiledScene, CompiledSceneKind, CompiledStory};
 use crate::screenplay::{Cover, DesktopPreset, FitMode, KenBurnsSpec, SpeedRamp};
@@ -1415,52 +1415,86 @@ pub fn render_screenplay_range(
         .context("Audio duration exceeds the supported range")?
         .max(1);
 
-    let base_audio = if !story.compiled_scenes.is_empty() {
-        extract_scene_audio(story, story_audio_samples)?
+    // A short slice of a silent story must not allocate full-story PCM (e.g. a one-second
+    // preview of a 12-minute image-only story). Detect whether any source can contribute
+    // audio and skip all PCM work entirely when none can.
+    let scene_has_audio = story.compiled_scenes.iter().any(|sc| {
+        matches!(
+            &sc.kind,
+            CompiledSceneKind::Clip { audio_streams, audio_gain, speed_ramp, speed, .. }
+                if *audio_streams > 0 && *audio_gain > 1e-4 && speed_ramp.is_none()
+                    && (*speed - 1.0).abs() <= 1e-3
+        )
+    });
+    let source_audio_present = story.compiled_scenes.is_empty()
+        && story.audio_source_track.is_some()
+        && story.audio_source_range_ms.is_some();
+    let narration_has_audio = narration
+        .as_ref()
+        .is_some_and(|plan| plan.has_audio_cues());
+    let soundscape_present = story.sound.as_ref().is_some_and(|s| {
+        s.bgm.is_some()
+            || s.sfx.is_some_and(|fx| fx.gain > 1e-4 && (fx.clicks || fx.keystrokes || fx.transitions))
+    });
+
+    let prepared_audio = if !scene_has_audio
+        && !source_audio_present
+        && !narration_has_audio
+        && !soundscape_present
+    {
+        None
     } else {
-        match (story.audio_source_track, story.audio_source_range_ms) {
-            (Some(track), Some((start, end))) => Some(extract_filtered_audio_f32(
+        // Bound every PCM allocation to the rendered window. For a full render this is the
+        // whole story; for a slice it is only the requested sample range, preserving
+        // story-time offsets via `AudioWindow::local`.
+        let window = if is_slice {
+            let ws = audio_samples(start_frame as i64).max(0);
+            let we = audio_samples(end_frame as i64).max(ws + 1);
+            AudioWindow::new(ws, we - ws)
+        } else {
+            AudioWindow::new(0, story_audio_samples)
+        };
+
+        let base_audio = if !story.compiled_scenes.is_empty() {
+            extract_scene_audio(story, window)?
+        } else if let (Some(track), Some((start, end))) =
+            (story.audio_source_track, story.audio_source_range_ms)
+        {
+            // Read only the window's source-time slice rather than the entire source.
+            let src_start = start + window.start_ms() as i64;
+            let src_end = end.min(src_start + (window.len as f64 * 1000.0
+                / AUDIO_SAMPLE_RATE as f64).ceil() as i64);
+            Some(extract_filtered_audio_f32(
                 &story.source_path,
                 track,
-                start,
-                end,
-                story_audio_samples,
-            )?),
-            _ => None,
-        }
-    };
-
-    let prepared_audio = if let Some(sound) = &story.sound {
-        let voice_pcm = match &narration {
-            Some(plan) => plan.extract_voice_only_pcm(story_audio_samples)?,
-            None => None,
+                src_start,
+                src_end,
+                window.len,
+            )?)
+        } else {
+            None
         };
-        let src_gain = narration.as_ref().map_or(1.0, |n| n.source_audio_gain());
-        Some(sfx::mix_soundscape(
-            story,
-            Some(sound),
-            base_audio,
-            voice_pcm.as_deref(),
-            story_audio_samples,
-            src_gain,
-        )?)
-    } else {
-        match narration {
-            Some(plan) => plan.mix_audio(base_audio, story_audio_samples)?,
-            None => base_audio,
+
+        if let Some(sound) = &story.sound {
+            let voice_pcm = match &narration {
+                Some(plan) => plan.extract_voice_only_pcm(window)?,
+                None => None,
+            };
+            let src_gain = narration.as_ref().map_or(1.0, |n| n.source_audio_gain());
+            Some(sfx::mix_soundscape(
+                story,
+                Some(sound),
+                base_audio,
+                voice_pcm.as_deref(),
+                window,
+                src_gain,
+            )?)
+        } else {
+            match narration {
+                Some(plan) => plan.mix_audio(base_audio, window)?,
+                None => base_audio,
+            }
         }
-    };
-    let prepared_audio = if is_slice {
-        prepared_audio.map(|(pcm, ch)| {
-            let ch_u = ch.max(1) as usize;
-            let a_start = (audio_samples(start_frame as i64).max(0) as usize) * ch_u;
-            let a_end = (audio_samples(end_frame as i64).max(0) as usize) * ch_u;
-            let s = a_start.min(pcm.len());
-            let e = a_end.clamp(s, pcm.len());
-            (pcm[s..e].to_vec(), ch)
-        })
-    } else {
-        prepared_audio
     };
     let audio_channels = prepared_audio.as_ref().map(|(_, ch)| *ch);
     let compositor = Compositor::new(story);
@@ -2155,10 +2189,11 @@ fn apply_clip_transition_if_active(
     Ok(current_frame)
 }
 
-fn extract_scene_audio(story: &CompiledStory, story_samples: i64) -> Result<Option<(Vec<f32>, i32)>> {
+fn extract_scene_audio(story: &CompiledStory, window: AudioWindow) -> Result<Option<(Vec<f32>, i32)>> {
     let mut has_any = false;
-    let (mut mixed, len) = pcm_buffer(story_samples, 2)?;
+    let (mut mixed, len) = pcm_buffer(window.len, 2)?;
     mixed.resize(len, 0.0);
+    let sample_per_ms = AUDIO_SAMPLE_RATE as f64 / 1000.0;
 
     for sc in &story.compiled_scenes {
         if let CompiledSceneKind::Clip {
@@ -2179,28 +2214,29 @@ fn extract_scene_audio(story: &CompiledStory, story_samples: i64) -> Result<Opti
             {
                 continue;
             }
-            let start_sample = ((sc.story_start_ms / 1000.0) * AUDIO_SAMPLE_RATE as f64)
-                .round()
-                .max(0.0) as i64;
-            let end_sample = ((sc.story_end_ms / 1000.0) * AUDIO_SAMPLE_RATE as f64)
-                .round()
-                .min(story_samples as f64) as i64;
+            // Intersect the scene's story interval with the rendered window so a short
+            // slice never decodes the full story's audio or indexes past the small buffer.
+            let scene_start = (sc.story_start_ms as f64 * sample_per_ms).round().max(0.0) as i64;
+            let scene_end = (sc.story_end_ms as f64 * sample_per_ms).round() as i64;
+            let start_sample = scene_start.max(window.start);
+            let end_sample = scene_end.min(window.end());
             let count = end_sample - start_sample;
             if count <= 0 {
                 continue;
             }
-            if let Ok((pcm, ch)) = extract_filtered_audio_f32(
-                source_path,
-                0,
-                *source_start_ms,
-                *source_end_ms,
-                count,
-            ) {
+            let skip_ms = ((start_sample - scene_start) as f64 / sample_per_ms).round() as i64;
+            let read_start = *source_start_ms + skip_ms;
+            let read_end =
+                (*source_end_ms).min(read_start + (count as f64 / sample_per_ms).ceil() as i64);
+            if let Ok((pcm, ch)) =
+                extract_filtered_audio_f32(source_path, 0, read_start, read_end, count)
+            {
                 has_any = true;
                 let ch = ch.max(1) as usize;
                 let frames = (count as usize).min(pcm.len() / ch);
+                let local = window.local(start_sample).max(0) as usize;
                 for f in 0..frames {
-                    let dst_f = start_sample as usize + f;
+                    let dst_f = local + f;
                     if dst_f * 2 + 1 >= mixed.len() {
                         break;
                     }
