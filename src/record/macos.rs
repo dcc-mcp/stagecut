@@ -76,6 +76,7 @@ extern "C" {
         display_count: *mut u32,
     ) -> CGError;
     fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
+    fn CGDisplayIsOnline(display: CGDirectDisplayID) -> u32;
     fn CGDisplayCreateImage(display: CGDirectDisplayID) -> CGImageRef;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: CGWindowID) -> CFArrayRef;
     fn CGWindowListCreateImage(
@@ -403,9 +404,13 @@ pub fn capture_frame(source: &Source, _cursor: CursorMode) -> Result<RgbaImage> 
     }
 }
 
+enum MacCaptureTarget {
+    Display(CGDirectDisplayID),
+    Window(CGWindowID),
+}
+
 struct MacCaptureSession {
-    source: Source,
-    cursor: CursorMode,
+    target: MacCaptureTarget,
 }
 
 impl PlatformCaptureSession for MacCaptureSession {
@@ -414,16 +419,45 @@ impl PlatformCaptureSession for MacCaptureSession {
     }
 
     fn next_frame(&mut self) -> Result<CapturedFrame> {
-        match capture_frame(&self.source, self.cursor) {
-            Ok(img) => Ok(CapturedFrame::Image(img)),
-            Err(_) => Ok(CapturedFrame::SourceEnded),
+        if !has_screen_recording_permission() {
+            bail!("Screen Recording permission was revoked during capture");
+        }
+        match self.target {
+            MacCaptureTarget::Display(display_id) => {
+                if unsafe { CGDisplayIsOnline(display_id) } == 0 {
+                    return Ok(CapturedFrame::SourceEnded);
+                }
+                let img = unsafe { CGDisplayCreateImage(display_id) };
+                if img.is_null() {
+                    if unsafe { CGDisplayIsOnline(display_id) } == 0 {
+                        return Ok(CapturedFrame::SourceEnded);
+                    }
+                    bail!("CoreGraphics failed to capture display {display_id}");
+                }
+                Ok(CapturedFrame::Image(cgimage_to_rgba(img)?))
+            }
+            MacCaptureTarget::Window(win_id) => {
+                let img = unsafe {
+                    CGWindowListCreateImage(
+                        CG_RECT_NULL,
+                        K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW,
+                        win_id,
+                        K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING
+                            | K_CG_WINDOW_IMAGE_NOMINAL_RESOLUTION,
+                    )
+                };
+                if img.is_null() {
+                    return Ok(CapturedFrame::SourceEnded);
+                }
+                Ok(CapturedFrame::Image(cgimage_to_rgba(img)?))
+            }
         }
     }
 }
 
 pub fn start_session(
     source: Source,
-    cursor: CursorMode,
+    _cursor: CursorMode,
     _fps: u32,
     system_audio: bool,
 ) -> Result<Box<dyn PlatformCaptureSession>> {
@@ -439,5 +473,25 @@ pub fn start_session(
              System Settings > Privacy & Security > Screen Recording (outside any sandbox)."
         );
     }
-    Ok(Box::new(MacCaptureSession { source, cursor }))
+    let target = match source.kind {
+        SourceKind::Screen => {
+            let idx: usize = source
+                .id
+                .parse()
+                .map_err(|_| anyhow!("Invalid screen id '{}'", source.id))?;
+            let displays = active_display_ids();
+            let display_id = *displays
+                .get(idx)
+                .ok_or_else(|| anyhow!("Display '{}' is no longer active", source.id))?;
+            MacCaptureTarget::Display(display_id)
+        }
+        SourceKind::Window => {
+            let win_id: CGWindowID = source
+                .id
+                .parse()
+                .map_err(|_| anyhow!("Invalid window id '{}'", source.id))?;
+            MacCaptureTarget::Window(win_id)
+        }
+    };
+    Ok(Box::new(MacCaptureSession { target }))
 }

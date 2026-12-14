@@ -14,7 +14,9 @@ use super::{
 };
 use anyhow::{ensure, Context, Result};
 use image::RgbaImage;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::Duration;
 use windows::core::{factory, Interface};
 use windows::Foundation::TypedEventHandler;
@@ -48,6 +50,8 @@ pub(super) struct WgcCapture {
     item: GraphicsCaptureItem,
     ready: Receiver<()>,
     token: i64,
+    closed: Arc<AtomicBool>,
+    closed_token: i64,
     context: ID3D11DeviceContext,
     staging: ID3D11Texture2D,
     size: SizeInt32,
@@ -168,6 +172,12 @@ impl WgcCapture {
             let _ = tx.try_send(());
             Ok(())
         }))?;
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_flag = Arc::clone(&closed);
+        let closed_token = item.Closed(&TypedEventHandler::new(move |_, _| {
+            closed_flag.store(true, Ordering::SeqCst);
+            Ok(())
+        }))?;
 
         let capture = Self {
             source,
@@ -177,6 +187,8 @@ impl WgcCapture {
             item,
             ready,
             token,
+            closed,
+            closed_token,
             context,
             staging,
             size,
@@ -349,7 +361,14 @@ impl PlatformCaptureSession for WgcCapture {
         }
     }
 
+    fn is_event_driven(&self) -> bool {
+        true
+    }
+
     fn next_frame(&mut self) -> Result<CapturedFrame> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Ok(CapturedFrame::SourceEnded);
+        }
         match self.target {
             WgcTarget::Window { owner } => {
                 let Some(region) = current_source_rect(&self.source)? else {
@@ -401,6 +420,7 @@ impl PlatformCaptureSession for WgcCapture {
 
 impl Drop for WgcCapture {
     fn drop(&mut self) {
+        let _ = self.item.RemoveClosed(self.closed_token);
         let _ = self.pool.RemoveFrameArrived(self.token);
         let _ = self.session.Close();
         let _ = self.pool.Close();

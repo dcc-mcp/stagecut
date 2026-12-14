@@ -155,6 +155,11 @@ pub trait PlatformCaptureSession {
     fn capture_mode(&self) -> &'static str {
         "default"
     }
+    /// Returns `true` when the backend is event-driven (such as WGC) and blocks
+    /// internally waiting for compositor frames rather than polling immediately.
+    fn is_event_driven(&self) -> bool {
+        false
+    }
     fn next_frame(&mut self) -> Result<CapturedFrame>;
 }
 
@@ -366,7 +371,19 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
                 return;
             }
 
+            let event_driven = session.is_event_driven();
+            let capture_interval = Duration::from_secs_f64(1.0 / fps as f64);
+            let mut next_poll_at = Instant::now() + capture_interval;
+
             while !cap_stop.load(Ordering::SeqCst) && !cap_interrupted.load(Ordering::SeqCst) {
+                if !event_driven {
+                    let now = Instant::now();
+                    if let Some(delay) = next_poll_at.checked_duration_since(now) {
+                        std::thread::sleep(delay.min(Duration::from_millis(8)));
+                        continue;
+                    }
+                    next_poll_at = (next_poll_at + capture_interval).max(now + capture_interval / 4);
+                }
                 match session.next_frame() {
                     Ok(CapturedFrame::Pending) => continue,
                     Ok(CapturedFrame::SourceEnded) => {
@@ -395,6 +412,29 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
             }
         })
         .context("Spawn capture worker thread")?;
+
+    // Ensure the capture worker is always signaled and joined even on early errors.
+    struct CaptureWorkerGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl CaptureWorkerGuard {
+        fn stop_and_join(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+    impl Drop for CaptureWorkerGuard {
+        fn drop(&mut self) {
+            self.stop_and_join();
+        }
+    }
+    let mut worker_guard = CaptureWorkerGuard {
+        stop: Arc::clone(&stop_capture),
+        handle: Some(capture_thread),
+    };
 
     let (first_img, capture_mode) = match init_rx.recv() {
         Ok(res) => res?,
@@ -468,32 +508,46 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
             break "error";
         }
 
-        if let Some(img) = fresh_frame {
-            last_frame = img;
-        } else if source_ended {
+        if fresh_frame.is_none() && source_ended {
             break "source_ended";
-        } else {
-            duplicated_frames += 1;
         }
 
-        // Advance CFR frame indices up to the current wall-clock tick so output
-        // stays strictly constant-framerate even if a single encode spike occurs.
+        // Advance CFR frame indices up to the current wall-clock tick. Fill any
+        // missed intermediate ticks with the previous frame first so a newly
+        // arrived image is never placed before its capture timestamp, and check
+        // interruption/duration between frames.
         let target_tick = capture_tick(now_elapsed, fps).max(next_frame_idx);
         let mut tick = next_frame_idx;
-        while tick <= target_tick {
-            if tick > next_frame_idx {
-                duplicated_frames += 1;
+        let mut interrupted_during_catchup = false;
+        while tick < target_tick {
+            if interrupted.load(Ordering::SeqCst) {
+                interrupted_during_catchup = true;
+                break;
             }
             encoder.encode_rgba(&last_frame, tick)?;
             points.push(tick);
+            duplicated_frames += 1;
             tick += 1;
         }
-        next_frame_idx = tick;
+        if interrupted_during_catchup {
+            next_frame_idx = tick;
+            break "interrupted";
+        }
+        if let Some(img) = fresh_frame {
+            last_frame = img;
+        } else {
+            duplicated_frames += 1;
+        }
+        encoder.encode_rgba(&last_frame, target_tick)?;
+        points.push(target_tick);
+        next_frame_idx = target_tick + 1;
     };
 
-    stop_capture.store(true, Ordering::SeqCst);
-    let _ = capture_thread.join();
+    worker_guard.stop_and_join();
 
+    if fatal_capture_error.is_none() {
+        fatal_capture_error = shared.lock().unwrap_or_else(|e| e.into_inner()).error.take();
+    }
     if let Some(err) = fatal_capture_error {
         bail!("{err}");
     }

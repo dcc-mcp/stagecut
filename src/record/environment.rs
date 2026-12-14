@@ -26,7 +26,7 @@ pub fn detect_capture_environment() -> CaptureEnvironment {
     let mut sandboxed = false;
     let mut headless = false;
 
-    detect_common_env(&mut sandboxed, &mut headless, &mut restrictions);
+    detect_common_env(&mut sandboxed, &mut restrictions);
 
     #[cfg(windows)]
     detect_windows_env(&mut sandboxed, &mut headless, &mut restrictions);
@@ -64,7 +64,7 @@ fn env_is_truthy(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn detect_common_env(sandboxed: &mut bool, headless: &mut bool, restrictions: &mut Vec<String>) {
+fn detect_common_env(sandboxed: &mut bool, restrictions: &mut Vec<String>) {
     if env_is_truthy("CODEX_SANDBOX")
         || env_is_truthy("STAGECUT_SANDBOX")
         || env_is_truthy("SANDBOX")
@@ -73,7 +73,6 @@ fn detect_common_env(sandboxed: &mut bool, headless: &mut bool, restrictions: &m
         restrictions.push("agent_sandbox_env".to_string());
     }
     if env_is_truthy("CI") || env_is_truthy("GITHUB_ACTIONS") || env_is_truthy("CODEX_CI") {
-        *headless = true;
         restrictions.push("ci_environment".to_string());
     }
     if env_is_truthy("CONTAINER") || env_is_truthy("DOCKER_CONTAINER") {
@@ -187,7 +186,14 @@ pub(crate) fn build_environment_report(
         "native_desktop"
     };
 
-    let guidance = if headless || sandboxed {
+    let guidance = if restrictions.iter().any(|r| r == "wayland_without_x11") {
+        Some(
+            "Wayland-only session detected without an X11 DISPLAY. Native Linux capture requires \
+             an X11 session (or `xvfb-run -a` under headless CI). Run `stagecut record` in an X11 \
+             desktop session outside any sandbox for live recording."
+                .to_string(),
+        )
+    } else if headless || sandboxed {
         Some(
             "Restricted/sandboxed environment detected. StageCut will use compatible fallback \
              capture and constant-framerate pacing, which still works for previews, rendering, \
