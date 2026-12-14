@@ -13,6 +13,7 @@ use stagecut::auto_camera::{
     detect_idle_clips, generate_auto_camera, keyframes_to_screenplay_camera,
 };
 use stagecut::capture::encode_capture;
+use stagecut::effects::lut3d::{build_preset_lut, LutPreset};
 use stagecut::ffmpeg_ffi::Ffmpeg;
 use stagecut::media::beats::detect_beats;
 use stagecut::media::{
@@ -21,8 +22,15 @@ use stagecut::media::{
 use stagecut::model::CompiledStory;
 use stagecut::motion::sample_motion_curve;
 use stagecut::narrate::{synthesize_and_pace, NarrateOptions, TtsEngine};
+use stagecut::otio::{
+    create_empty_project_timeline, otio_from_screenplay, otio_to_screenplay, validate_otio,
+    OtiodBundle,
+};
 use stagecut::presets::{find_preset, list_presets};
 use stagecut::profile::{load_profile, save_profile};
+use stagecut::project::{
+    apply_commands, effect_manifest_registry, inspect_project, undo_last, EditCommand,
+};
 use stagecut::qa::{lint_screenplay, render_review_sheet};
 use stagecut::record::{run_record, run_screenshot, CursorMode, RecordRequest, ScreenshotRequest};
 use stagecut::screenplay::{
@@ -258,7 +266,8 @@ enum Command {
         bgm: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = CliPreset::Youtube)]
         preset: CliPreset,
-        #[arg(long, value_enum, default_value_t = CliLook::CinematicTealOrange)]
+        /// Color look (`auto` picks platform-calibrated LUT such as `mobile-bright-film` for WeChat/WeCom, or `none` to keep raw colors)
+        #[arg(long, value_enum, default_value_t = CliLook::Auto)]
         look: CliLook,
         #[arg(long)]
         title: Option<String>,
@@ -305,6 +314,21 @@ enum Command {
         action: Option<PresetAction>,
     },
 
+    /// Create, inspect, non-linearly edit, undo, or export OpenTimelineIO (`.otiod`) editable projects
+    Project {
+        #[command(subcommand)]
+        action: ProjectAction,
+    },
+
+    /// List or generate pure-Rust Iridas `.cube` 3D LUT presets (33x33x33 tetrahedral)
+    Lut {
+        #[command(subcommand)]
+        action: LutAction,
+    },
+
+    /// Print the AI-friendly self-describing EffectManifest & plugin protocol registry
+    Registry,
+
     #[command(hide = true)]
     Motion {
         screenplay: PathBuf,
@@ -316,9 +340,13 @@ enum Command {
 #[derive(Clone, Copy, ValueEnum)]
 enum CliPreset {
     Youtube,
+    Wechat,
+    Wecom,
     Douyin,
     Tiktok,
     Shorts,
+    Xiaohongshu,
+    Bilibili4k,
     Square,
     Pr,
 }
@@ -327,9 +355,13 @@ impl From<CliPreset> for RenderPreset {
     fn from(v: CliPreset) -> Self {
         match v {
             CliPreset::Youtube => Self::Youtube,
+            CliPreset::Wechat => Self::Wechat,
+            CliPreset::Wecom => Self::Wecom,
             CliPreset::Douyin => Self::Douyin,
             CliPreset::Tiktok => Self::Tiktok,
             CliPreset::Shorts => Self::Shorts,
+            CliPreset::Xiaohongshu => Self::Xiaohongshu,
+            CliPreset::Bilibili4k => Self::Bilibili4k,
             CliPreset::Square => Self::Square,
             CliPreset::Pr => Self::Pr,
         }
@@ -338,7 +370,13 @@ impl From<CliPreset> for RenderPreset {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum CliLook {
+    Auto,
     None,
+    MobileBrightFilm,
+    NaturalCinema,
+    AlpineKodak2383,
+    GoldenAmber,
+    ValorantGraphic,
     CinematicTealOrange,
     WarmSunset,
     FujiFilm,
@@ -347,18 +385,78 @@ enum CliLook {
     BwFilm,
 }
 
-impl From<CliLook> for ColorPreset {
-    fn from(v: CliLook) -> Self {
-        match v {
-            CliLook::None => Self::None,
-            CliLook::CinematicTealOrange => Self::CinematicTealOrange,
-            CliLook::WarmSunset => Self::WarmSunset,
-            CliLook::FujiFilm => Self::FujiFilm,
-            CliLook::VividPop => Self::VividPop,
-            CliLook::MoodyDark => Self::MoodyDark,
-            CliLook::BwFilm => Self::BwFilm,
+impl CliLook {
+    fn resolve(self, preset: RenderPreset) -> ColorPreset {
+        match self {
+            Self::Auto => preset.recommended_vlog_color_preset(),
+            Self::None => ColorPreset::None,
+            Self::MobileBrightFilm => ColorPreset::MobileBrightFilm,
+            Self::NaturalCinema => ColorPreset::NaturalCinema,
+            Self::AlpineKodak2383 => ColorPreset::AlpineKodak2383,
+            Self::GoldenAmber => ColorPreset::GoldenAmber,
+            Self::ValorantGraphic => ColorPreset::ValorantGraphic,
+            Self::CinematicTealOrange => ColorPreset::CinematicTealOrange,
+            Self::WarmSunset => ColorPreset::WarmSunset,
+            Self::FujiFilm => ColorPreset::FujiFilm,
+            Self::VividPop => ColorPreset::VividPop,
+            Self::MoodyDark => ColorPreset::MoodyDark,
+            Self::BwFilm => ColorPreset::BwFilm,
         }
     }
+}
+
+#[derive(Subcommand)]
+enum ProjectAction {
+    /// Initialize an editable `.otiod` project bundle (optionally imported from a screenplay JSON)
+    Init {
+        /// Destination `.otiod` directory path
+        output: PathBuf,
+        /// Optional existing screenplay JSON to convert into a multi-track OTIO timeline
+        #[arg(long)]
+        from_screenplay: Option<PathBuf>,
+        /// Optional project title
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional delivery preset (youtube, wechat, wecom, douyin, xiaohongshu, bilibili4k, pr)
+        #[arg(long, value_enum)]
+        preset: Option<CliPreset>,
+        /// Timeline frame rate
+        #[arg(long, default_value_t = DEFAULT_FPS)]
+        fps: u32,
+    },
+    /// Validate OTIO v0.17+ schema structure and StageCut track/ID invariants
+    Validate { project: PathBuf },
+    /// Inspect revision, tracks, clips, effects, and undo history count
+    Inspect { project: PathBuf },
+    /// Apply an atomic JSON batch of `EditCommand` operations with undo snapshot logging
+    ApplyOps {
+        project: PathBuf,
+        /// Path to JSON file containing an array of EditCommand objects (or a single EditCommand)
+        ops_file: PathBuf,
+    },
+    /// Undo the latest atomic `EditCommand` batch
+    Undo { project: PathBuf },
+    /// Export the current `.otiod` timeline to an executable StageCut screenplay JSON
+    ExportScreenplay {
+        project: PathBuf,
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum LutAction {
+    /// List available built-in calibrated 3D LUT presets
+    List,
+    /// Generate a standard Iridas `.cube` 3D LUT file
+    Generate {
+        #[arg(long)]
+        preset: String,
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 33)]
+        size: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -715,13 +813,15 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             duration_ms,
             fps,
         } => {
+            let resolved_preset: RenderPreset = preset.into();
+            let resolved_look = look.resolve(resolved_preset);
             let report = assemble_vlog(&VlogAssembleOptions {
                 input_dir,
                 inputs,
                 output,
                 bgm,
-                preset: preset.into(),
-                look: look.into(),
+                preset: resolved_preset,
+                look: resolved_look,
                 title,
                 location,
                 target_duration_ms: duration_ms,
@@ -826,6 +926,128 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
                 emit_json(&preset, compact)?;
             }
         },
+        Command::Project { action } => match action {
+            ProjectAction::Init {
+                output,
+                from_screenplay,
+                name,
+                preset,
+                fps,
+            } => {
+                if output.join("content.otio").exists() {
+                    bail!(
+                        "Refusing to overwrite existing project {}",
+                        output.display()
+                    );
+                }
+                let tl = if let Some(sp_path) = from_screenplay {
+                    let sp = load_screenplay(&sp_path)?;
+                    otio_from_screenplay(&sp, name.as_deref())
+                } else {
+                    create_empty_project_timeline(
+                        name.as_deref().unwrap_or("StageCut Project"),
+                        fps,
+                        preset.map(Into::into),
+                    )
+                };
+                let bundle = OtiodBundle::create(&output, &tl)?;
+                let report = inspect_project(&bundle, &tl);
+                emit_json(&report, compact)?;
+            }
+            ProjectAction::Validate { project } => {
+                let (bundle, tl) = OtiodBundle::open(&project)?;
+                let report = validate_otio(&tl, Some(&bundle))?;
+                emit_json(&report, compact)?;
+                if !report.valid {
+                    bail!("OTIO project validation failed with {} errors", report.errors.len());
+                }
+            }
+            ProjectAction::Inspect { project } => {
+                let (bundle, tl) = OtiodBundle::open(&project)?;
+                let report = inspect_project(&bundle, &tl);
+                emit_json(&report, compact)?;
+            }
+            ProjectAction::ApplyOps { project, ops_file } => {
+                let (bundle, mut tl) = OtiodBundle::open(&project)?;
+                let raw = std::fs::read_to_string(&ops_file)?;
+                let trimmed = raw.trim_start_matches('\u{feff}').trim();
+                let ops: Vec<EditCommand> = if trimmed.starts_with('[') {
+                    serde_json::from_str(trimmed)?
+                } else {
+                    vec![serde_json::from_str(trimmed)?]
+                };
+                let receipt = apply_commands(&bundle, &mut tl, &ops)?;
+                emit_json(&receipt, compact)?;
+            }
+            ProjectAction::Undo { project } => {
+                let (bundle, _) = OtiodBundle::open(&project)?;
+                let restored = undo_last(&bundle)?;
+                let report = inspect_project(&bundle, &restored);
+                emit_json(&report, compact)?;
+            }
+            ProjectAction::ExportScreenplay { project, output } => {
+                if output.exists() {
+                    bail!("Refusing to overwrite existing screenplay {}", output.display());
+                }
+                let (_, tl) = OtiodBundle::open(&project)?;
+                let sp = otio_to_screenplay(&tl)?;
+                let out_dir = output
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                if !out_dir.exists() {
+                    std::fs::create_dir_all(out_dir)?;
+                }
+                let mut tmp = tempfile::NamedTempFile::new_in(out_dir)?;
+                serde_json::to_writer_pretty(&mut tmp, &sp)?;
+                tmp.persist_noclobber(&output)?;
+                emit_json(
+                    &serde_json::json!({
+                        "output": output.to_string_lossy(),
+                        "scenes": sp.edit.scenes.len(),
+                        "captions": sp.edit.captions.len(),
+                        "revision": tl.revision(),
+                    }),
+                    compact,
+                )?;
+            }
+        },
+        Command::Lut { action } => match action {
+            LutAction::List => {
+                emit_json(
+                    &serde_json::json!({ "presets": LutPreset::all_names() }),
+                    compact,
+                )?;
+            }
+            LutAction::Generate {
+                preset,
+                output,
+                size,
+            } => {
+                let Some(lut_preset) = LutPreset::from_name(&preset) else {
+                    bail!(
+                        "Unknown LUT preset '{preset}'. Available: {}",
+                        LutPreset::all_names().join(", ")
+                    );
+                };
+                let lut = build_preset_lut(lut_preset, size)?;
+                lut.write_file(&output)?;
+                emit_json(
+                    &serde_json::json!({
+                        "output": output.to_string_lossy(),
+                        "preset": lut_preset.as_str(),
+                        "title": lut.title,
+                        "size": lut.size,
+                        "entries": lut.data.len(),
+                    }),
+                    compact,
+                )?;
+            }
+        },
+        Command::Registry => {
+            let reg = effect_manifest_registry();
+            emit_json(&reg, compact)?;
+        }
         Command::Motion {
             screenplay,
             step_ms,
@@ -1062,5 +1284,58 @@ mod tests {
 
         let cli = Cli::try_parse_from(["stagecut", "update", "policy", "set", "auto"]).unwrap();
         assert!(run(cli, None).is_err());
+    }
+
+    #[test]
+    fn parses_project_lut_registry_and_mobile_presets() {
+        let cli = Cli::try_parse_from([
+            "stagecut",
+            "vlog-assemble",
+            "--preset",
+            "wecom",
+            "--look",
+            "auto",
+            "-o",
+            "out.json",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::VlogAssemble { .. }));
+        assert_eq!(
+            CliLook::Auto.resolve(RenderPreset::Wecom),
+            ColorPreset::MobileBrightFilm
+        );
+        assert_eq!(
+            CliLook::Auto.resolve(RenderPreset::Wechat),
+            ColorPreset::MobileBrightFilm
+        );
+        assert_eq!(CliLook::Auto.resolve(RenderPreset::Pr), ColorPreset::None);
+        assert_eq!(
+            CliLook::None.resolve(RenderPreset::Wecom),
+            ColorPreset::None
+        );
+
+        assert!(Cli::try_parse_from(["stagecut", "registry", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["stagecut", "lut", "list"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "stagecut",
+            "lut",
+            "generate",
+            "--preset",
+            "mobile_bright_film",
+            "-o",
+            "mobile.cube",
+            "--size",
+            "33"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "stagecut",
+            "project",
+            "init",
+            "demo.otiod",
+            "--preset",
+            "wechat"
+        ])
+        .is_ok());
     }
 }

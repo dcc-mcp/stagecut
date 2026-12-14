@@ -5,6 +5,8 @@ use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
 use crate::backdrop::CompiledBackdrop;
+use crate::effects::lut3d::cached_file_lut;
+use crate::effects::stylize::StylizeConfig;
 use crate::graphics::GraphicLayer;
 use crate::media::{inspect_video, VideoInfo};
 use crate::scaling::{fitted_region, Crop};
@@ -160,6 +162,7 @@ pub(crate) enum CompiledSceneKind {
         fit_mode: FitMode,
         ken_burns: Option<KenBurnsSpec>,
         color: Option<ColorGrade>,
+        stylize: Option<StylizeConfig>,
         audio_gain: f32,
         audio_streams: usize,
         vibe: Option<VibeMotion>,
@@ -169,6 +172,7 @@ pub(crate) enum CompiledSceneKind {
         fit_mode: FitMode,
         ken_burns: Option<KenBurnsSpec>,
         color: Option<ColorGrade>,
+        stylize: Option<StylizeConfig>,
         vibe: Option<VibeMotion>,
     },
     Card {
@@ -256,6 +260,7 @@ pub struct CompiledStory {
     pub fade_out_ms: Option<u32>,
     pub clip_transitions: Vec<ClipTransition>,
     pub color: Option<ColorGrade>,
+    pub stylize: Option<StylizeConfig>,
     pub cards: Vec<TimedCard>,
     pub sound: Option<SoundConfig>,
     pub loop_crossfade_ms: Option<u32>,
@@ -838,6 +843,9 @@ impl CompiledStory {
             }
         }
 
+        let compiled_color =
+            compile_color_grade(screenplay.edit.color.as_ref(), &root).context("edit.color")?;
+
         Ok(Self {
             root,
             graphics,
@@ -885,7 +893,8 @@ impl CompiledStory {
             fade_in_ms: screenplay.edit.fade_in_ms,
             fade_out_ms: screenplay.edit.fade_out_ms,
             clip_transitions: screenplay.edit.clip_transitions.clone(),
-            color: screenplay.edit.color,
+            color: compiled_color,
+            stylize: screenplay.edit.stylize,
             cards: screenplay.edit.cards.clone(),
             sound: screenplay.edit.sound.clone(),
             loop_crossfade_ms: screenplay.render.loop_crossfade_ms,
@@ -972,6 +981,7 @@ impl CompiledStory {
                     fit_mode,
                     ken_burns,
                     color,
+                    stylize,
                     audio_gain,
                     transition_in,
                     vibe,
@@ -1015,7 +1025,9 @@ impl CompiledStory {
                             speed_ramp: *speed_ramp,
                             fit_mode: *fit_mode,
                             ken_burns: *ken_burns,
-                            color: *color,
+                            color: compile_color_grade(color.as_ref(), &root)
+                                .with_context(|| format!("edit.scenes[{i}].color"))?,
+                            stylize: *stylize,
                             audio_gain: *audio_gain,
                             audio_streams: src.info.audio_streams,
                             vibe: vibe.clone(),
@@ -1028,6 +1040,7 @@ impl CompiledStory {
                     fit_mode,
                     ken_burns,
                     color,
+                    stylize,
                     transition_in,
                     vibe,
                     ..
@@ -1046,7 +1059,9 @@ impl CompiledStory {
                             path: img_path,
                             fit_mode: *fit_mode,
                             ken_burns: *ken_burns,
-                            color: *color,
+                            color: compile_color_grade(color.as_ref(), &root)
+                                .with_context(|| format!("edit.scenes[{i}].color"))?,
+                            stylize: *stylize,
                             vibe: vibe.clone(),
                         },
                     )
@@ -1118,7 +1133,8 @@ impl CompiledStory {
                                     at_ms: *at_ms,
                                     label: label.clone().unwrap_or_else(|| side_name.to_string()),
                                     backdrop: cb,
-                                    color: *color,
+                                    color: compile_color_grade(color.as_ref(), &root)
+                                        .with_context(|| format!("edit.scenes[{i}].{side_name}.color"))?,
                                 })
                             }
                             CompareSide::Image { path, label } => {
@@ -1301,6 +1317,9 @@ impl CompiledStory {
             .map(|s| s.path.clone())
             .unwrap_or_else(|| screenplay_path.to_path_buf());
 
+        let compiled_color =
+            compile_color_grade(screenplay.edit.color.as_ref(), &root).context("edit.color")?;
+
         Ok(Self {
             root,
             graphics,
@@ -1360,7 +1379,8 @@ impl CompiledStory {
             fade_in_ms: screenplay.edit.fade_in_ms,
             fade_out_ms: screenplay.edit.fade_out_ms,
             clip_transitions: Vec::new(),
-            color: screenplay.edit.color,
+            color: compiled_color,
+            stylize: screenplay.edit.stylize,
             cards: screenplay.edit.cards.clone(),
             sound: screenplay.edit.sound.clone(),
             loop_crossfade_ms: screenplay.render.loop_crossfade_ms,
@@ -1532,6 +1552,29 @@ fn resolve_rel(root: &Path, p: &Path) -> PathBuf {
     } else {
         root.join(p)
     }
+}
+
+fn compile_color_grade(grade: Option<&ColorGrade>, root: &Path) -> Result<Option<ColorGrade>> {
+    let Some(g) = grade else {
+        return Ok(None);
+    };
+    if !g.lut_intensity.is_finite() || !(0.0..=1.0).contains(&g.lut_intensity) {
+        bail!("lut_intensity must be in 0.0..=1.0");
+    }
+    if !g.halation.is_finite() || !(0.0..=1.0).contains(&g.halation) {
+        bail!("halation must be in 0.0..=1.0");
+    }
+    let mut out = g.clone();
+    if let Some(raw) = g.lut_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let resolved = resolve_rel(root, Path::new(raw));
+        if !resolved.is_file() {
+            bail!("3D LUT file not found: {}", resolved.display());
+        }
+        // Parse and cache upfront so invalid `.cube` files fail during `validate`.
+        cached_file_lut(&resolved)?;
+        out.lut_path = Some(resolved.to_string_lossy().into_owned());
+    }
+    Ok(Some(out))
 }
 
 fn map_source_to_story(clips: &[ClipSegment], source_ms: i64) -> Option<f64> {

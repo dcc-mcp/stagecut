@@ -1,18 +1,36 @@
-//! Cinematic color grading presets, tone adjustments, vignette, and film grain.
+//! Cinematic color grading presets, `.cube` 3D LUT tetrahedral lookup, tone adjustments,
+//! highlight halation, vignette, and organic film grain.
+
+use std::path::Path;
 
 use image::RgbaImage;
 use rayon::prelude::*;
 
+use crate::effects::lut3d::{cached_file_lut, cached_preset_lut, LutPreset};
+use crate::effects::stylize::apply_halation;
 use crate::screenplay::{ColorGrade, ColorPreset};
+
+fn preset_to_lut3d(preset: ColorPreset) -> Option<LutPreset> {
+    match preset {
+        ColorPreset::MobileBrightFilm => Some(LutPreset::MobileBrightFilm),
+        ColorPreset::NaturalCinema => Some(LutPreset::NaturalCinema),
+        ColorPreset::AlpineKodak2383 => Some(LutPreset::AlpineKodak2383),
+        ColorPreset::GoldenAmber => Some(LutPreset::GoldenAmber),
+        ColorPreset::ValorantGraphic => Some(LutPreset::ValorantGraphic),
+        _ => None,
+    }
+}
 
 pub(crate) fn is_color_grade_active(grade: &ColorGrade) -> bool {
     grade.preset != ColorPreset::None
+        || grade.lut_path.as_deref().is_some_and(|p| !p.trim().is_empty())
         || grade.exposure.abs() > 1e-4
         || grade.contrast.abs() > 1e-4
         || grade.saturation.abs() > 1e-4
         || grade.temperature.abs() > 1e-4
         || grade.vignette > 1e-4
         || grade.grain > 1e-4
+        || grade.halation > 1e-4
 }
 
 pub(crate) fn apply_color_grade(img: &mut RgbaImage, grade: &ColorGrade, frame_seed: u64) {
@@ -24,8 +42,27 @@ pub(crate) fn apply_color_grade(img: &mut RgbaImage, grade: &ColorGrade, frame_s
         return;
     }
 
+    // 1. Apply external `.cube` 3D LUT or built-in tetrahedral 3D LUT preset first.
+    let intensity = grade.lut_intensity.clamp(0.0, 1.0);
+    if intensity > 1e-4 {
+        if let Some(raw_path) = grade.lut_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(lut) = cached_file_lut(Path::new(raw_path)) {
+                lut.apply_to_image(img, intensity, None);
+            }
+        } else if let Some(lut_preset) = preset_to_lut3d(grade.preset) {
+            let lut = cached_preset_lut(lut_preset);
+            lut.apply_to_image(img, intensity, None);
+        }
+    }
+
+    // 2. Apply analytic preset curves + explicit tone, vignette, and film grain controls.
     let (preset_exp, preset_con, preset_sat, preset_temp, preset_vig) = match grade.preset {
-        ColorPreset::None => (0.0, 0.0, 0.0, 0.0, 0.0),
+        ColorPreset::None
+        | ColorPreset::MobileBrightFilm
+        | ColorPreset::NaturalCinema
+        | ColorPreset::AlpineKodak2383
+        | ColorPreset::GoldenAmber
+        | ColorPreset::ValorantGraphic => (0.0, 0.0, 0.0, 0.0, 0.0),
         ColorPreset::CinematicTealOrange => (0.02, 0.16, 0.08, 0.05, 0.22),
         ColorPreset::WarmSunset => (0.06, 0.08, 0.16, 0.36, 0.14),
         ColorPreset::FujiFilm => (0.03, 0.10, -0.06, -0.04, 0.12),
@@ -35,111 +72,127 @@ pub(crate) fn apply_color_grade(img: &mut RgbaImage, grade: &ColorGrade, frame_s
     };
 
     let exposure = (grade.exposure + preset_exp).clamp(-1.0, 1.0);
-    let exp_mult = 2.0_f32.powf(exposure * 1.15);
-    let contrast = (1.0 + (grade.contrast + preset_con).clamp(-0.9, 1.0)).max(0.1);
-    let saturation = (1.0 + (grade.saturation + preset_sat).clamp(-1.0, 1.0)).max(0.0);
+    let contrast_delta = (grade.contrast + preset_con).clamp(-0.9, 1.0);
+    let saturation_delta = (grade.saturation + preset_sat).clamp(-1.0, 1.0);
     let temp = (grade.temperature + preset_temp).clamp(-1.0, 1.0);
     let vignette = (grade.vignette + preset_vig).clamp(0.0, 1.0);
     let grain = grade.grain.clamp(0.0, 1.0);
     let preset = grade.preset;
 
-    let stride = w as usize * 4;
-    let inv_w = 1.0 / w.max(1) as f32;
-    let inv_h = 1.0 / h.max(1) as f32;
+    let has_analytic_split = matches!(
+        preset,
+        ColorPreset::CinematicTealOrange
+            | ColorPreset::FujiFilm
+            | ColorPreset::WarmSunset
+            | ColorPreset::MoodyDark
+    );
+    let needs_tone_pass = has_analytic_split
+        || exposure.abs() > 1e-4
+        || contrast_delta.abs() > 1e-4
+        || saturation_delta.abs() > 1e-4
+        || temp.abs() > 1e-4
+        || vignette > 1e-4
+        || grain > 1e-4;
 
-    img.as_mut()
-        .par_chunks_exact_mut(stride)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let v = (2.0 * (y as f32 + 0.5) * inv_h) - 1.0;
-            for x in 0..w as usize {
-                let off = x * 4;
-                let mut r = row[off] as f32 / 255.0;
-                let mut g = row[off + 1] as f32 / 255.0;
-                let mut b = row[off + 2] as f32 / 255.0;
+    if needs_tone_pass {
+        let exp_mult = 2.0_f32.powf(exposure * 1.15);
+        let contrast = (1.0 + contrast_delta).max(0.1);
+        let saturation = (1.0 + saturation_delta).max(0.0);
 
-                // Exposure
-                r *= exp_mult;
-                g *= exp_mult;
-                b *= exp_mult;
+        let stride = w as usize * 4;
+        let inv_w = 1.0 / w.max(1) as f32;
+        let inv_h = 1.0 / h.max(1) as f32;
 
-                // White balance / temperature shift
-                if temp.abs() > 1e-4 {
-                    r += temp * 0.08;
-                    g += temp * 0.015;
-                    b -= temp * 0.09;
-                }
+        img.as_mut()
+            .par_chunks_exact_mut(stride)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let v = (2.0 * (y as f32 + 0.5) * inv_h) - 1.0;
+                for x in 0..w as usize {
+                    let off = x * 4;
+                    let mut r = row[off] as f32 / 255.0;
+                    let mut g = row[off + 1] as f32 / 255.0;
+                    let mut b = row[off + 2] as f32 / 255.0;
 
-                // Split-tone / film curve presets
-                match preset {
-                    ColorPreset::CinematicTealOrange => {
-                        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                        let sh = (1.0 - lum).clamp(0.0, 1.0).powf(1.4);
-                        let hi = lum.clamp(0.0, 1.0).powf(1.3);
-                        // Teal shadows, warm skin/highlight tones
-                        r += hi * 0.065 - sh * 0.055;
-                        g += sh * 0.025 + hi * 0.015;
-                        b += sh * 0.095 - hi * 0.060;
+                    r *= exp_mult;
+                    g *= exp_mult;
+                    b *= exp_mult;
+
+                    if temp.abs() > 1e-4 {
+                        r += temp * 0.08;
+                        g += temp * 0.015;
+                        b -= temp * 0.09;
                     }
-                    ColorPreset::FujiFilm => {
-                        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                        let sh = (1.0 - lum).clamp(0.0, 1.0);
-                        // Slight lifted milky shadows + green/cyan classic film tint
-                        r = r * 0.96 + 0.025;
-                        g = g * 0.99 + 0.032 + sh * 0.018;
-                        b = b * 0.98 + 0.035 + sh * 0.012;
-                    }
-                    ColorPreset::WarmSunset => {
-                        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                        r += 0.045 * lum + 0.02;
-                        g += 0.015 * lum;
-                        b -= 0.035 * (1.0 - lum);
-                    }
-                    ColorPreset::MoodyDark => {
-                        // Subtle deep blue shadow crush
-                        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                        if lum < 0.35 {
-                            b += (0.35 - lum) * 0.07;
+
+                    match preset {
+                        ColorPreset::CinematicTealOrange => {
+                            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                            let sh = (1.0 - lum).clamp(0.0, 1.0).powf(1.4);
+                            let hi = lum.clamp(0.0, 1.0).powf(1.3);
+                            r += hi * 0.065 - sh * 0.055;
+                            g += sh * 0.025 + hi * 0.015;
+                            b += sh * 0.095 - hi * 0.060;
                         }
+                        ColorPreset::FujiFilm => {
+                            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                            let sh = (1.0 - lum).clamp(0.0, 1.0);
+                            r = r * 0.96 + 0.025;
+                            g = g * 0.99 + 0.032 + sh * 0.018;
+                            b = b * 0.98 + 0.035 + sh * 0.012;
+                        }
+                        ColorPreset::WarmSunset => {
+                            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                            r += 0.045 * lum + 0.02;
+                            g += 0.015 * lum;
+                            b -= 0.035 * (1.0 - lum);
+                        }
+                        ColorPreset::MoodyDark => {
+                            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                            if lum < 0.35 {
+                                b += (0.35 - lum) * 0.07;
+                            }
+                        }
+                        _ => {}
                     }
-                    ColorPreset::None | ColorPreset::VividPop | ColorPreset::BwFilm => {}
+
+                    r = (r - 0.5) * contrast + 0.5;
+                    g = (g - 0.5) * contrast + 0.5;
+                    b = (b - 0.5) * contrast + 0.5;
+
+                    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    r = lum + (r - lum) * saturation;
+                    g = lum + (g - lum) * saturation;
+                    b = lum + (b - lum) * saturation;
+
+                    if vignette > 1e-4 {
+                        let u = (2.0 * (x as f32 + 0.5) * inv_w) - 1.0;
+                        let r2 = (u * u + v * v) * 0.5;
+                        let falloff =
+                            (1.0 - vignette * 0.65 * r2 * (1.8 - r2 * 0.8)).clamp(0.15, 1.0);
+                        r *= falloff;
+                        g *= falloff;
+                        b *= falloff;
+                    }
+
+                    if grain > 1e-4 {
+                        let n = fast_noise(x as u64, y as u64, frame_seed);
+                        let delta = (n - 0.5) * 0.14 * grain;
+                        r += delta;
+                        g += delta;
+                        b += delta;
+                    }
+
+                    row[off] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
+                    row[off + 1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+                    row[off + 2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
                 }
+            });
+    }
 
-                // Contrast around midpoint 0.5
-                r = (r - 0.5) * contrast + 0.5;
-                g = (g - 0.5) * contrast + 0.5;
-                b = (b - 0.5) * contrast + 0.5;
-
-                // Saturation
-                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                r = lum + (r - lum) * saturation;
-                g = lum + (g - lum) * saturation;
-                b = lum + (b - lum) * saturation;
-
-                // Optical radial vignette
-                if vignette > 1e-4 {
-                    let u = (2.0 * (x as f32 + 0.5) * inv_w) - 1.0;
-                    let r2 = (u * u + v * v) * 0.5;
-                    let falloff = (1.0 - vignette * 0.65 * r2 * (1.8 - r2 * 0.8)).clamp(0.15, 1.0);
-                    r *= falloff;
-                    g *= falloff;
-                    b *= falloff;
-                }
-
-                // Deterministic fine organic film grain
-                if grain > 1e-4 {
-                    let n = fast_noise(x as u64, y as u64, frame_seed);
-                    let delta = (n - 0.5) * 0.14 * grain;
-                    r += delta;
-                    g += delta;
-                    b += delta;
-                }
-
-                row[off] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
-                row[off + 1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
-                row[off + 2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
-            }
-        });
+    // 3. Optional warm film highlight halation bloom.
+    if grade.halation > 1e-4 {
+        apply_halation(img, grade.halation);
+    }
 }
 
 #[inline]

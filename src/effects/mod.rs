@@ -1,9 +1,11 @@
 //! Source masks run before any operation that samples neighbouring pixels.
 
 pub(crate) mod color;
+pub mod lut3d;
 pub(crate) mod motion_blur;
 pub(crate) mod perspective;
 mod spotlight;
+pub mod stylize;
 
 use image::{imageops, Rgba, RgbaImage};
 

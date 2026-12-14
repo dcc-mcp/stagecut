@@ -6,6 +6,7 @@ use anyhow::{anyhow, bail, Result};
 use schemars::{schema_for, JsonSchema};
 use serde::{Deserialize, Serialize};
 
+use crate::effects::stylize::StylizeConfig;
 use crate::scaling::Crop;
 
 pub const DEFAULT_ACCENT: &str = "#4a8fff";
@@ -274,9 +275,12 @@ pub struct Edit {
     /// Optional automatic click-clustering zoom/pan generator when `camera` is empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_auto: Option<AutoCameraConfig>,
-    /// Global color grading look and tone adjustments.
+    /// Global color grading look, `.cube` 3D LUT, and tone adjustments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<ColorGrade>,
+    /// Optional global stylized painterly / ink / halftone / halation shader pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stylize: Option<StylizeConfig>,
     /// Story-time native motion cards (lower thirds, vlog stamps, code/diff cards).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cards: Vec<TimedCard>,
@@ -887,12 +891,20 @@ impl Default for Style {
 pub enum RenderPreset {
     /// 1920x1080 landscape (YouTube / launch film).
     Youtube,
+    /// 1920x1080 landscape BT.709 calibrated for WeChat Moments / chat sharing.
+    Wechat,
+    /// 1920x1080 landscape BT.709 calibrated for WeCom (Enterprise WeChat) sharing.
+    Wecom,
     /// 1080x1920 vertical 9:16 (Douyin).
     Douyin,
     /// 1080x1920 vertical 9:16 (TikTok).
     Tiktok,
     /// 1080x1920 vertical 9:16 (YouTube Shorts).
     Shorts,
+    /// 1080x1920 vertical 9:16 (Xiaohongshu / RED).
+    Xiaohongshu,
+    /// 3840x2160 4K landscape (Bilibili / archival cinema).
+    Bilibili4k,
     /// 1080x1080 square social feed.
     Square,
     /// 1280x720 PR & README walkthrough.
@@ -902,15 +914,33 @@ pub enum RenderPreset {
 impl RenderPreset {
     pub fn dimensions(self) -> (u32, u32) {
         match self {
-            Self::Youtube => (1920, 1080),
-            Self::Douyin | Self::Tiktok | Self::Shorts => (1080, 1920),
+            Self::Youtube | Self::Wechat | Self::Wecom => (1920, 1080),
+            Self::Douyin | Self::Tiktok | Self::Shorts | Self::Xiaohongshu => (1080, 1920),
+            Self::Bilibili4k => (3840, 2160),
             Self::Square => (1080, 1080),
             Self::Pr => (1280, 720),
         }
     }
 
     pub fn is_vertical_social(self) -> bool {
-        matches!(self, Self::Douyin | Self::Tiktok | Self::Shorts)
+        matches!(
+            self,
+            Self::Douyin | Self::Tiktok | Self::Shorts | Self::Xiaohongshu
+        )
+    }
+
+    /// Optional platform-calibrated default LUT look for camera vlogs when `--look auto` is selected.
+    /// Desktop / PR screen recordings keep `ColorPreset::None` to preserve exact UI colors.
+    pub fn recommended_vlog_color_preset(self) -> ColorPreset {
+        match self {
+            Self::Wechat | Self::Wecom | Self::Xiaohongshu | Self::Douyin => {
+                ColorPreset::MobileBrightFilm
+            }
+            Self::Youtube | Self::Bilibili4k | Self::Tiktok | Self::Shorts | Self::Square => {
+                ColorPreset::NaturalCinema
+            }
+            Self::Pr => ColorPreset::None,
+        }
     }
 }
 
@@ -1017,6 +1047,16 @@ fn default_deadzone_px() -> f64 {
 pub enum ColorPreset {
     #[default]
     None,
+    /// Bright airy film 3D LUT (+0.4 EV lift, highlight roll-off) calibrated for WeChat / WeCom / mobile OLED.
+    MobileBrightFilm,
+    /// Detail-preserving neutral film 3D LUT protecting whites and natural skin/foliage tones.
+    NaturalCinema,
+    /// Classic Kodak 2383-inspired cool shadows and warm amber highlights 3D LUT.
+    AlpineKodak2383,
+    /// Warm documentary golden-hour amber 3D LUT.
+    GoldenAmber,
+    /// High-contrast tactical graphic 3D LUT with deep slate shadows and punchy crimson/gold highs.
+    ValorantGraphic,
     CinematicTealOrange,
     WarmSunset,
     FujiFilm,
@@ -1025,11 +1065,22 @@ pub enum ColorPreset {
     BwFilm,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
+fn is_default_lut_intensity(v: &f32) -> bool {
+    (*v - 1.0).abs() < 1e-6
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ColorGrade {
     #[serde(default)]
     pub preset: ColorPreset,
+    /// Optional external Iridas `.cube` 3D LUT path (relative to screenplay or absolute).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lut_path: Option<String>,
+    /// Blend intensity for `lut_path` or 3D LUT presets in `0.0..=1.0` (default: 1.0).
+    #[serde(default = "default_one_f32", skip_serializing_if = "is_default_lut_intensity")]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub lut_intensity: f32,
     #[serde(default)]
     #[schemars(range(min = -1.0, max = 1.0))]
     pub exposure: f32,
@@ -1048,6 +1099,27 @@ pub struct ColorGrade {
     #[serde(default)]
     #[schemars(range(min = 0.0, max = 1.0))]
     pub grain: f32,
+    /// Optional warm Kodak 5219-style highlight halation bloom in `0.0..=1.0`.
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub halation: f32,
+}
+
+impl Default for ColorGrade {
+    fn default() -> Self {
+        Self {
+            preset: ColorPreset::None,
+            lut_path: None,
+            lut_intensity: 1.0,
+            exposure: 0.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            temperature: 0.0,
+            vignette: 0.0,
+            grain: 0.0,
+            halation: 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
@@ -1097,6 +1169,12 @@ pub enum TransitionKind {
     SlideDown,
     WhipPan,
     ZoomThrough,
+    /// Warm 35mm golden-amber light-leak flash bloom dissolve.
+    FilmBurnLeak,
+    /// Rhythmic RGB chromatic split + horizontal slice glitch cut.
+    RgbGlitch,
+    /// Sharp 22-degree diagonal slash wipe with bright accent edge.
+    DiagonalSlash,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1670,6 +1748,8 @@ pub enum Scene {
         ken_burns: Option<KenBurnsSpec>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<ColorGrade>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stylize: Option<StylizeConfig>,
         #[serde(default = "default_one_f32")]
         #[schemars(range(min = 0.0, max = 2.0))]
         audio_gain: f32,
@@ -1690,6 +1770,8 @@ pub enum Scene {
         ken_burns: Option<KenBurnsSpec>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<ColorGrade>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stylize: Option<StylizeConfig>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transition_in: Option<TransitionSpec>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

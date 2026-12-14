@@ -4,7 +4,7 @@
   <img src="assets/icon.svg" alt="StageCut icon" width="72" height="72" />
 </p>
 
-**StageCut** (`stagecut`) is a cross-platform Rust CLI and multi-platform Agent Plugin for recording desktop, browser, and **DCC-MCP** workflows and rendering declarative JSON screenplays into verified **H.264 MP4** demos, **VP9 WebM** PR walkthroughs, and annotated PNG screenshots.
+**StageCut** (`stagecut`) is an agent-first, cross-platform Rust CLI and multi-platform Agent Plugin for recording desktop, browser, CLI, and **DCC-MCP** workflows, editing multi-clip camera vlogs and stylized reels, and rendering declarative JSON screenplays or **OpenTimelineIO (`.otiod`)** projects into verified **BT.709 H.264 MP4** videos, **VP9 WebM** PR demos, seamless **GIFs**, and annotated **PNG** screenshots.
 
 ## Browser tutorial · 18 seconds
 
@@ -54,6 +54,51 @@ Then record and render a part-by-part rig capability showcase with StageCut:
 ```
 
 </details>
+
+## Supported Features & Capabilities
+
+StageCut combines deterministic software/DCC demo recording with non-linear editing, 3D LUT color science, stylized shaders, and audio-first explainer composition in a single Rust binary:
+
+| Domain | Supported Capabilities | Primary Commands / Fields |
+| --- | --- | --- |
+| **Editable Non-Linear Projects (OTIO)** | Pure-Rust **OpenTimelineIO v0.17+ (`.otiod`)** multi-track bundles (`V1` video, `V2` motion cards, `V3` captions, `FX1` color/stylize/backdrop, `A1` audio), bidirectional `Screenplay ↔ Timeline` conversion, atomic `EditCommand` batch mutations (`insert_clip`, `remove_clip`, `trim_clip`, `split_clip`, `set_color_grade`, `set_stylize`, `set_layout_mode`, `set_all_transitions`, `upsert_caption`, `set_audio_mix`), immutable `.stagecut_history.jsonl` undo snapshots, and reusable `TemplateSpec` slots. | `stagecut project init \| validate \| inspect \| apply-ops \| undo \| export-screenplay` |
+| **Pure-Rust `.cube` 3D LUTs & Color Science** | Standard Iridas `.cube` 3D LUT parser/writer (up to 65³) with OCIO/Resolve-grade **6-tetrahedra interpolation**, ASC CDL (`slope`/`offset`/`power`/`saturation`), `lut_intensity`, warm Kodak 5219-style **halation**, vignette, organic 35mm grain, and calibrated built-in presets (`mobile_bright_film`, `natural_cinema`, `alpine_kodak_2383`, `golden_amber`, `valorant_graphic`, `cinematic_teal_orange`, `fuji_film`, `warm_sunset`, `vivid_pop`, `moody_dark`, `bw_film`). | `stagecut lut list \| generate`, `edit.color.{preset, lut_path, lut_intensity, halation}` |
+| **Stylized Painterly & Comic Shaders** | Rayon-parallel pure-Rust frame shaders: **4-sector Kuwahara painterly brushwork**, soft cel-shading steps, **3×3 Sobel obsidian ink outlines**, **45° graphic halftone dots**, and radial chromatic aberration — with curated presets (`valorant_graphic`, `arcane_painterly`, `graphic_ink`) and fine-grained overrides. | `edit.stylize`, `scene.stylize` |
+| **CapCut-Style & Cinema Transitions** | 11 native frame-accurate transitions: `crossfade`, `dip_to_black`, `slide_left/right/up/down`, `whip_pan`, `zoom_through`, **`film_burn_leak`** (35mm golden light-leak dissolve), **`rgb_glitch`** (chromatic slice cut), and **`diagonal_slash`** (glowing 22° angular wipe). | `transition_in`, `edit.clip_transitions` |
+| **Platform Delivery Presets & Mobile BT.709** | Explicit Rec.709 `1-1-1` (`color_primaries=1`, `color_trc=1`, `colorspace=1`, `color_range=1` TV) MP4 tagging and high-clarity offline H.264 bitrate scaling. Built-in presets: `wechat` / `wecom` (1080p, `--look auto` optionally applies `mobile_bright_film` LUT for bright mobile playback; `--look none` opts out), `douyin` / `tiktok` / `shorts` / `xiaohongshu` (9:16 1080×1920), `youtube` (1080p), `bilibili4k` (4K), `square` (1080×1080), and `pr` (720p, no LUT by default). | `render.preset`, `stagecut vlog-assemble --preset wecom --look auto` |
+| **Desktop, Browser, CLI & DCC Capture** | Background Windows Graphics Capture (`--window`), GDI monitor capture, Linux X11, macOS CoreGraphics, CDP browser capture (`capture.mjs`), native VT100 CLI recording (`record-cli` → asciinema `.cast`), DCC-CUA integration (`ensure-cua`), and standalone zero-FFmpeg screenshot annotation (`annotate`). | `stagecut record`, `screenshot`, `record-cli`, `encode-capture`, `annotate`, `ensure-cua` |
+| **Multi-Scene Storytelling, Diagrams & Vibe Motion** | Multi-clip video/image timelines with `Cover`/`Contain`/`BlurFill` reframing, Ken Burns motion, speed ramps, Before/After `wipe_slider` & `side_by_side` comparisons, motion cards (`TitleCard`, `OutroCard`, `LowerThird`, `VlogStamp`, `CodeCard`, `DiffCard`), pure-Rust animated explainer diagrams (`flow`, `sequence`, `orbit`, `stats`, `timeline`), 2.5D tilt, linked live PiP insets (`edit.insets`), and Vibe Motion overlays. | `edit.scenes`, `edit.cards`, `edit.insets`, `stagecut preset list` |
+| **Audio-First Narration, Beat Sync & SFX** | Automated TTS narration (`narrate` via Edge TTS / System TTS / Piper) with automatic scene-duration pacing and multilingual `.srt` sidecars, BGM tempo/beat detection (`detect-beats`), smooth `-14 dB` voiceover sidechain ducking, and procedural click/keystroke/transition SFX. | `stagecut narrate`, `detect-beats`, `edit.sound` |
+| **AI-Friendly QA, Registry & Extensible Plugins** | Self-describing `EffectManifest` & 3-layer plugin protocol registry (`ISF`/`gl-transitions`/`WGSL`, `HTML/SVG`/`Lottie`, `MCP`/`ONNX`/`ComfyUI`), draft 2020-12 JSON Schema (`schema`), heuristic pacing/safe-zone/secret linter (`lint`), 3×3 contact sheets (`review-sheet`), and click-clustered camera generation (`auto-camera`). | `stagecut registry`, `schema`, `lint`, `review-sheet`, `auto-camera`, `storyboard` |
+
+See the [Editable Project & Extensible Plugin Architecture](docs/architecture-editable-project-and-plugins.md) for the `.otiod` schema, `EditCommand` contract, and ecosystem plugin roadmap.
+
+### Quickstart: Non-Linear `.otiod` Projects, 3D LUTs & Mobile Vlogs
+
+```bash
+# 1. Inspect available effect manifests, LUTs, and coordinated director presets
+stagecut registry --json
+stagecut lut list --json
+stagecut preset list --json
+
+# 2. Generate a standard 33x33x33 Iridas .cube 3D LUT calibrated for mobile / WeChat / WeCom
+stagecut lut generate --preset mobile_bright_film -o ./mobile_bright.cube --json
+
+# 3. Assemble a beat-synced WeCom / WeChat 1080p vlog (optional mobile LUT on via --look auto; pass --look none to opt out)
+stagecut vlog-assemble --input-dir ./clips --bgm ./bgm.mp3 --preset wecom --look auto -o ./vlog.json --json
+
+# 4. Convert into an editable OpenTimelineIO (.otiod) project for iterative non-linear edits + undo
+stagecut project init ./vlog.otiod --from-screenplay ./vlog.json --json
+stagecut project apply-ops ./vlog.otiod ./ops.json --json
+stagecut project validate ./vlog.otiod --json
+stagecut project export-screenplay ./vlog.otiod -o ./vlog-v2.json --json
+stagecut project undo ./vlog.otiod --json
+
+# 5. QA and render verified BT.709 1-1-1 H.264 MP4
+stagecut lint ./vlog-v2.json --json
+stagecut review-sheet ./vlog-v2.json -o ./review.png --json
+stagecut render ./vlog-v2.json -o ./vlog-final.mp4 --json
+```
 
 ## Highlights
 
