@@ -15,7 +15,7 @@
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -1125,6 +1125,174 @@ fn validate_browser_cookie_spec(spec: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+/// Bounded wall-clock limit for user-installed downloader subprocesses. A stalled
+/// `--version` probe or fetch must not block analysis forever (or pin the temporary
+/// directory that has to be cleaned up on return).
+const YTDLP_PROCESS_TIMEOUT: Duration = Duration::from_secs(180);
+const YTDLP_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// A Windows job object handle that terminates every member process when dropped. The
+/// child is assigned at spawn time so all descendants it later creates inherit membership;
+/// terminating the job on timeout therefore reaps the whole tree. Stored as `isize` so the
+/// guard remains `Send` (the windows `HANDLE` wraps a raw pointer).
+#[cfg(windows)]
+struct KillOnCloseJob(isize);
+
+#[cfg(windows)]
+impl Drop for KillOnCloseJob {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(
+                    windows::Win32::Foundation::HANDLE(self.0 as *mut core::ffi::c_void),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn new_kill_on_close_job() -> Option<KillOnCloseJob> {
+    use windows::Win32::System::JobObjects::{
+        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    unsafe {
+        let job = CreateJobObjectW(None, windows::core::PCWSTR::null()).ok()?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .ok()?;
+        Some(KillOnCloseJob(job.0 as isize))
+    }
+}
+
+#[cfg(windows)]
+fn assign_to_job(job: &KillOnCloseJob, pid: u32) {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) else {
+            return;
+        };
+        let _ = AssignProcessToJobObject(HANDLE(job.0 as *mut core::ffi::c_void), process);
+        let _ = CloseHandle(process);
+    }
+}
+
+/// State shared with the worker that reaps a child, so a timed-out process tree can be
+/// terminated from the calling thread. On Windows `job` owns the kill-on-close job the
+/// child was assigned to at spawn; on Unix `pgid` is the child's process-group id.
+struct ChildGuard {
+    active: bool,
+    #[cfg(windows)]
+    job: Option<KillOnCloseJob>,
+    #[cfg(unix)]
+    pgid: u32,
+}
+
+/// Run `cmd` to completion, or terminate its whole process tree and fail after `timeout`.
+/// Waiting happens on a worker thread so the deadline also covers a downloader that
+/// spawns children and never exits on its own.
+fn run_with_timeout(mut cmd: Command, timeout: Duration, label: &str) -> Result<Output> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Isolate the child in a new process group so descendants can be signalled together.
+        cmd.process_group(0);
+    }
+    // `Command::output()` pipes stdout/stderr; `spawn()` inherits them by default. Preserve
+    // the piped behavior so callers can read status/stderr after completion.
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    let job = new_kill_on_close_job();
+
+    let child = cmd.spawn().with_context(|| format!("Invoke {label}"))?;
+    let pid = child.id();
+
+    #[cfg(windows)]
+    if let Some(ref j) = job {
+        assign_to_job(j, pid);
+    }
+
+    let guard = std::sync::Arc::new(std::sync::Mutex::new(ChildGuard {
+        active: true,
+        #[cfg(windows)]
+        job,
+        #[cfg(unix)]
+        pgid: pid,
+    }));
+    let guard_for_kill = guard.clone();
+
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // Reap the child and collect its output; on success mark it inactive so a timeout
+        // racing with completion cannot kill a recycled pid.
+        let result = child.wait_with_output();
+        if let Ok(mut g) = guard.lock() {
+            g.active = false;
+        }
+        let _ = out_tx.send(result);
+    });
+
+    match out_rx.recv_timeout(timeout) {
+        Ok(result) => result.with_context(|| format!("Wait for {label}")),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            if let Ok(mut g) = guard_for_kill.lock() {
+                if g.active {
+                    g.active = false;
+                    terminate_process_tree(&g, pid);
+                }
+            }
+            bail!(
+                "{label} exceeded the {}s deadline and was terminated",
+                timeout.as_secs()
+            )
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            bail!("{label} worker exited unexpectedly")
+        }
+    }
+}
+
+/// Terminate a timed-out child and all of its descendants.
+#[cfg(windows)]
+fn terminate_process_tree(guard: &ChildGuard, pid: u32) {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::TerminateJobObject;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE};
+
+    if let Some(ref job) = guard.job {
+        unsafe {
+            let _ = TerminateJobObject(HANDLE(job.0 as *mut core::ffi::c_void), 1);
+        }
+    } else {
+        // Fallback if the job could not be created: terminate the direct child.
+        unsafe {
+            if let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                let _ = windows::Win32::System::Threading::TerminateProcess(process, 1);
+                let _ = CloseHandle(process);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn terminate_process_tree(_guard: &ChildGuard, _pid: u32) {
+    // The child is a process-group leader (process_group(0)), so its pid is the group id.
+    // A negative pid makes kill(2) signal the whole group, reaping any helper children.
+    unsafe {
+        libc::kill(-(_pid as libc::pid_t), libc::SIGKILL);
+    }
+}
+
 fn resolve_ytdlp_bin() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("STAGECUT_YTDLP_BIN") {
         let p = PathBuf::from(explicit.trim());
@@ -1133,9 +1301,9 @@ fn resolve_ytdlp_bin() -> Option<PathBuf> {
         }
     }
     for name in ["yt-dlp", "yt-dlp.exe"] {
-        if Command::new(name)
-            .arg("--version")
-            .output()
+        let mut probe = Command::new(name);
+        probe.arg("--version");
+        if run_with_timeout(probe, YTDLP_PROBE_TIMEOUT, &format!("{name} --version"))
             .is_ok_and(|o| o.status.success())
         {
             return Some(PathBuf::from(name));
@@ -1227,9 +1395,11 @@ fn fetch_via_user_ytdlp(
 
     cmd.arg("--").arg(url);
 
-    let output = cmd
-        .output()
-        .with_context(|| format!("Invoke user-installed {}", ytdlp.display()))?;
+    let output = run_with_timeout(
+        cmd,
+        YTDLP_PROCESS_TIMEOUT,
+        &format!("user-installed {}", ytdlp.display()),
+    )?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let snippet = stderr.lines().rev().take(3).collect::<Vec<_>>().join(" | ");
@@ -1404,6 +1574,55 @@ fn pick_accent_hex(palette: &[String], theme_mode: &str) -> String {
 mod tests {
     use super::*;
     use image::Rgba;
+
+    #[test]
+    fn hanging_command_is_killed_at_the_deadline() {
+        // A command that never exits on its own must be terminated so a stalled platform
+        // fetch cannot pin the analysis (or its temporary directory) forever.
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+            c
+        };
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "sleep 30"]);
+            c
+        };
+
+        let started = std::time::Instant::now();
+        let result = run_with_timeout(cmd, Duration::from_millis(300), "hanging test command");
+        let elapsed = started.elapsed();
+
+        assert!(result.is_err(), "a hanging command must hit the deadline");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "deadline should terminate the child promptly, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn fast_command_returns_its_output() {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "echo stagecut-ok"]);
+            c
+        };
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo stagecut-ok"]);
+            c
+        };
+
+        let out = run_with_timeout(cmd, Duration::from_secs(5), "fast test command")
+            .expect("a fast command must complete before the deadline");
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("stagecut-ok"));
+    }
 
     #[test]
     fn redacts_url_credentials_from_shareable_labels() {
