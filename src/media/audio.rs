@@ -31,6 +31,40 @@ const AUDIO_TIMESTAMP_TOLERANCE_SAMPLES: i64 = 48;
 
 const MAX_PCM_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 
+/// A window of story-time audio to render, measured in 48 kHz frames.
+///
+/// For a full render this is `[0, story_samples)`. For a slice it is only the requested
+/// story-sample range, so a short preview never allocates full-story PCM. `start` stays in
+/// story time so per-clip / per-cue offsets remain correct; mixing functions subtract
+/// `start` when indexing the smaller window buffer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AudioWindow {
+    pub start: i64,
+    pub len: i64,
+}
+
+impl AudioWindow {
+    pub fn new(start: i64, len: i64) -> Self {
+        Self { start: start.max(0), len: len.max(1) }
+    }
+
+    #[inline]
+    pub fn end(&self) -> i64 {
+        self.start + self.len
+    }
+
+    /// Map a story-time frame to a buffer index. Callers must check the result is in `0..len`.
+    #[inline]
+    pub fn local(self, story_frame: i64) -> i64 {
+        story_frame - self.start
+    }
+
+    #[inline]
+    pub fn start_ms(self) -> f64 {
+        self.start as f64 * 1000.0 / AUDIO_SAMPLE_RATE as f64
+    }
+}
+
 pub(super) fn pcm_buffer(samples: i64, channels: i32) -> Result<(Vec<f32>, usize)> {
     let len = usize::try_from(samples)
         .ok()
@@ -386,7 +420,11 @@ pub fn extract_filtered_audio_f32(
             bail!("Audio track contains no decoded frames");
         }
         if !has_overlap {
-            bail!("Audio track has no samples within the selected edit");
+            // The asset decoded frames but none overlap the selected window: a valid
+            // silent tail (e.g. a short slice after the narration/clip ended). Render the
+            // window as silence. Missing/corrupt assets still fail above or in open().
+            let silent = vec![0.0f32; expected_len as usize];
+            return Ok((silent, channels));
         }
 
         // Signal EOF to filter graph and drain remaining filtered samples.
@@ -876,5 +914,28 @@ impl Drop for FilterGraphGuard {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_window_maps_story_frames_and_respects_slice_bounds() {
+        let window = AudioWindow::new(480_000, 48_000); // story second 10, length 1 s
+        assert_eq!(window.end(), 528_000);
+        assert_eq!(window.local(480_000), 0);
+        assert_eq!(window.local(528_000), window.len);
+        assert_eq!(window.start_ms(), 10_000.0);
+    }
+
+    #[test]
+    fn pcm_buffer_caps_allocation_and_accepts_short_slices() {
+        assert!(pcm_buffer(48_000, 2).is_ok());
+        assert!(
+            pcm_buffer(i64::MAX, 2).is_err(),
+            "full-story PCM beyond the limit must be rejected"
+        );
     }
 }

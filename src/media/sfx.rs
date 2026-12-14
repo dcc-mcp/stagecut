@@ -5,7 +5,9 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use super::audio::{audio_duration_ms, extract_filtered_audio_f32, pcm_buffer, AUDIO_SAMPLE_RATE};
+use super::audio::{
+    audio_duration_ms, extract_filtered_audio_f32, pcm_buffer, AudioWindow, AUDIO_SAMPLE_RATE,
+};
 use crate::model::{CompiledStory, MappedPointerEvent};
 use crate::screenplay::{Button, SoundConfig};
 
@@ -17,11 +19,15 @@ pub(crate) fn mix_soundscape(
     sound: Option<&SoundConfig>,
     base_audio: Option<(Vec<f32>, i32)>,
     narration_pcm: Option<&[f32]>,
-    story_samples: i64,
+    window: AudioWindow,
     source_gain: f32,
 ) -> Result<(Vec<f32>, i32)> {
-    let (mut mix, _) = pcm_buffer(story_samples, 2)?;
-    mix.resize(story_samples as usize * 2, 0.0);
+    let (mut mix, _) = pcm_buffer(window.len, 2)?;
+    mix.resize(window.len as usize * 2, 0.0);
+    let story_samples = window.len;
+    // Procedural SFX events are authored in story time; the window buffer starts at
+    // `window.start`, so subtract that offset before placing each effect.
+    let window_start_ms = window.start_ms();
 
     // 1. Base recording / scene audio
     if let Some((src_pcm, src_ch)) = base_audio {
@@ -45,11 +51,11 @@ pub(crate) fn mix_soundscape(
                     match ev {
                         MappedPointerEvent::Click { at_ms, button, .. } => {
                             let fx = render_click_sfx(*button, false);
-                            mix_at_ms(&mut mix, &fx, *at_ms, g);
+                            mix_at_ms(&mut mix, &fx, *at_ms as f64 - window_start_ms, g);
                         }
                         MappedPointerEvent::DoubleClick { at_ms, button, .. } => {
                             let fx = render_click_sfx(*button, true);
-                            mix_at_ms(&mut mix, &fx, *at_ms, g);
+                            mix_at_ms(&mut mix, &fx, *at_ms as f64 - window_start_ms, g);
                         }
                         _ => {}
                     }
@@ -58,7 +64,7 @@ pub(crate) fn mix_soundscape(
             if sfx.keystrokes {
                 for (idx, ev) in story.input_events.iter().enumerate() {
                     let fx = render_keystroke_sfx(idx as u64 + 1);
-                    mix_at_ms(&mut mix, &fx, ev.start_ms, g * 0.72);
+                    mix_at_ms(&mut mix, &fx, ev.start_ms as f64 - window_start_ms, g * 0.72);
                 }
             }
             if sfx.transitions {
@@ -67,14 +73,14 @@ pub(crate) fn mix_soundscape(
                     if (w[1].zoom - w[0].zoom).abs() >= 0.18 {
                         let dur = (w[1].at_ms - w[0].at_ms).clamp(180, 460) as u32;
                         let fx = render_whoosh_sfx(dur);
-                        mix_at_ms(&mut mix, &fx, w[0].at_ms as f64, g * 0.58);
+                        mix_at_ms(&mut mix, &fx, w[0].at_ms as f64 - window_start_ms, g * 0.58);
                     }
                 }
                 // Whoosh on scene transitions
                 for sc in &story.compiled_scenes {
                     if let Some(tr) = sc.transition_in {
                         let fx = render_whoosh_sfx(tr.duration_ms.clamp(160, 480));
-                        mix_at_ms(&mut mix, &fx, sc.story_start_ms, g * 0.55);
+                        mix_at_ms(&mut mix, &fx, sc.story_start_ms - window_start_ms, g * 0.55);
                     }
                 }
             }
@@ -112,14 +118,20 @@ pub(crate) fn mix_soundscape(
             (l, r)
         };
 
+        // Story-time frame index this window begins at, so BGM phase and fade envelopes
+        // stay aligned when only a slice is rendered.
+        let window_start_frames = window.start.max(0) as usize;
         for f in 0..total_frames {
-            if !bgm.loop_audio && f >= bgm_frames {
+            let story_f = window_start_frames + f;
+            // A non-looping track stops at its end in story time, not at the local frame
+            // index: a slice starting past the track end must render no BGM.
+            if !bgm.loop_audio && story_f >= bgm_frames {
                 break;
             }
-            let (mut l, mut r) = sample_bgm(f);
+            let (mut l, mut r) = sample_bgm(story_f);
             // Equal-power 300ms crossfade at loop boundaries so BGM loops without clicks.
-            if bgm.loop_audio && xfade_frames > 32 && f >= bgm_frames {
-                let pos_in_loop = f % bgm_frames;
+            if bgm.loop_audio && xfade_frames > 32 && story_f >= bgm_frames {
+                let pos_in_loop = story_f % bgm_frames;
                 if pos_in_loop < xfade_frames {
                     let t = pos_in_loop as f32 / xfade_frames as f32;
                     let w_in = (t * std::f32::consts::FRAC_PI_2).sin();
@@ -132,11 +144,12 @@ pub(crate) fn mix_soundscape(
             }
 
             let mut env = bgm.gain * duck_env[f];
-            if fade_in_frames > 0 && f < fade_in_frames {
-                env *= f as f32 / fade_in_frames as f32;
+            if fade_in_frames > 0 && story_f < fade_in_frames {
+                env *= story_f as f32 / fade_in_frames as f32;
             }
-            if fade_out_frames > 0 && total_frames.saturating_sub(f) < fade_out_frames {
-                env *= total_frames.saturating_sub(f) as f32 / fade_out_frames as f32;
+            let story_total = window_start_frames + total_frames;
+            if fade_out_frames > 0 && story_total.saturating_sub(story_f) < fade_out_frames {
+                env *= story_total.saturating_sub(story_f) as f32 / fade_out_frames as f32;
             }
             mix[f * 2] += l * env;
             mix[f * 2 + 1] += r * env;
@@ -362,11 +375,17 @@ pub fn render_whoosh_sfx(duration_ms: u32) -> Vec<f32> {
 }
 
 fn mix_at_ms(dst: &mut [f32], fx: &[f32], at_ms: f64, gain: f32) {
-    let start_frame = ((at_ms / 1000.0) * SR as f64).round().max(0.0) as usize;
+    // `at_ms` is relative to the rendered window and may be negative for an effect that
+    // started before the slice. Intersect the effect's signed interval with the window:
+    // skip effects that ended before it, and skip the already-elapsed samples for a
+    // partially overlapping effect instead of clamping the offset to zero.
+    let start_frame = ((at_ms / 1000.0) * SR as f64).round() as i64;
     let total_frames = dst.len() / 2;
     let fx_frames = fx.len() / 2;
-    for i in 0..fx_frames {
-        let f = start_frame + i;
+    let skip = start_frame.max(0);
+    let begin = (-start_frame).max(0) as usize; // elapsed fx frames before the window
+    for i in begin..fx_frames {
+        let f = skip as usize + (i - begin);
         if f >= total_frames {
             break;
         }
@@ -394,5 +413,36 @@ fn resolve_path(root: &Path, p: &Path) -> std::path::PathBuf {
         p.to_path_buf()
     } else {
         root.join(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mix_at_ms;
+
+    #[test]
+    fn expired_effect_is_not_placed_at_slice_start() {
+        // A click authored at 1000 ms in a slice starting at 10000 ms lands at
+        // -9000 ms: it ended before the slice and must not play at frame zero.
+        let mut dst = vec![0.0f32; 480 * 2]; // 10 ms window
+        let fx = vec![1.0f32; 480 * 2]; // 10 ms effect
+        mix_at_ms(&mut dst, &fx, -9000.0, 1.0);
+        assert!(dst.iter().all(|&s| s == 0.0), "expired effect must be skipped");
+    }
+
+    #[test]
+    fn partially_overlapping_effect_skips_elapsed_samples() {
+        // A 5 ms effect starting 2.5 ms before a 10 ms window contributes only its
+        // trailing 2.5 ms; the elapsed half must not be re-played at frame zero.
+        let mut dst = vec![0.0f32; 480 * 2]; // 10 ms window (480 frames)
+        let fx = vec![1.0f32; 240 * 2]; // 5 ms effect (240 frames)
+        mix_at_ms(&mut dst, &fx, -2.5, 1.0);
+        // Only the first 120 frames (effect frames 120..240) should be audible.
+        for f in 0..120 {
+            assert_eq!(dst[f * 2], 1.0, "overlapping effect tail missing at frame {f}");
+        }
+        for f in 120..480 {
+            assert_eq!(dst[f * 2], 0.0, "elapsed samples leaked at frame {f}");
+        }
     }
 }

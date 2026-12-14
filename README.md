@@ -61,7 +61,7 @@ StageCut combines deterministic software/DCC demo recording with non-linear edit
 
 | Domain | Supported Capabilities | Primary Commands / Fields |
 | --- | --- | --- |
-| **Editable Non-Linear Projects (OTIO)** | Pure-Rust **OpenTimelineIO v0.17+ (`.otiod`)** multi-track bundles (`V1` video, `V2` motion cards, `V3` captions, `FX1` color/stylize/backdrop, `A1` audio), bidirectional `Screenplay ↔ Timeline` conversion, atomic `EditCommand` batch mutations (`insert_clip`, `remove_clip`, `trim_clip`, `split_clip`, `set_color_grade`, `set_stylize`, `set_layout_mode`, `set_all_transitions`, `upsert_caption`, `set_audio_mix`), immutable `.stagecut_history.jsonl` undo snapshots, and reusable `TemplateSpec` slots. | `stagecut project init \| validate \| inspect \| apply-ops \| undo \| export-screenplay` |
+| **Editable Non-Linear Projects (OTIO) & Slice Renders** | Pure-Rust **OpenTimelineIO v0.17+ (`.otiod`)** multi-track bundles (`V1` video, `V2` motion cards, `V3` captions, `FX1` color/stylize/backdrop, `A1` audio), bidirectional `Screenplay ↔ Timeline` conversion, atomic `EditCommand` batch mutations, immutable `.stagecut_history.jsonl` undo snapshots, fast partial/dirty-range preview rendering (`--start-ms/--end-ms`, `project render --dirty-only`), and parameterized `TemplateSpec` instantiation. | `stagecut project init \| validate \| inspect \| apply-ops \| undo \| export-screenplay \| render --dirty-only`, `stagecut template instantiate` |
 | **Pure-Rust `.cube` 3D LUTs & Color Science** | Standard Iridas `.cube` 3D LUT parser/writer (up to 65³) with OCIO/Resolve-grade **6-tetrahedra interpolation**, ASC CDL (`slope`/`offset`/`power`/`saturation`), `lut_intensity`, warm Kodak 5219-style **halation**, vignette, organic 35mm grain, and calibrated built-in presets (`mobile_bright_film`, `natural_cinema`, `alpine_kodak_2383`, `golden_amber`, `valorant_graphic`, `cinematic_teal_orange`, `fuji_film`, `warm_sunset`, `vivid_pop`, `moody_dark`, `bw_film`). | `stagecut lut list \| generate`, `edit.color.{preset, lut_path, lut_intensity, halation}` |
 | **Stylized Painterly & Comic Shaders** | Rayon-parallel pure-Rust frame shaders: **4-sector Kuwahara painterly brushwork**, soft cel-shading steps, **3×3 Sobel obsidian ink outlines**, **45° graphic halftone dots**, and radial chromatic aberration — with curated presets (`valorant_graphic`, `arcane_painterly`, `graphic_ink`) and fine-grained overrides. | `edit.stylize`, `scene.stylize` |
 | **CapCut-Style & Cinema Transitions** | 11 native frame-accurate transitions: `crossfade`, `dip_to_black`, `slide_left/right/up/down`, `whip_pan`, `zoom_through`, **`film_burn_leak`** (35mm golden light-leak dissolve), **`rgb_glitch`** (chromatic slice cut), and **`diagonal_slash`** (glowing 22° angular wipe). | `transition_in`, `edit.clip_transitions` |
@@ -69,7 +69,7 @@ StageCut combines deterministic software/DCC demo recording with non-linear edit
 | **Desktop, Browser, CLI & DCC Capture** | Background Windows Graphics Capture (`--window`), GDI monitor capture, Linux X11, macOS CoreGraphics, CDP browser capture (`capture.mjs`), native VT100 CLI recording (`record-cli` → asciinema `.cast`), DCC-CUA integration (`ensure-cua`), and standalone zero-FFmpeg screenshot annotation (`annotate`). | `stagecut record`, `screenshot`, `record-cli`, `encode-capture`, `annotate`, `ensure-cua` |
 | **Multi-Scene Storytelling, Diagrams & Vibe Motion** | Multi-clip video/image timelines with `Cover`/`Contain`/`BlurFill` reframing, Ken Burns motion, speed ramps, Before/After `wipe_slider` & `side_by_side` comparisons, motion cards (`TitleCard`, `OutroCard`, `LowerThird`, `VlogStamp`, `CodeCard`, `DiffCard`), pure-Rust animated explainer diagrams (`flow`, `sequence`, `orbit`, `stats`, `timeline`), 2.5D tilt, linked live PiP insets (`edit.insets`), and Vibe Motion overlays. | `edit.scenes`, `edit.cards`, `edit.insets`, `stagecut preset list` |
 | **Audio-First Narration, Beat Sync & SFX** | Automated TTS narration (`narrate` via Edge TTS / System TTS / Piper) with automatic scene-duration pacing and multilingual `.srt` sidecars, BGM tempo/beat detection (`detect-beats`), smooth `-14 dB` voiceover sidechain ducking, and procedural click/keystroke/transition SFX. | `stagecut narrate`, `detect-beats`, `edit.sound` |
-| **AI-Friendly QA, Registry & Extensible Plugins** | Self-describing `EffectManifest` & 3-layer plugin protocol registry (`ISF`/`gl-transitions`/`WGSL`, `HTML/SVG`/`Lottie`, `MCP`/`ONNX`/`ComfyUI`), draft 2020-12 JSON Schema (`schema`), heuristic pacing/safe-zone/secret linter (`lint`), 3×3 contact sheets (`review-sheet`), and click-clustered camera generation (`auto-camera`). | `stagecut registry`, `schema`, `lint`, `review-sheet`, `auto-camera`, `storyboard` |
+| **AI Director QA, Reference Study & Motion Library** | Post-render encoded video & audio audit (`audit`: temporal cadence/stutter detector, >3.5s dead-frame & flash-frame detector, ITU-R BS.1770-4 / EBU R128 integrated LUFS & clipping meter), reference video deconstructor (`analyze-ref`: shot cuts, hook pacing, dominant palette, beat-cut alignment, `--out-template`), high-res micro-burst seam strips (`review-strip --blind`), encoded-video 3×3 contact sheets (`review-sheet video.mp4 --blind`), composable user/project motion component library (`library list \| show \| save \| delete`), self-describing `EffectManifest` registry, and heuristic screenplay linter (`lint`). | `stagecut audit`, `analyze-ref`, `review-strip`, `review-sheet`, `library`, `template`, `registry`, `lint`, `auto-camera`, `storyboard` |
 
 See the [Editable Project & Extensible Plugin Architecture](docs/architecture-editable-project-and-plugins.md) for the `.otiod` schema, `EditCommand` contract, and ecosystem plugin roadmap.
 
@@ -94,10 +94,20 @@ stagecut project validate ./vlog.otiod --json
 stagecut project export-screenplay ./vlog.otiod -o ./vlog-v2.json --json
 stagecut project undo ./vlog.otiod --json
 
-# 5. QA and render verified BT.709 1-1-1 H.264 MP4
+# 5. Fast dirty-range preview, full render, and post-render cadence/LUFS audit + blind review
+stagecut project render ./vlog.otiod -o ./dirty-preview.mp4 --dirty-only --json
 stagecut lint ./vlog-v2.json --json
-stagecut review-sheet ./vlog-v2.json -o ./review.png --json
 stagecut render ./vlog-v2.json -o ./vlog-final.mp4 --json
+stagecut audit ./vlog-final.mp4 --json
+stagecut review-sheet ./vlog-final.mp4 -o ./review-blind.png --blind --json
+stagecut review-strip ./vlog-final.mp4 --at-ms 1500 --count 6 --step-ms 67 -o ./seam.png --blind --json
+
+# 6. Study a local, URL (YouTube/Bilibili/Vimeo/direct MP4), or recorded browser reference video & save/reuse templates
+stagecut analyze-ref ./reference.mp4 --auto-crop-bars --out-sheet ./ref_shots.png --out-template ./ref_tpl.json --json
+stagecut analyze-ref "https://www.youtube.com/watch?v=..." --start-ms 0 --end-ms 30000 --out-sheet ./ref_shots.png --json
+stagecut library list --json
+stagecut template instantiate tpl_styleframe_dcc_reveal -o ./reveal.otiod \
+  --var styleframe_image=./concept.png --var dcc_viewport_clip=./blender.mp4 --var final_render_clip=./final.mp4 --json
 ```
 
 ## Highlights
@@ -194,11 +204,11 @@ Every offline bundle includes:
 
 ```bash
 # Windows PowerShell — extract directly into your agent skills/plugins folder and verify offline
-Expand-Archive .\stagecut-skills-bundle-0.5.0-windows-x86_64.zip -DestinationPath "$env:USERPROFILE\.gemini\config\plugins" -Force
+Expand-Archive .\stagecut-skills-bundle-<version>-windows-x86_64.zip -DestinationPath "$env:USERPROFILE\.gemini\config\plugins" -Force
 .\stagecut\skills\stagecut\scripts\stagecut.cmd doctor --json
 
 # macOS / Linux — extract and verify self-contained FFmpeg runtime offline
-tar -xzf stagecut-skills-bundle-0.5.0-linux-x86_64.zip || unzip stagecut-skills-bundle-0.5.0-linux-x86_64.zip
+tar -xzf stagecut-skills-bundle-<version>-linux-x86_64.zip || unzip stagecut-skills-bundle-<version>-linux-x86_64.zip
 ./stagecut/skills/stagecut/scripts/stagecut.sh doctor --json
 ```
 

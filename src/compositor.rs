@@ -101,9 +101,29 @@ impl Compositor {
         story_ms: f64,
         graphics: &mut Graphics<'_>,
     ) -> Result<RgbaImage> {
+        // Graphics and timed HUD layers are composited first, then opaque privacy masks are
+        // restored in output-canvas coordinates. This keeps sensitive text drawn by an
+        // `edit.graphics` image (or a card) from reappearing over an opaque redaction, and
+        // mirrors the single-source path which re-applies opaque masks after annotations.
         graphics.draw(&mut out, story_ms)?;
         let scale_ui = (story.output_height as f32 / 540.0).clamp(0.6, 2.0);
         out = self.compose_hud_layers(out, None, story, story_ms, scale_ui, None);
+        let (cw, ch) = out.dimensions();
+        for mask in active_masks(story, story_ms) {
+            let x0 = mask.rect.x.clamp(0.0, cw as f64);
+            let y0 = mask.rect.y.clamp(0.0, ch as f64);
+            let x1 = (mask.rect.x + mask.rect.width).clamp(0.0, cw as f64);
+            let y1 = (mask.rect.y + mask.rect.height).clamp(0.0, ch as f64);
+            if x1 > x0 && y1 > y0 {
+                let rect = Rect {
+                    x: x0,
+                    y: y0,
+                    width: x1 - x0,
+                    height: y1 - y0,
+                };
+                apply_redaction(&mut out, rect, mask.style);
+            }
+        }
         apply_story_fades(&mut out, story, story_ms);
         Ok(out)
     }

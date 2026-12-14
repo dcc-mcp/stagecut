@@ -1,4 +1,6 @@
+pub mod analyze_ref;
 pub mod annotation;
+pub mod audit;
 pub mod auto_camera;
 mod backdrop;
 pub mod capture;
@@ -9,6 +11,7 @@ pub mod effects;
 pub mod ffmpeg_ffi;
 pub mod fonts;
 mod graphics;
+pub mod library;
 pub mod media;
 pub mod model;
 pub mod motion;

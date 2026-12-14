@@ -800,10 +800,41 @@ impl Ffmpeg {
         let s = path
             .to_str()
             .ok_or_else(|| anyhow!("path contains invalid UTF-8 characters"))?;
-        // Strip Windows verbatim prefix `\\?\` if present, as FFmpeg's file protocol
-        // handles standard Windows paths reliably.
-        let clean = s.strip_prefix(r"\\?\").unwrap_or(s);
-        CString::new(clean).map_err(|e| anyhow!("path contains NUL byte: {e}"))
+        CString::new(clean_ffmpeg_path(s)).map_err(|e| anyhow!("path contains NUL byte: {e}"))
+    }
+}
+
+/// Normalize a Windows path for FFmpeg's file protocol: strip the verbatim `\\?\`
+/// prefix, and convert an extended UNC share (`\\?\UNC\server\share\...`) to a
+/// standard `\\server\share\...` path so it is not mistaken for a relative path.
+fn clean_ffmpeg_path(s: &str) -> String {
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(s);
+    match stripped.strip_prefix("UNC\\") {
+        Some(rest) => {
+            let mut unc = String::with_capacity(rest.len() + 2);
+            unc.push_str(r"\\");
+            unc.push_str(rest);
+            unc
+        }
+        None => stripped.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_ffmpeg_path;
+
+    #[test]
+    fn normalizes_extended_windows_paths() {
+        assert_eq!(
+            clean_ffmpeg_path(r"\\?\C:\media\hero.mp4"),
+            r"C:\media\hero.mp4"
+        );
+        assert_eq!(
+            clean_ffmpeg_path(r"\\?\UNC\server\share\ref.mp4"),
+            r"\\server\share\ref.mp4"
+        );
+        assert_eq!(clean_ffmpeg_path("/tmp/ref.mp4"), "/tmp/ref.mp4");
     }
 }
 

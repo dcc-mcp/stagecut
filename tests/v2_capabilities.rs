@@ -259,9 +259,18 @@ fn multi_scene_terminal_cards_compare_gif_and_qa_work_end_to_end() {
     assert!(lint.ok, "expected clean lint on vertical auto-positioned screenplay: {:?}", lint.issues);
 
     let review_png = dir.path().join("review.png");
-    let sheet = render_review_sheet(&story, &review_png).unwrap();
+    let sheet = render_review_sheet(&story, &review_png, false).unwrap();
     assert!(review_png.is_file());
     assert!(sheet.frames >= 6);
+    assert!(sheet.blind_review_checklist.is_none());
+
+    let blind_png = dir.path().join("review_blind.png");
+    let blind_sheet = render_review_sheet(&story, &blind_png, true).unwrap();
+    assert!(blind_png.is_file());
+    assert!(
+        blind_sheet.blind_review_checklist.is_some(),
+        "--blind must attach the script-blind review checklist"
+    );
 
     if ffmpeg_available() {
         let out_mp4 = dir.path().join("out.mp4");
@@ -486,7 +495,7 @@ fn explainer_diagrams_render_all_five_variants() {
     assert_ne!(f_a.as_raw(), f_b.as_raw(), "Orbit diagram must animate across timestamps");
 
     let rev = dir.path().join("explainer-review.png");
-    render_review_sheet(&story, &rev).unwrap();
+    render_review_sheet(&story, &rev, false).unwrap();
     assert!(rev.is_file());
 }
 
@@ -933,4 +942,290 @@ fn otio_project_lut3d_stylize_transitions_and_wecom_preset_work_end_to_end() {
     assert!(undo_out.status.success());
     let undo_rep: serde_json::Value = serde_json::from_slice(&undo_out.stdout).unwrap();
     assert_eq!(undo_rep["revision"], 1);
+}
+
+#[test]
+fn multi_scene_honors_redactions_backdrop_and_extended_lint_rules() {
+    let dir = tempdir().unwrap();
+    let bright_img = dir.path().join("bright.png");
+    RgbaImage::from_pixel(640, 360, Rgba([245, 245, 245, 255]))
+        .save(&bright_img)
+        .unwrap();
+
+    let sp_path = dir.path().join("ms_guard.json");
+    let sp_val = json!({
+        "version": 1,
+        "edit": {
+            "backdrop": {
+                "source": { "kind": "solid", "color": "#112233" },
+                "padding": 36,
+                "radius": 12,
+                "shadow": 0.0
+            },
+            "camera": [
+                { "at_ms": 0, "center": { "x": 320, "y": 180 }, "zoom": 1.4 }
+            ],
+            "redactions": [
+                {
+                    "start_ms": 0,
+                    "end_ms": 4000,
+                    "rect": { "x": 200, "y": 100, "width": 200, "height": 120 },
+                    "style": "solid_black"
+                }
+            ],
+            "scenes": [
+                {
+                    "kind": "image",
+                    "path": "bright.png",
+                    "duration_ms": 4000
+                }
+            ]
+        },
+        "render": { "width": 640, "height": 360, "fps": 10 }
+    });
+    fs::write(&sp_path, serde_json::to_string_pretty(&sp_val).unwrap()).unwrap();
+
+    let sp = stagecut::screenplay::load_screenplay(&sp_path).unwrap();
+    let story = CompiledStory::compile_auto(&sp, &sp_path).unwrap();
+
+    // 1. Lint catches both static >3.5s still scene AND ignored single-source edit.camera in multi-scene mode.
+    let report = lint_screenplay(&story, &sp, None);
+    assert!(
+        report.issues.iter().any(|i| i.code == "static_scene_hold"),
+        "expected static_scene_hold warning: {:?}",
+        report.issues
+    );
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|i| i.code == "multi_scene_ignored_overlay"),
+        "expected multi_scene_ignored_overlay warning: {:?}",
+        report.issues
+    );
+
+    // 2. Composed multi-scene frame MUST frame inside backdrop (corner = #112233) AND apply solid_black redaction.
+    let frame = stagecut::media::compose_frame_at_ms(&story, 500).unwrap();
+    assert_eq!(frame[(2, 2)], Rgba([0x11, 0x22, 0x33, 255]));
+    assert_eq!(frame[(300, 160)], Rgba([0, 0, 0, 255]));
+}
+
+#[test]
+fn director_loop_audit_analyze_ref_review_strip_slice_and_library_e2e() {
+    let dir = tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_stagecut");
+
+    // 1. Library list + template instantiate -> valid .otiod project
+    let list_out = Command::new(bin)
+        .args(["library", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let entries: Vec<serde_json::Value> = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert!(entries.iter().any(|e| e["id"] == "tpl_styleframe_dcc_reveal"));
+
+    let img_a = dir.path().join("shot_a.png");
+    let img_b = dir.path().join("shot_b.png");
+    RgbaImage::from_pixel(320, 180, Rgba([20, 45, 95, 255]))
+        .save(&img_a)
+        .unwrap();
+    RgbaImage::from_pixel(320, 180, Rgba([220, 120, 35, 255]))
+        .save(&img_b)
+        .unwrap();
+
+    let tpl_otiod = dir.path().join("from_tpl.otiod");
+    let inst_out = Command::new(bin)
+        .args([
+            "template",
+            "instantiate",
+            "tpl_styleframe_dcc_reveal",
+            "-o",
+            tpl_otiod.to_str().unwrap(),
+            "--var",
+            &format!("styleframe_image={}", img_a.to_string_lossy()),
+            "--var",
+            &format!("dcc_viewport_clip={}", img_b.to_string_lossy()),
+            "--var",
+            &format!("final_render_clip={}", img_a.to_string_lossy()),
+            "--fps",
+            "15",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        inst_out.status.success(),
+        "template instantiate failed: {}",
+        String::from_utf8_lossy(&inst_out.stderr)
+    );
+    assert!(tpl_otiod.join("content.otio").exists());
+
+    if !ffmpeg_available() {
+        return;
+    }
+
+    // 2. Render a 2-shot multi-scene MP4 with audio, plus a fast partial slice render.
+    let wav_path = dir.path().join("bgm.wav");
+    write_test_wav(&wav_path, 3.0, 120.0);
+
+    let sp_path = dir.path().join("director.json");
+    let sp_val = json!({
+        "version": 1,
+        "edit": {
+            "cover": { "at_ms": 0 },
+            "sound": {
+                "bgm": { "path": "bgm.wav", "gain": 0.45, "loop_audio": true }
+            },
+            "scenes": [
+                {
+                    "kind": "image",
+                    "path": "shot_a.png",
+                    "duration_ms": 1400,
+                    "ken_burns": { "kind": "zoom_in" }
+                },
+                {
+                    "kind": "image",
+                    "path": "shot_b.png",
+                    "duration_ms": 1400,
+                    "ken_burns": { "kind": "pan_right" }
+                }
+            ]
+        },
+        "render": { "width": 320, "height": 180, "fps": 15 }
+    });
+    fs::write(&sp_path, serde_json::to_string_pretty(&sp_val).unwrap()).unwrap();
+
+    let full_mp4 = dir.path().join("full.mp4");
+    let full_out = Command::new(bin)
+        .args([
+            "render",
+            sp_path.to_str().unwrap(),
+            "-o",
+            full_mp4.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        full_out.status.success(),
+        "full render failed: {}",
+        String::from_utf8_lossy(&full_out.stderr)
+    );
+
+    // Partial slice render [1000..2200] ms
+    let slice_mp4 = dir.path().join("slice.mp4");
+    let slice_out = Command::new(bin)
+        .args([
+            "render",
+            sp_path.to_str().unwrap(),
+            "--start-ms",
+            "1000",
+            "--end-ms",
+            "2200",
+            "-o",
+            slice_mp4.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        slice_out.status.success(),
+        "slice render failed: {}",
+        String::from_utf8_lossy(&slice_out.stderr)
+    );
+    let slice_rep: serde_json::Value = serde_json::from_slice(&slice_out.stdout).unwrap();
+    let slice_dur = slice_rep["story_duration_ms"].as_f64().unwrap();
+    assert!(
+        (slice_dur - 1200.0).abs() < 200.0,
+        "expected ~1200ms slice, got {slice_dur}"
+    );
+
+    // 3. Post-render `stagecut audit` verifies video cadence + cuts + BS.1770 LUFS + blind checklist
+    let audit_out = Command::new(bin)
+        .args(["audit", full_mp4.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        audit_out.status.success(),
+        "audit failed: {}",
+        String::from_utf8_lossy(&audit_out.stderr)
+    );
+    let audit_rep: serde_json::Value = serde_json::from_slice(&audit_out.stdout).unwrap();
+    assert!(audit_rep["video"]["total_frames"].as_u64().unwrap() > 20);
+    assert!(
+        !audit_rep["video"]["cuts_ms"].as_array().unwrap().is_empty(),
+        "expected shot cut detection between shot_a and shot_b: {audit_rep}"
+    );
+    assert!(audit_rep["audio"]["integrated_lufs"].is_number());
+    assert!(!audit_rep["blind_review_checklist"].as_array().unwrap().is_empty());
+
+    // 4. Encoded video `review-sheet --blind` & `review-strip --blind`
+    let sheet_png = dir.path().join("video_sheet.png");
+    let sheet_out = Command::new(bin)
+        .args([
+            "review-sheet",
+            full_mp4.to_str().unwrap(),
+            "-o",
+            sheet_png.to_str().unwrap(),
+            "--blind",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(sheet_out.status.success());
+    assert!(sheet_png.exists());
+
+    let strip_png = dir.path().join("video_strip.png");
+    let strip_out = Command::new(bin)
+        .args([
+            "review-strip",
+            full_mp4.to_str().unwrap(),
+            "--at-ms",
+            "1200",
+            "--count",
+            "4",
+            "--step-ms",
+            "100",
+            "-o",
+            strip_png.to_str().unwrap(),
+            "--blind",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(strip_out.status.success());
+    let strip_rep: serde_json::Value = serde_json::from_slice(&strip_out.stdout).unwrap();
+    assert_eq!(strip_rep["frames"], 4);
+    assert!(strip_rep["blind_review_checklist"].is_array());
+
+    // 5. Reference deconstruction (`analyze-ref`) + shot storyboard sheet + crop + reusable template JSON
+    let ref_tpl = dir.path().join("ref_tpl.json");
+    let ref_sheet = dir.path().join("ref_shots.png");
+    let ref_out = Command::new(bin)
+        .args([
+            "analyze-ref",
+            full_mp4.to_str().unwrap(),
+            "--crop",
+            "16,12,288,156",
+            "--out-sheet",
+            ref_sheet.to_str().unwrap(),
+            "--out-template",
+            ref_tpl.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ref_out.status.success(),
+        "analyze-ref failed: {}",
+        String::from_utf8_lossy(&ref_out.stderr)
+    );
+    let ref_rep: serde_json::Value = serde_json::from_slice(&ref_out.stdout).unwrap();
+    assert_eq!(ref_rep["platform"], "local_file");
+    assert_eq!(ref_rep["dimensions"][0], 288);
+    assert_eq!(ref_rep["dimensions"][1], 156);
+    assert!(ref_rep["pacing"]["shot_count"].as_u64().unwrap() >= 2);
+    assert!(!ref_rep["look"]["palette_hex"].as_array().unwrap().is_empty());
+    assert!(ref_sheet.exists());
+    assert!(ref_tpl.exists());
 }
