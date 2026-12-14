@@ -6,9 +6,10 @@ import argparse
 import json
 import os
 import posixpath
+import stat
 import tarfile
 from pathlib import Path, PurePosixPath
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parent.parent
 IGNORED_NAMES = {".DS_Store", "Thumbs.db"}
@@ -33,11 +34,22 @@ def iter_packable_files(root_dir: Path):
         yield path, rel
 
 
-def write_zip_entry(zf: ZipFile, arcname: str, data: bytes, executable: bool = False) -> None:
+def write_zip_entry(
+    zf: ZipFile,
+    arcname: str,
+    data: bytes,
+    executable: bool = False,
+    symlink: bool = False,
+) -> None:
     info = ZipInfo(filename=arcname, date_time=ZIP_TIMESTAMP)
-    info.compress_type = ZIP_DEFLATED
-    mode = 0o100755 if executable else 0o100644
-    info.external_attr = mode << 16
+    info.create_system = 3  # Unix permissions / symlinks preserved cleanly by unzip on Linux & macOS
+    if symlink:
+        info.compress_type = ZIP_STORED
+        info.external_attr = (stat.S_IFLNK | 0o777) << 16
+    else:
+        info.compress_type = ZIP_DEFLATED
+        mode = 0o100755 if executable else 0o100644
+        info.external_attr = mode << 16
     zf.writestr(info, data)
 
 
@@ -57,9 +69,23 @@ def _is_runtime_executable(rel: PurePosixPath, raw_mode: int = 0) -> bool:
     return bool(raw_mode & 0o111)
 
 
-def _strip_single_root(entries: list[tuple[str, bytes, bool]]) -> list[tuple[PurePosixPath, bytes, bool]]:
-    normalized: list[tuple[PurePosixPath, bytes, bool]] = []
-    for raw_name, data, is_exec in entries:
+def _validate_archive_symlink(rel: PurePosixPath, target: str) -> bytes:
+    """Validate that a packaged runtime symlink is relative and stays inside the runtime root."""
+    clean_target = target.replace("\\", "/")
+    if not clean_target or clean_target.startswith("/"):
+        raise ValueError(f"Refusing absolute runtime symlink {rel} -> {target!r}")
+    parent = rel.parent.as_posix()
+    joined = posixpath.normpath(posixpath.join("" if parent == "." else parent, clean_target))
+    if joined in {"", "."} or joined == ".." or joined.startswith("../"):
+        raise ValueError(f"Refusing escaping runtime symlink {rel} -> {target!r}")
+    return clean_target.encode("utf-8")
+
+
+def _strip_single_root(
+    entries: list[tuple[str, bytes, bool, bool]],
+) -> list[tuple[PurePosixPath, bytes, bool, bool]]:
+    normalized: list[tuple[PurePosixPath, bytes, bool, bool]] = []
+    for raw_name, data, is_exec, is_symlink in entries:
         clean = posixpath.normpath(raw_name.replace("\\", "/")).lstrip("/")
         if clean in {"", "."} or clean.startswith("../") or clean == "..":
             continue
@@ -68,24 +94,46 @@ def _strip_single_root(entries: list[tuple[str, bytes, bool]]) -> list[tuple[Pur
             continue
         if rel.name in IGNORED_NAMES or rel.suffix.lower() in IGNORED_SUFFIXES:
             continue
-        normalized.append((rel, data, is_exec))
+        normalized.append((rel, data, is_exec, is_symlink))
     if not normalized:
         raise ValueError("Runtime source contained no packable files")
-    first_roots = {rel.parts[0] for rel, _, _ in normalized}
-    if len(first_roots) == 1 and all(len(rel.parts) > 1 for rel, _, _ in normalized):
-        normalized = [(PurePosixPath(*rel.parts[1:]), data, is_exec) for rel, data, is_exec in normalized]
-    return sorted(normalized, key=lambda item: item[0].as_posix())
+    first_roots = {rel.parts[0] for rel, _, _, _ in normalized}
+    if len(first_roots) == 1 and all(len(rel.parts) > 1 for rel, _, _, _ in normalized):
+        normalized = [
+            (PurePosixPath(*rel.parts[1:]), data, is_exec, is_symlink)
+            for rel, data, is_exec, is_symlink in normalized
+        ]
+    validated: list[tuple[PurePosixPath, bytes, bool, bool]] = []
+    for rel, data, is_exec, is_symlink in normalized:
+        if is_symlink:
+            data = _validate_archive_symlink(rel, data.decode("utf-8"))
+        validated.append((rel, data, is_exec, is_symlink))
+    return sorted(validated, key=lambda item: item[0].as_posix())
 
 
-def load_runtime_entries(source: Path) -> list[tuple[PurePosixPath, bytes, bool]]:
+def load_runtime_entries(source: Path) -> list[tuple[PurePosixPath, bytes, bool, bool]]:
     if source.is_dir():
-        raw_entries: list[tuple[str, bytes, bool]] = []
-        for file_path, rel in iter_packable_files(source):
-            is_exec = _is_runtime_executable(rel) or (os.name != "nt" and os.access(file_path, os.X_OK))
-            raw_entries.append((rel.as_posix(), file_path.read_bytes(), is_exec))
+        raw_entries: list[tuple[str, bytes, bool, bool]] = []
+        for path in sorted(source.rglob("*")):
+            rel = PurePosixPath(path.relative_to(source).as_posix())
+            if any(part in IGNORED_DIRS for part in rel.parts[:-1]):
+                continue
+            if rel.name in IGNORED_NAMES or rel.suffix.lower() in IGNORED_SUFFIXES:
+                continue
+            if path.is_symlink():
+                target = os.readlink(path)
+                raw_entries.append((rel.as_posix(), _validate_archive_symlink(rel, target), False, True))
+                continue
+            if not path.is_file():
+                continue
+            is_exec = _is_runtime_executable(rel) or (os.name != "nt" and os.access(path, os.X_OK))
+            raw_entries.append((rel.as_posix(), path.read_bytes(), is_exec, False))
         if not raw_entries:
             raise ValueError(f"Runtime directory is empty: {source}")
-        return sorted([(PurePosixPath(p), d, e) for p, d, e in raw_entries], key=lambda item: item[0].as_posix())
+        return sorted(
+            [(PurePosixPath(p), d, e, s) for p, d, e, s in raw_entries],
+            key=lambda item: item[0].as_posix(),
+        )
 
     lower = source.name.lower()
     if lower.endswith(".zip"):
@@ -94,22 +142,46 @@ def load_runtime_entries(source: Path) -> list[tuple[PurePosixPath, bytes, bool]
             for info in src_zip.infolist():
                 if info.is_dir():
                     continue
-                mode = (info.external_attr >> 16) & 0o7777
+                mode = (info.external_attr >> 16) & 0o177777
                 rel = PurePosixPath(info.filename.replace("\\", "/"))
-                raw_entries.append((info.filename, src_zip.read(info.filename), _is_runtime_executable(rel, mode)))
+                is_symlink = stat.S_ISLNK(mode)
+                raw_entries.append(
+                    (
+                        info.filename,
+                        src_zip.read(info.filename),
+                        False if is_symlink else _is_runtime_executable(rel, mode),
+                        is_symlink,
+                    )
+                )
         return _strip_single_root(raw_entries)
 
     if lower.endswith((".tar.gz", ".tgz")):
         raw_entries = []
         with tarfile.open(source, "r:gz") as tar:
             for member in tar.getmembers():
+                rel = PurePosixPath(member.name.replace("\\", "/"))
+                if member.issym():
+                    raw_entries.append((member.name, member.linkname.encode("utf-8"), False, True))
+                    continue
+                if member.islnk():
+                    # Hardlinks inside runtime tarballs resolve cleanly as sibling symlinks or files;
+                    # skip directories and extract the referenced file bytes if available.
+                    try:
+                        target_member = tar.getmember(member.linkname)
+                        extracted = tar.extractfile(target_member)
+                    except KeyError:
+                        extracted = None
+                    if extracted is not None:
+                        raw_entries.append(
+                            (member.name, extracted.read(), _is_runtime_executable(rel, member.mode), False)
+                        )
+                    continue
                 if not member.isfile():
                     continue
                 extracted = tar.extractfile(member)
                 if extracted is None:
                     continue
-                rel = PurePosixPath(member.name.replace("\\", "/"))
-                raw_entries.append((member.name, extracted.read(), _is_runtime_executable(rel, member.mode)))
+                raw_entries.append((member.name, extracted.read(), _is_runtime_executable(rel, member.mode), False))
         return _strip_single_root(raw_entries)
 
     raise ValueError(f"Unsupported runtime source format: {source}")
@@ -139,7 +211,7 @@ def offline_install_doc(version: str, platform: str) -> str:
 def build_offline_bundle(version: str, platform: str, runtime_source: Path, output_zip: Path) -> Path:
     output_zip.parent.mkdir(parents=True, exist_ok=True)
     runtime_entries = load_runtime_entries(runtime_source)
-    has_cli = any(rel.name in {"stagecut", "stagecut.exe"} for rel, _, _ in runtime_entries)
+    has_cli = any(rel.name in {"stagecut", "stagecut.exe"} and not is_sym for rel, _, _, is_sym in runtime_entries)
     if not has_cli:
         raise ValueError(f"Runtime source for {platform} is missing stagecut binary: {runtime_source}")
 
@@ -147,8 +219,14 @@ def build_offline_bundle(version: str, platform: str, runtime_source: Path, outp
         for file_path, rel in iter_packable_files(ROOT / "plugins/stagecut"):
             is_exec = rel.suffix in {".sh", ".cmd", ".py"} or (os.name != "nt" and os.access(file_path, os.X_OK))
             write_zip_entry(zf, f"stagecut/{rel.as_posix()}", file_path.read_bytes(), executable=is_exec)
-        for rel, data, is_exec in runtime_entries:
-            write_zip_entry(zf, f"stagecut/runtime/{rel.as_posix()}", data, executable=is_exec)
+        for rel, data, is_exec, is_sym in runtime_entries:
+            write_zip_entry(
+                zf,
+                f"stagecut/runtime/{rel.as_posix()}",
+                data,
+                executable=is_exec,
+                symlink=is_sym,
+            )
         write_zip_entry(zf, "stagecut/INSTALL.md", offline_install_doc(version, platform).encode("utf-8"))
     return output_zip
 
