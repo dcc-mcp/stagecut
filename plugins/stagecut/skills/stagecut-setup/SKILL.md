@@ -31,9 +31,17 @@ to download the verified OS/arch archive from GitHub Releases, verify
 and verify `doctor --json` (or use `--install-archive <path>` offline). Use the
 StageCut skill's resolver if it already has a co-located `runtime/`.
 
-- **Live desktop.** Run `stagecut ensure-cua --status --json`. Bind the
-  project-owned DCC-CUA target and report runtime version, PID, and HWND before
-  the first application observation or input.
+- **Live desktop (recommended outside sandboxes).** Check `capture_environment`
+  in `stagecut doctor --json` (or `stagecut record --list --json`). While
+  StageCut degrades gracefully inside sandboxes (e.g. D3D11 WARP software
+  fallback, cached GDI, and constant-framerate hold frames), sandboxed or
+  headless sessions restrict GPU capture and framerate. Whenever
+  `capture_environment.sandboxed` or `capture_environment.headless` is `true`,
+  guide the user to run live `stagecut record` outside the sandbox in an
+  unlocked native desktop session for full framerate, smooth multi-monitor
+  capture, and best fidelity. Run `stagecut ensure-cua --status --json`, bind
+  the project-owned DCC-CUA target, and report runtime version, PID, and HWND
+  before the first application observation or input.
 - **Headless Codex / CI.** With the CLI, libraries, and supplied footage,
   `validate`, `frame`, and `render` can run without a desktop. `annotate`
   needs only the CLI and a source image. Install dependencies during environment
