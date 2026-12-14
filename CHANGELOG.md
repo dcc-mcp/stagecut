@@ -4,6 +4,20 @@
 
 StageCut turns marked screenshots and keywords into timed spotlights, camera moves and highlights. The walkthrough shows desktop framing, double-click feedback and shortcut keys using edited Chrome capture frames.
 
+## [0.7.0](https://github.com/dcc-mcp/stagecut/compare/v0.6.0...v0.7.0) (2026-12-14)
+
+
+### Features
+
+* **otio,color,stylize,skills:** editable .otiod projects, .cube 3D LUTs, stylized shaders, and mobile delivery presets ([e106fdd](https://github.com/dcc-mcp/stagecut/commit/e106fdd056c87108aa2c16896aac05b1f880f8a2))
+* **record,skills:** add --show-pointer Windows capture and bilingual/privacy skill guidance ([#27](https://github.com/dcc-mcp/stagecut/issues/27)) ([d90888d](https://github.com/dcc-mcp/stagecut/commit/d90888d8382670796abdac06c8d5143051188c03))
+* **record:** optimize multi-screen WGC framerate, CFR pacing, macOS capture, and sandbox guidance ([#24](https://github.com/dcc-mcp/stagecut/issues/24)) ([0b54b07](https://github.com/dcc-mcp/stagecut/commit/0b54b074f15ecf3420fbccc9615528b095b76810))
+
+
+### Bug Fixes
+
+* **distribution:** align all 9 canonical skills across updater, release assets, skills.sh, and CI validation ([#26](https://github.com/dcc-mcp/stagecut/issues/26)) ([3b9ec50](https://github.com/dcc-mcp/stagecut/commit/3b9ec501a7c84f44b4ed01fd47f4945549022d4d))
+
 ## [0.6.0](https://github.com/dcc-mcp/stagecut/compare/v0.5.0...v0.6.0) (2026-12-13)
 
 
