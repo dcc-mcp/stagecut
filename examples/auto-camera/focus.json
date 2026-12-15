@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "dimensions": { "width": 960, "height": 1080 },
+  "targets": [
+    {
+      "start_ms": 1900, "end_ms": 4200,
+      "rect": { "x": 266, "y": 820, "width": 428, "height": 127 }
+    },
+    {
+      "start_ms": 5500, "end_ms": 7560,
+      "rect": { "x": 335, "y": 156, "width": 374, "height": 327 }
+    }
+  ]
+}

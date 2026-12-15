@@ -6,11 +6,21 @@
 
 **StageCut** (`stagecut`) is an agent-first, cross-platform Rust CLI and multi-platform Agent Plugin for recording desktop, browser, CLI, and **DCC-MCP** workflows, editing multi-clip camera vlogs and stylized reels, and rendering declarative JSON screenplays or **OpenTimelineIO (`.otiod`)** projects into verified **BT.709 H.264 MP4** videos, **VP9 WebM** PR demos, seamless **GIFs**, and annotated **PNG** screenshots.
 
+## Automatic camera moves · 15 seconds
+
+[![Original wind animation on the left. StageCut zooms into the gauge, pans to the tree crown and magnifies the changing value on the right.](assets/showcase/auto-camera.webp)](assets/showcase/auto-camera.mp4)
+
+[Watch the 1080p video](assets/showcase/auto-camera.mp4) · [Reproduce the edit](examples/auto-camera/README.md) · [Direct your own recording](plugins/stagecut/skills/stagecut/references/recording-director.md)
+
+Watch the wind rise from 18% to 82%. The left side plays the original animation.
+On the right, StageCut follows two timed targets from the gauge to the crown.
+As the wind drops, a detail lens keeps the value readable with the full tree in view.
+
+## Make a product film with an agent
+
 [![StageCut for Codex and Claude Code, featuring layered screen recordings](assets/showcase/stagecut-launch.jpg)](https://youtu.be/X8R_PXV1XpI)
 
 [Watch the 60-second 4K demo on YouTube](https://youtu.be/X8R_PXV1XpI) · [Recreate the film](examples/product-reel/README.md) · [Use a template](templates/README.md)
-
-## Make a product film with an agent
 
 Read the [architecture and deployment boundaries](docs/editing-architecture.md). Try the [60-second bilingual project](examples/product-reel/README.md), a [two-input starter template](templates/launch-cut.json) or the [delivery guide](plugins/stagecut/skills/stagecut/references/delivery.md). Build this checkout to use the new commands. Older marketplace releases may have a different feature set.
 
