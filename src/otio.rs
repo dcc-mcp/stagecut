@@ -48,7 +48,9 @@ impl RationalTime {
     }
 
     pub fn from_ms(ms: i64, rate: f64) -> Self {
-        Self::from_seconds(ms as f64 / 1000.0, rate)
+        // Preserve source milliseconds across project round trips. A clip
+        // boundary need not land on a whole output frame before retiming.
+        Self::new(ms as f64 * rate / 1000.0, rate)
     }
 
     pub fn to_seconds(&self) -> f64 {

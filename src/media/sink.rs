@@ -125,6 +125,10 @@ impl Sink {
             "bt709",
             "-color_range",
             "tv",
+            // Some NVENC drivers omit primaries and transfer from the SPS
+            // even when FFmpeg receives explicit color options.
+            "-bsf:v",
+            "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0",
             "-movflags",
             "+faststart",
         ]);

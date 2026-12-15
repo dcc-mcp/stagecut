@@ -1262,6 +1262,8 @@ fn run_project_action(action: ProjectAction, compact: bool) -> Result<()> {
             }
             let tl = if let Some(sp_path) = from_screenplay {
                 let sp = load_screenplay(&sp_path)?;
+                let base = sp_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                let sp = stagecut::template::resolve_project_assets(&sp, base)?;
                 let timeline = otio_from_screenplay(&sp, name.as_deref());
                 for warning in validate_otio(&timeline, None)?.warnings {
                     eprintln!("Warning: {warning}");
@@ -1319,8 +1321,8 @@ fn run_project_action(action: ProjectAction, compact: bool) -> Result<()> {
                     output.display()
                 );
             }
-            let (_, tl) = OtiodBundle::open(&project)?;
-            let sp = otio_to_screenplay(&tl)?;
+            let (bundle, tl) = OtiodBundle::open(&project)?;
+            let sp = stagecut::template::resolve_project_assets(&otio_to_screenplay(&tl)?, &bundle.root)?;
             let out_dir = output
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())

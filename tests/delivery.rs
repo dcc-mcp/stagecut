@@ -136,3 +136,18 @@ fn recording_privacy_must_not_be_dropped_on_project_creation() {
     assert!(OtiodBundle::create(&dest, &tl).is_err());
     assert!(!dest.exists());
 }
+
+#[test]
+fn preserve_subframe_times_and_project_asset_anchors() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.png"), []).unwrap();
+    let sp = serde_json::from_value(scene()).unwrap();
+    let anchored = stagecut::template::resolve_project_assets(&sp, dir.path()).unwrap();
+    let timeline = stagecut::otio::otio_from_screenplay(&anchored, None);
+    let loaded = stagecut::otio::otio_to_screenplay(&timeline).unwrap();
+    let doc = serde_json::to_value(loaded).unwrap();
+    assert_eq!(doc["edit"]["scenes"][0]["duration_ms"], 103);
+    for field in ["/edit/scenes/0/path", "/edit/graphics/0/source/path"] {
+        assert!(std::path::Path::new(doc.pointer(field).unwrap().as_str().unwrap()).is_absolute());
+    }
+}

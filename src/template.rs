@@ -72,49 +72,74 @@ fn read(source: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn visit_assets(
+    value: &mut Value,
+    visit: &mut impl FnMut(&mut String) -> Result<()>,
+) -> Result<()> {
+    match value {
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                if matches!(
+                    key.as_str(),
+                    "path" | "image" | "logo" | "font_path" | "lut_path" | "directory"
+                ) {
+                    if let Value::String(path) = field {
+                        visit(path)?;
+                        continue;
+                    }
+                }
+                visit_assets(field, visit)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                visit_assets(item, visit)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Bind existing relative assets to the originating document, not the new
+/// project or export directory. Never write machine-specific paths in templates.
+pub fn resolve_project_assets(story: &Screenplay, base: &Path) -> Result<Screenplay> {
+    let mut value = serde_json::to_value(story)?;
+    visit_assets(&mut value, &mut |path| {
+        if !path.is_empty() && !Path::new(path).is_absolute() && !path.contains("://") {
+            let source = base.join(&*path);
+            if source.exists() {
+                *path = std::path::absolute(source)?.to_string_lossy().into_owned();
+            }
+        }
+        Ok(())
+    })?;
+    Ok(serde_json::from_value(value)?)
+}
+
 fn substitute(
     value: &mut Value,
     bindings: &BTreeMap<String, String>,
     slots: &mut BTreeSet<String>,
 ) -> Result<()> {
-    match value {
-        Value::Object(object) => {
-            for (key, item) in object {
-                if matches!(
-                    key.as_str(),
-                    "path" | "image" | "logo" | "font_path" | "lut_path" | "directory"
-                ) && item.is_string()
-                {
-                    let slot = item
-                        .as_str()
-                        .unwrap()
-                        .strip_prefix("slot:")
-                        .context("Use slot:NAME for every template file")?;
-                    if slot.is_empty()
-                        || slot.len() > 64
-                        || !slot
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                    {
-                        bail!("Invalid template slot");
-                    }
-                    slots.insert(slot.to_owned());
-                    if let Some(path) = bindings.get(slot) {
-                        *item = Value::String(path.clone());
-                    }
-                } else {
-                    substitute(item, bindings, slots)?;
-                }
-            }
+    visit_assets(value, &mut |path| {
+        let slot = path
+            .strip_prefix("slot:")
+            .context("Use slot:NAME for every template file")?;
+        if slot.is_empty()
+            || slot.len() > 64
+            || !slot
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            bail!("Invalid template slot");
         }
-        Value::Array(items) => {
-            for item in items {
-                substitute(item, bindings, slots)?;
-            }
+        slots.insert(slot.to_owned());
+        if let Some(binding) = bindings.get(slot) {
+            path.clone_from(binding);
         }
-        _ => (),
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Inspection does not resolve media, run commands, save a file or trigger rendering.
