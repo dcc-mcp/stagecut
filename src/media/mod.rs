@@ -1802,7 +1802,7 @@ pub fn render_single_frame(story: &CompiledStory, at_ms: i64, output_path: &Path
 
 /// Compose a single output frame at `at_ms` in memory (used by `frame` and `review-sheet`).
 pub fn compose_frame_at_ms(story: &CompiledStory, at_ms: i64) -> Result<RgbaImage> {
-    PreviewSession::new(story).frame(at_ms)
+    PreviewSession::new(story).frame(at_ms as f64)
 }
 
 /// Shared bounded decode state for a sequence of review frames. Backward
@@ -1824,12 +1824,11 @@ impl<'a> PreviewSession<'a> {
         }
     }
 
-    pub fn frame(&mut self, at_ms: i64) -> Result<RgbaImage> {
+    pub fn frame(&mut self, ms: f64) -> Result<RgbaImage> {
         let story = self.story;
-        if at_ms < 0 || at_ms as f64 > story.story_duration_ms {
+        if !(0.0..=story.story_duration_ms).contains(&ms) {
             bail!("Frame timestamp is outside story");
         }
-        let ms = at_ms as f64;
         if !story.compiled_scenes.is_empty() {
             return render_multi_scene_frame(
                 story, &self.compositor, &mut self.graphics, &mut self.context, ms,
