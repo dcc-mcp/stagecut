@@ -1,5 +1,7 @@
 //! Scene/clip transitions, fades, smart vlog reframing, Ken Burns motion, and Before/After split-compare.
 
+mod reveal;
+
 use image::{imageops, Rgba, RgbaImage};
 use rayon::prelude::*;
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
@@ -56,6 +58,13 @@ pub(crate) fn blend_transition(
     let mut dst = vec![0u8; stride * sh];
 
     match kind {
+        TransitionKind::DipToWhite => {
+            let base = if e < 0.5 { from_raw } else { to_raw };
+            let weight = ((2.0 * e - 1.0).abs() * 256.0).round() as u32;
+            dst.par_iter_mut().zip(base).for_each(|(d, s)| {
+                *d = (255 - (((255 - *s as u32) * weight + 128) >> 8)) as u8;
+            });
+        }
         TransitionKind::Crossfade => {
             let ea = e as f32;
             let inv = 1.0 - ea;
@@ -185,6 +194,12 @@ pub(crate) fn blend_transition(
                         row[o + 3] = 255;
                     }
                 });
+        }
+        TransitionKind::WipeLeft | TransitionKind::WipeRight
+        | TransitionKind::WipeUp | TransitionKind::WipeDown
+        | TransitionKind::DiagonalWipe | TransitionKind::BarnDoors
+        | TransitionKind::IrisOpen | TransitionKind::IrisClose | TransitionKind::Blinds => {
+            reveal::draw(&mut dst, from_raw, to_raw, sw, sh, kind, e as f32);
         }
         TransitionKind::ZoomThrough => {
             let zoom_a = 1.0 + 0.35 * e;
@@ -366,6 +381,7 @@ pub(crate) fn reframe_to_canvas(
         }
         FitMode::Contain => {
             let fg = sample_contain_with_zoom(src, out_w, out_h, zoom.max(1.0), cx_norm, cy_norm);
+            if fg.dimensions() == (out_w, out_h) { return fg; }
             let mut canvas = RgbaImage::from_pixel(out_w, out_h, Rgba([10, 12, 16, 255]));
             let ox = (out_w - fg.width()) / 2;
             let oy = (out_h - fg.height()) / 2;
@@ -410,13 +426,28 @@ fn sample_cover_crop(
     } else {
         (sw as f64, sw as f64 / dst_ratio)
     };
-    let cw = (base_cw / zoom).clamp(2.0, sw as f64);
-    let ch = (base_ch / zoom).clamp(2.0, sh as f64);
+    let cw = (base_cw / zoom).clamp(1.0, sw as f64);
+    let ch = (base_ch / zoom).clamp(1.0, sh as f64);
     let cx = cx_norm.clamp(0.0, 1.0) * sw as f64;
     let cy = cy_norm.clamp(0.0, 1.0) * sh as f64;
     let x0 = (cx - cw * 0.5).clamp(0.0, sw as f64 - cw);
     let y0 = (cy - ch * 0.5).clamp(0.0, sh as f64 - ch);
 
+    sample_window(src, out_w, out_h, [x0, y0, cw, ch])
+}
+
+fn sample_window(src: &RgbaImage, out_w: u32, out_h: u32, window: [f64; 4]) -> RgbaImage {
+    let [x0, y0, cw, ch] = window;
+    let (sw, sh) = src.dimensions();
+    // Preserve subpixel camera motion on upscales. Keep the low-pass filter
+    // for reductions, where a fixed four-tap kernel would alias fine text.
+    if cw <= out_w as f64 && ch <= out_h as f64 {
+        let view = crate::scaling::View {
+            crop_x0: 0, crop_y0: 0, crop_x1: sw, crop_y1: sh,
+            left: x0, top: y0, step_x: cw / out_w as f64, step_y: ch / out_h as f64,
+        };
+        return crate::scaling::resample_bicubic(src, view, out_w, out_h);
+    }
     let cropped = imageops::crop_imm(
         src,
         x0.round() as u32,
@@ -439,23 +470,14 @@ fn sample_contain_with_zoom(
     let scale = (max_w as f64 / sw as f64).min(max_h as f64 / sh as f64);
     let tw = ((sw as f64 * scale).round() as u32).clamp(1, max_w);
     let th = ((sh as f64 * scale).round() as u32).clamp(1, max_h);
-    if (zoom - 1.0).abs() < 1e-4 {
-        return imageops::resize(src, tw, th, imageops::FilterType::CatmullRom);
-    }
-    let cw = (sw as f64 / zoom).clamp(2.0, sw as f64);
-    let ch = (sh as f64 / zoom).clamp(2.0, sh as f64);
+
+    let cw = (sw as f64 / zoom).clamp(1.0, sw as f64);
+    let ch = (sh as f64 / zoom).clamp(1.0, sh as f64);
     let cx = cx_norm.clamp(0.0, 1.0) * sw as f64;
     let cy = cy_norm.clamp(0.0, 1.0) * sh as f64;
     let x0 = (cx - cw * 0.5).clamp(0.0, sw as f64 - cw);
     let y0 = (cy - ch * 0.5).clamp(0.0, sh as f64 - ch);
-    let cropped = imageops::crop_imm(
-        src,
-        x0.round() as u32,
-        y0.round() as u32,
-        (cw.round() as u32).max(1).min(sw),
-        (ch.round() as u32).max(1).min(sh),
-    );
-    imageops::resize(&*cropped, tw, th, imageops::FilterType::CatmullRom)
+    sample_window(src, tw, th, [x0, y0, cw, ch])
 }
 
 /// Compose a Before / After split-screen or animated wipe slider frame.

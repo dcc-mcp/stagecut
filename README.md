@@ -6,6 +6,29 @@
 
 **StageCut** (`stagecut`) is an agent-first, cross-platform Rust CLI and multi-platform Agent Plugin for recording desktop, browser, CLI, and **DCC-MCP** workflows, editing multi-clip camera vlogs and stylized reels, and rendering declarative JSON screenplays or **OpenTimelineIO (`.otiod`)** projects into verified **BT.709 H.264 MP4** videos, **VP9 WebM** PR demos, seamless **GIFs**, and annotated **PNG** screenshots.
 
+## Make a product film with an agent
+
+Read the [architecture and deployment boundaries](docs/editing-architecture.md). Try the [60-second bilingual project](examples/product-reel/README.md), a [two-input starter template](templates/launch-cut.json) or the [delivery guide](plugins/stagecut/skills/stagecut/references/delivery.md). Build this checkout to use the new commands. Older marketplace releases may have a different feature set.
+
+> $stagecut Cut a one-minute YouTube launch from these screen recordings. Open on the timeline, repeat a shot with a spotlight, label the active control, and compare the same landscape with and without my LUT. Make a separate vertical teaser in English and Chinese.
+
+~~~sh
+stagecut delivery --json
+stagecut delivery youtube --source-fps 60 --style launch --json
+stagecut delivery youtube-live --source-fps 60 --uplink-mbps 16 --json
+stagecut template templates/launch-cut.json --json
+stagecut template templates/launch-cut.json --input hero=assets/showcase/voxy-rig-capability-demo.mp4 --input detail=assets/showcase/voxy-blender-capability-demo.mp4 -o trial.json
+stagecut validate trial.json --json
+stagecut render trial.json -o trial.mp4
+~~~
+
+- **Edit** with 21 transitions, numbered callouts, live insets, spotlights, protected gray masks, and timed RGB 3D LUTs with a comparison wipe. Scene overlays use output pixels. Source-driven camera moves and tracked controls use recording pixels.
+- **Edit by transcript** with the [optional SRT helper](plugins/stagecut/skills/stagecut/scripts/rough_cut.py). Review filler candidates, omit explicit cue numbers, retime captions and plan preview ranges without installing a speech model.
+- **Reuse** a local template or inspect one at a direct HTTPS URL. Supply a trusted SHA-256 and explicit file bindings to save a remote template as a screenplay. Templates cannot run scripts.
+- **Deliver** platform-specific cuts. The live option produces settings for an external encoder. The optional file helper measures loudness and true peak after AAC encoding. It does not upload.
+- **Render** offline at UHD60 or opt into an external NVIDIA encoder with `--nvenc-ffmpeg /path/to/ffmpeg`. Use compatible hardware for UHD120/130 and verify playback on the target device. Requested output fps and real-time throughput are separate. StageCut outputs 8-bit SDR video.
+- **Hand off** rendered cuts to editors with the optional [OTIO, XML and EDL exporter](scripts/editor_handoff.py). See the project notes for baked effects and source conform limitations.
+
 ## Browser tutorial · 18 seconds
 
 [![StageCut spotlights a DCC-MCP search result and marks the matching word](assets/showcase/browser-tutorial-thumb.png)](assets/showcase/browser-tutorial.mp4)

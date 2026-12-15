@@ -119,9 +119,9 @@ Omit `duration_ms` for a tap. Held intervals use recording time and follow trims
 
 | Style | Result | Optional `strength` |
 | --- | --- | --- |
-| `frosted` (default) | Opaque light panel independent of the covered pixels | Omit |
+| `frosted` (default) | Opaque neutral-gray core with a soft, dimmed halo. The blur samples only the sanitized patch | Omit |
 | `solid_black` | Opaque black fill | Omit |
-| `blur` | Softens local details | Blur sigma, default 12 |
+| `blur` | Softens local details | Blur sigma, default 14 |
 | `pixelate` | Replaces blocks with their average color | Approximate block width, default 16 |
 
 Blur and pixelation retain information. Use them only for cosmetic softening. Strength is an integer from 4 to 128 in source pixels. Opaque masks take priority over overlapping filters before zoom, insets and video backdrops sample the source.
@@ -162,3 +162,8 @@ For `stagecut annotate`, the same `redactions` array accepts plain rectangles fo
   ]
 }
 ```
+
+
+## Multi-scene effects and delivery
+
+See [delivery and templates](delivery.md) for the canvas coordinate contract, 3D LUT wipe, per-platform sound, NLE handoff timing, and template loading. In addition to crossfade, dip_to_black, slide_left/right/up/down, whip_pan and zoom_through, incoming scenes and clip transitions accept wipe_left, wipe_right, wipe_up, wipe_down, diagonal_wipe, iris_open, iris_close, barn_doors, blinds and dip_to_white. Transition intervals are 50–3000 ms. An incoming scene reveals over the frozen last sample of the outgoing shot without shortening the story.

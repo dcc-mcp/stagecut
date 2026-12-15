@@ -26,7 +26,7 @@ use stagecut::library::{
 };
 use stagecut::media::beats::detect_beats;
 use stagecut::media::{
-    available_video_formats, inspect_video, render_screenplay_range, render_single_frame,
+    available_video_formats, inspect_video, render_screenplay_range, render_with_encoder, render_single_frame,
 };
 use stagecut::model::CompiledStory;
 use stagecut::motion::sample_motion_curve;
@@ -75,6 +75,18 @@ enum Command {
     /// Print the complete supported screenplay JSON Schema
     Schema,
 
+    /// List delivery targets or recommend a video, audio and editing profile
+    Delivery {
+        platform: Option<String>,
+        #[arg(long, requires = "platform")]
+        source_fps: Option<f64>,
+        #[arg(long, default_value = "launch")]
+        style: String,
+        /// Sustained upload bandwidth for a live encoder handoff
+        #[arg(long, requires = "platform")]
+        uplink_mbps: Option<f64>,
+    },
+
     /// Locate marked screenshot targets or words. Add --screenplay and -o to apply the shots.
     Storyboard {
         board: PathBuf,
@@ -103,6 +115,9 @@ enum Command {
 
     /// Check or start the shared project-owned DCC-CUA runtime
     EnsureCua {
+        /// Report browser capabilities and UI Control registry availability without capturing a window
+        #[arg(long, requires = "status")]
+        browser: bool,
         /// Read component and host status without installing or starting anything
         #[arg(long, conflicts_with = "yes")]
         status: bool,
@@ -219,6 +234,9 @@ enum Command {
         /// Optional slice end in story milliseconds for fast partial preview renders
         #[arg(long)]
         end_ms: Option<i64>,
+        /// Use this FFmpeg executable for NVIDIA H.264 encoding (MP4 only)
+        #[arg(long)]
+        nvenc_ffmpeg: Option<PathBuf>,
     },
 
     Frame {
@@ -411,10 +429,19 @@ enum Command {
         action: Option<LibraryAction>,
     },
 
-    /// Instantiate a parameterized `stagecut.template.v1` JSON or library template into an `.otiod` project
+    /// Inspect or bind a local/HTTPS screenplay template, or instantiate a library project
     Template {
         #[command(subcommand)]
-        action: TemplateAction,
+        action: Option<TemplateAction>,
+        /// Local template file or a direct HTTPS URL
+        source: Option<String>,
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Slot assignment. Paths resolve relative to the output screenplay
+        #[arg(long = "input", value_name = "NAME=FILE")]
+        inputs: Vec<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
 
     /// Print the AI-friendly self-describing EffectManifest & plugin protocol registry
@@ -733,7 +760,7 @@ fn resolve_cli_range(
     }
 }
 
-fn load_and_compile(screenplay_path: &PathBuf) -> Result<CompiledStory> {
+fn load_and_compile(screenplay_path: &std::path::Path) -> Result<CompiledStory> {
     let sp = load_screenplay(screenplay_path)?;
     CompiledStory::compile_auto(&sp, screenplay_path)
 }
@@ -757,6 +784,27 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
         Command::Storyboard { board, screenplay, output } => {
             let report = stagecut::storyboard::process(
                 &board, screenplay.as_deref().zip(output.as_deref()),
+            )?;
+            emit_json(&report, compact)?;
+        }
+        Command::Delivery { platform, source_fps, style, uplink_mbps } => {
+            if let Some(id) = platform {
+                let plan = stagecut::delivery::plan(&id, source_fps, &style, uplink_mbps)?;
+                emit_json(&plan, compact)?;
+            } else {
+                emit_json(&stagecut::delivery::TARGETS, compact)?;
+            }
+        }
+        Command::Template { action, source, sha256, inputs, output } => {
+            if let Some(action) = action {
+                if source.is_some() || output.is_some() || sha256.is_some() || !inputs.is_empty() {
+                    bail!("Do not mix template file bindings with instantiate");
+                }
+                return run_template_action(action, compact);
+            }
+            let Some(source) = source else { bail!("Provide a template file, HTTPS URL or instantiate subcommand"); };
+            let report = stagecut::template::load(
+                &source, sha256.as_deref(), &inputs, output.as_deref(),
             )?;
             emit_json(&report, compact)?;
         }
@@ -808,8 +856,12 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             };
             emit_json(&report, compact)?;
         }
-        Command::EnsureCua { status, yes } => {
-            emit_json(&cua::ensure(status, yes)?, compact)?;
+        Command::EnsureCua { status, yes, browser } => {
+            let mut report = cua::ensure(status, yes)?;
+            if browser {
+                report["browser"] = cua::browser_status()?;
+            }
+            emit_json(&report, compact)?;
         }
         Command::Record {
             list,
@@ -883,11 +935,14 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             narration,
             start_ms,
             end_ms,
+            nvenc_ffmpeg,
         } => {
             let story = load_and_compile(&screenplay)?;
             let range = resolve_cli_range(start_ms, end_ms, story.story_duration_ms)?;
             let output = output.unwrap_or_else(|| screenplay.with_extension("mp4"));
-            let report = render_screenplay_range(&story, &output, narration.as_deref(), range)?;
+            let report = render_with_encoder(
+                &story, &output, narration.as_deref(), range, nvenc_ffmpeg.as_deref(),
+            )?;
             emit_json(&report, compact)?;
         }
         Command::Frame {
@@ -1094,7 +1149,7 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
                     p.language = l;
                 }
                 if let Some(f) = fps {
-                    p.default_fps = f.clamp(15, 120);
+                    p.default_fps = f.clamp(15, stagecut::screenplay::MAX_FPS);
                 }
                 if let Some(s) = sfx {
                     p.sfx_enabled = s;
@@ -1169,7 +1224,6 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
         },
         Command::Project { action } => run_project_action(action, compact)?,
         Command::Library { action } => run_library_action(action, compact)?,
-        Command::Template { action } => run_template_action(action, compact)?,
         Command::Lut { action } => run_lut_action(action, compact)?,
         Command::Registry => {
             let reg = effect_manifest_registry();

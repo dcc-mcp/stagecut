@@ -28,8 +28,8 @@ annotated before/after viewport comparisons.
 
 ## 1. Preflight DCC-MCP and StageCut
 
-For application UI use scoped project dcc-cua through the DCC-MCP
-`ui-control` route. Report `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`
+Use the project-owned `dccmcp cua --` runtime for external browsers. For registered
+DCC hosts use scoped `dccmcp ui-control` where advertised. Respect stricter workspace routes. Report `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`
 for the authorized target before the first observation or input. If the route
 or any binding is missing, stop UI work and report the gap. Never switch to a
 generic browser or desktop controller. Record real demonstrations with

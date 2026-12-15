@@ -152,7 +152,6 @@ pub(crate) enum CompiledCompareSide {
 #[derive(Debug, Clone)]
 pub(crate) enum CompiledSceneKind {
     Clip {
-        #[allow(dead_code)]
         source_key: String,
         source_path: PathBuf,
         source_start_ms: i64,
@@ -213,6 +212,7 @@ pub struct CompiledWatermark {
 
 #[derive(Debug, Clone)]
 pub struct CompiledStory {
+    pub(crate) luts: crate::effects::lut::LutTrack,
     pub root: PathBuf,
     pub(crate) graphics: Vec<GraphicLayer>,
     pub(crate) backdrop: Option<CompiledBackdrop>,
@@ -271,6 +271,9 @@ pub struct CompiledStory {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ValidateReport {
+    pub fps: u32,
+    pub story_frames: usize,
+    pub scenes: Vec<SceneReport>,
     pub clips: usize,
     pub spotlights: usize,
     pub backdrop: bool,
@@ -282,6 +285,16 @@ pub struct ValidateReport {
     pub input_events: Vec<MappedInputEvent>,
     pub redactions: usize,
     pub source: String,
+}
+
+/// Half-open story-frame intervals. MP4 and WebM prepend one cover frame.
+#[derive(Debug, Clone, Serialize)]
+pub struct SceneReport {
+    pub kind: &'static str,
+    pub start_frame: usize,
+    pub end_frame: usize,
+    pub transition_in: Option<TransitionSpec>,
+    pub source: Option<String>,
 }
 
 impl CompiledStory {
@@ -575,37 +588,7 @@ impl CompiledStory {
             prev_ch_end = Some(ch.end_ms);
         }
 
-        let validate_region = |start: i64, end: i64, rect: Rect, label: Option<&str>| {
-            if start < 0 || end <= start || end as f64 > story_duration_ms {
-                bail!("Invalid overlay range or region");
-            }
-            if label.is_some_and(|s| s.trim().is_empty()) {
-                bail!("Overlay label must not be empty");
-            }
-            validate_rect(rect, src_w, src_h)
-        };
-        for hl in &screenplay.edit.highlights {
-            validate_region(hl.start_ms, hl.end_ms, hl.rect, hl.label.as_deref())?;
-        }
-        for (i, red) in screenplay.edit.redactions.iter().enumerate() {
-            validate_region(red.start_ms, red.end_ms, red.rect, red.label.as_deref())
-                .with_context(|| format!("edit.redactions[{i}]"))?;
-            red.style.unwrap_or(screenplay.edit.style.redaction_style)
-                .validate_strength(red.strength)
-                .with_context(|| format!("edit.redactions[{i}]"))?;
-        }
-        for (i, spot) in screenplay.edit.spotlights.iter().enumerate() {
-            validate_region(spot.start_ms, spot.end_ms, spot.rect, None)
-                .with_context(|| format!("edit.spotlights[{i}]"))?;
-            if !(0.0..=1.0).contains(&spot.dim)
-                || !(0.0..=64.0).contains(&spot.blur)
-                || !(0.0..=256.0).contains(&spot.feather)
-                || !(0.0..=1.0).contains(&spot.vignette)
-                || (spot.dim == 0.0 && spot.blur == 0.0 && spot.vignette == 0.0)
-            {
-                bail!("edit.spotlights[{i}] needs dim and vignette in 0..=1, blur in 0..=64, feather in 0..=256 and a visible effect");
-            }
-        }
+        validate_overlays(screenplay, src_w, src_h, story_duration_ms)?;
 
         // Events validation & mapping
         let mut pointer_events = Vec::new();
@@ -817,36 +800,11 @@ impl CompiledStory {
             story_duration_ms,
         )?;
 
-        for (i, inset) in screenplay.edit.insets.iter().enumerate() {
-            if inset.start_ms < 0
-                || inset.end_ms <= inset.start_ms
-                || inset.end_ms as f64 > story_duration_ms + 1.0
-            {
-                bail!("edit.insets[{i}]: invalid time range");
-            }
-            if !inset.width_ratio.is_finite() || !(0.15..=0.50).contains(&inset.width_ratio) {
-                bail!("edit.insets[{i}].width_ratio must be in 0.15..=0.50");
-            }
-            let r = inset.source_rect;
-            if !r.x.is_finite()
-                || !r.y.is_finite()
-                || !r.width.is_finite()
-                || !r.height.is_finite()
-                || r.x < 0.0
-                || r.y < 0.0
-                || r.width <= 0.0
-                || r.height <= 0.0
-                || r.x + r.width > src_w as f64 + 0.5
-                || r.y + r.height > src_h as f64 + 0.5
-            {
-                bail!("edit.insets[{i}].source_rect must fit inside the recording");
-            }
-        }
-
         let compiled_color =
             compile_color_grade(screenplay.edit.color.as_ref(), &root).context("edit.color")?;
 
         Ok(Self {
+            luts: crate::effects::lut::LutTrack::compile(&screenplay.edit.luts, &root, story_duration_ms)?,
             root,
             graphics,
             backdrop,
@@ -1226,6 +1184,30 @@ impl CompiledStory {
                 }
             };
 
+            if !dur.is_finite() || dur <= 0.0 {
+                bail!("edit.scenes[{i}]: invalid duration");
+            }
+            if let Some(tr) = transition_in {
+                if !(50..=3000).contains(&tr.duration_ms) {
+                    bail!("edit.scenes[{i}].transition_in.duration_ms must be in 50..=3000");
+                }
+            }
+            if let CompiledSceneKind::Clip { audio_gain, .. } = &kind {
+                if !(0.0..=2.0).contains(audio_gain) {
+                    bail!("edit.scenes[{i}].audio_gain must be in 0..=2");
+                }
+            }
+            if let CompiledSceneKind::Image { ken_burns, .. }
+                | CompiledSceneKind::Clip { ken_burns, .. } = &kind
+            {
+                if let Some(KenBurnsSpec::Custom { start_zoom, end_zoom, start_center, end_center }) = ken_burns {
+                    if ![start_zoom, end_zoom].iter().all(|z| z.is_finite() && **z >= 1.0)
+                        || !start_center.iter().chain(end_center).all(|v| (0.0..=1.0).contains(v))
+                    {
+                        bail!("edit.scenes[{i}].ken_burns requires zoom >= 1 and normalized centers");
+                    }
+                }
+            }
             let start_ms = cursor_ms;
             let end_ms = cursor_ms + dur;
             compiled_scenes.push(CompiledScene {
@@ -1286,6 +1268,10 @@ impl CompiledStory {
             prev_ch_end = Some(ch.end_ms);
         }
 
+        validate_overlays(screenplay, output_width, output_height, story_duration_ms)?;
+        if screenplay.edit.spotlights.iter().any(|spot| spot.follow_cursor) {
+            bail!("Scene spotlights require fixed canvas rectangles. Use recording + clips to follow a recorded cursor");
+        }
         validate_common_v2(screenplay, &root, story_duration_ms)?;
 
         let graphics = screenplay
@@ -1321,6 +1307,7 @@ impl CompiledStory {
             compile_color_grade(screenplay.edit.color.as_ref(), &root).context("edit.color")?;
 
         Ok(Self {
+            luts: crate::effects::lut::LutTrack::compile(&screenplay.edit.luts, &root, story_duration_ms)?,
             root,
             graphics,
             backdrop,
@@ -1391,7 +1378,33 @@ impl CompiledStory {
     }
 
     pub fn validate_report(&self) -> ValidateReport {
+        let boundary = |ms: f64| {
+            let mut frame = (ms * self.fps as f64 / 1000.0).floor() as usize;
+            if (frame as f64) * 1000.0 / (self.fps as f64) < ms {
+                frame = frame.saturating_add(1);
+            }
+            frame.min(self.story_frames)
+        };
+        let scenes = self.compiled_scenes.iter().map(|scene| {
+            let (kind, source) = match &scene.kind {
+                CompiledSceneKind::Clip { source_key, .. } => ("clip", Some(source_key.clone())),
+                CompiledSceneKind::Image { .. } => ("image", None),
+                CompiledSceneKind::Card { .. } => ("card", None),
+                CompiledSceneKind::Terminal { .. } => ("terminal", None),
+                CompiledSceneKind::Compare { .. } => ("compare", None),
+                CompiledSceneKind::Diagram { .. } => ("diagram", None),
+            };
+            SceneReport {
+                kind, source,
+                start_frame: boundary(scene.story_start_ms),
+                end_frame: boundary(scene.story_end_ms),
+                transition_in: scene.transition_in,
+            }
+        }).collect();
         ValidateReport {
+            fps: self.fps,
+            story_frames: self.story_frames,
+            scenes,
             clips: self.clips.len(),
             spotlights: self.spotlights.len(),
             backdrop: self.backdrop.is_some(),
@@ -1516,6 +1529,73 @@ fn compile_camera(
     Ok(out)
 }
 
+fn validate_overlays(
+    screenplay: &Screenplay,
+    src_w: u32,
+    src_h: u32,
+    story_duration_ms: f64,
+) -> Result<()> {
+    let validate_region = |start: i64, end: i64, rect: Rect, label: Option<&str>| {
+        if start < 0 || end <= start || end as f64 > story_duration_ms {
+            bail!("Invalid overlay range or region");
+        }
+        if label.is_some_and(|s| s.trim().is_empty()) {
+            bail!("Overlay label must not be empty");
+        }
+        validate_rect(rect, src_w, src_h)
+    };
+    for hl in &screenplay.edit.highlights {
+        validate_region(hl.start_ms, hl.end_ms, hl.rect, hl.label.as_deref())?;
+    }
+    for (i, red) in screenplay.edit.redactions.iter().enumerate() {
+        validate_region(red.start_ms, red.end_ms, red.rect, red.label.as_deref())
+            .with_context(|| format!("edit.redactions[{i}]"))?;
+        red.style.unwrap_or(screenplay.edit.style.redaction_style)
+            .validate_strength(red.strength)
+            .with_context(|| format!("edit.redactions[{i}]"))?;
+    }
+    for (i, spot) in screenplay.edit.spotlights.iter().enumerate() {
+        validate_region(spot.start_ms, spot.end_ms, spot.rect, None)
+            .with_context(|| format!("edit.spotlights[{i}]"))?;
+        if !(0.0..=1.0).contains(&spot.dim)
+            || !(0.0..=64.0).contains(&spot.blur)
+            || !(0.0..=256.0).contains(&spot.feather)
+            || !(0.0..=1.0).contains(&spot.vignette)
+            || (spot.dim == 0.0 && spot.blur == 0.0 && spot.vignette == 0.0)
+        {
+            bail!("edit.spotlights[{i}] needs dim and vignette in 0..=1, blur in 0..=64, feather in 0..=256 and a visible effect");
+        }
+    }
+
+    for (i, inset) in screenplay.edit.insets.iter().enumerate() {
+        if inset.start_ms < 0
+            || inset.end_ms <= inset.start_ms
+            || inset.end_ms as f64 > story_duration_ms + 1.0
+        {
+            bail!("edit.insets[{i}]: invalid time range");
+        }
+        if !inset.width_ratio.is_finite() || !(0.15..=0.50).contains(&inset.width_ratio) {
+            bail!("edit.insets[{i}].width_ratio must be in 0.15..=0.50");
+        }
+        let r = inset.source_rect;
+        if !r.x.is_finite()
+            || !r.y.is_finite()
+            || !r.width.is_finite()
+            || !r.height.is_finite()
+            || r.x < 0.0
+            || r.y < 0.0
+            || r.width <= 0.0
+            || r.height <= 0.0
+            || r.x + r.width > src_w as f64 + 0.5
+            || r.y + r.height > src_h as f64 + 0.5
+        {
+            bail!("edit.insets[{i}].source_rect must fit inside the recording");
+        }
+    }
+
+    Ok(())
+}
+
 fn validate_common_v2(screenplay: &Screenplay, root: &Path, story_dur: f64) -> Result<()> {
     if let Some(f) = screenplay.edit.fade_in_ms {
         if f > 5000 {
@@ -1537,7 +1617,15 @@ fn validate_common_v2(screenplay: &Screenplay, root: &Path, story_dur: f64) -> R
             bail!("edit.cards[{i}] must be non-empty and within story duration");
         }
     }
+    if let Some(sfx) = screenplay.edit.sound.as_ref().and_then(|s| s.sfx) {
+        if !(0.0..=2.0).contains(&sfx.gain) {
+            bail!("edit.sound.sfx.gain must be in 0..=2");
+        }
+    }
     if let Some(bgm) = screenplay.edit.sound.as_ref().and_then(|s| s.bgm.as_ref()) {
+        if !(0.0..=2.0).contains(&bgm.gain) || !(-36.0..=0.0).contains(&bgm.duck_db) {
+            bail!("edit.sound.bgm requires gain in 0..=2 and duck_db in -36..=0");
+        }
         let p = resolve_rel(root, Path::new(&bgm.path));
         if !p.is_file() {
             bail!("edit.sound.bgm.path does not exist: {}", p.display());

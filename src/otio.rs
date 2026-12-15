@@ -899,6 +899,19 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
             "cover".to_string(),
             serde_json::to_value(screenplay.edit.cover).unwrap_or(Value::Null),
         );
+        // Scene overlays are expressed in final canvas coordinates. Recording
+        // overlays use a different coordinate system and cannot be copied here.
+        if !screenplay.edit.scenes.is_empty() {
+            let edit = &screenplay.edit;
+            sc.insert("canvas_overlays".into(), json!({
+                "highlights": edit.highlights,
+                "spotlights": edit.spotlights,
+                "redactions": edit.redactions,
+                "insets": edit.insets,
+                "graphics": edit.graphics,
+                "luts": edit.luts
+            }));
+        }
         if let Some(fi) = screenplay.edit.fade_in_ms {
             sc.insert("fade_in_ms".to_string(), json!(fi));
         }
@@ -1291,6 +1304,10 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
     ensure_valid(timeline, None)?;
 
     let sc_root = timeline.metadata.get("stagecut");
+    // Never drop malformed privacy metadata silently.
+    let overlays: Edit = serde_json::from_value(
+        sc_root.and_then(|v| v.get("canvas_overlays")).cloned().unwrap_or_else(|| json!({}))
+    ).context("Invalid StageCut canvas overlays")?;
     let fps = timeline.fps().round().clamp(1.0, 240.0) as u32;
     let canvas_dims = sc_root
         .and_then(|v| v.get("canvas"))
@@ -1607,17 +1624,18 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
             camera: Vec::new(),
             captions,
             chapters,
-            highlights: Vec::new(),
-            spotlights: Vec::new(),
-            redactions: Vec::new(),
-            graphics: Vec::new(),
+            highlights: overlays.highlights,
+            spotlights: overlays.spotlights,
+            redactions: overlays.redactions,
+            graphics: overlays.graphics,
             watermark,
-            insets: Vec::new(),
+            insets: overlays.insets,
             style,
             fade_in_ms,
             fade_out_ms,
             clip_transitions: Vec::new(),
             camera_auto: None,
+            luts: overlays.luts,
             color: global_color,
             stylize: global_stylize,
             cards,

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
-use image::imageops::{overlay, resize, FilterType};
+use image::imageops::{overlay, replace, resize, FilterType};
 use image::{DynamicImage, RgbaImage};
 
 use crate::scaling::Crop;
@@ -122,7 +122,7 @@ fn sequence_frames(dir: &Path) -> Result<Vec<PathBuf>> {
 
 pub(crate) struct Graphics<'a> {
     layers: &'a [GraphicLayer],
-    cache: Vec<Option<(usize, RgbaImage)>>,
+    cache: Vec<Option<(usize, RgbaImage, bool)>>,
 }
 
 impl<'a> Graphics<'a> {
@@ -144,17 +144,22 @@ impl<'a> Graphics<'a> {
             let index = index.min(layer.frames.len() - 1);
             if !cached
                 .as_ref()
-                .is_some_and(|(current, _)| *current == index)
+                .is_some_and(|(current, _, _)| *current == index)
             {
                 let path = &layer.frames[index];
                 let pixels = image::open(path)
                     .with_context(|| format!("Decode graphic {}", path.display()))?
                     .into_rgba8();
                 let pixels = resize_graphic(pixels, layer.rect.width, layer.rect.height);
-                *cached = Some((index, pixels));
+                let opaque = pixels.pixels().all(|p| p[3] == 255);
+                *cached = Some((index, pixels, opaque));
             }
-            if let Some((_, pixels)) = cached {
-                overlay(out, pixels, layer.rect.x.into(), layer.rect.y.into());
+            if let Some((_, pixels, opaque)) = cached {
+                if *opaque {
+                    replace(out, pixels, layer.rect.x.into(), layer.rect.y.into());
+                } else {
+                    overlay(out, pixels, layer.rect.x.into(), layer.rect.y.into());
+                }
             }
         }
         Ok(())

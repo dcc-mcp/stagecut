@@ -235,7 +235,7 @@ fn screenshot_accepts_legacy_and_styled_masks() {
     .unwrap();
     annotate_screenshot(&input, &spec, &output).unwrap();
     let out = image::open(&output).unwrap().into_rgba8();
-    assert!((140..200).contains(&out[(12, 12)][0]));
+    assert!((30..100).contains(&out[(12, 12)][0]));
     assert_eq!(out[(82, 12)], Rgba([120, 120, 120, 255]));
     assert!((110..130).contains(&out[(220, 110)][0]));
 }

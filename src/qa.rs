@@ -12,7 +12,7 @@ use crate::annotation::{save_png_no_overwrite, validate_png_output_path};
 use crate::audit::{default_blind_review_checklist, FrameSignature};
 use crate::compositor::rounded_rect_path;
 use crate::fonts::FontChain;
-use crate::media::{compose_frame_at_ms, inspect_video, VideoReader};
+use crate::media::{PreviewSession, inspect_video, VideoReader};
 use crate::model::CompiledStory;
 use crate::screenplay::{
     CaptionPosition, CardSpec, RenderPreset, Scene, Screenplay, TerminalInput, TerminalStep,
@@ -340,6 +340,34 @@ pub fn lint_screenplay(
         }
     }
 
+    for (index, scene) in story.compiled_scenes.iter().enumerate() {
+        let at_ms = scene.story_start_ms.round() as i64;
+        if let Some(tr) = scene.transition_in {
+            if index == 0 || tr.duration_ms as f64 >= scene.story_end_ms - scene.story_start_ms {
+                issues.push(LintIssue {
+                    code: "transition_consumes_shot",
+                    severity: LintSeverity::Warning,
+                    at_ms,
+                    message: format!("Scene {index} has no preceding shot or no hold after its transition"),
+                    fix: "Remove the first transition or shorten it to leave a readable hold".into(),
+                });
+            }
+        }
+        if let crate::model::CompiledSceneKind::Clip { speed, speed_ramp, audio_gain, audio_streams, .. } = &scene.kind {
+            if *audio_streams > 0 && *audio_gain > 0.0001
+                && (speed_ramp.is_some() || (*speed - 1.0).abs() > 0.001)
+            {
+                issues.push(LintIssue {
+                    code: "retimed_source_audio",
+                    severity: LintSeverity::Warning,
+                    at_ms,
+                    message: format!("Scene {index} drops source audio during retiming"),
+                    fix: "Use normal speed, supply timed narration or explicitly mute with audio_gain=0".into(),
+                });
+            }
+        }
+    }
+
     let warnings = issues
         .iter()
         .filter(|i| i.severity == LintSeverity::Warning)
@@ -395,12 +423,11 @@ pub fn render_review_sheet(
     if timestamps.is_empty() {
         bail!("No frames available for review sheet");
     }
-    let mut frames = Vec::with_capacity(timestamps.len());
-    for &ts in &timestamps {
-        frames.push((ts, compose_frame_at_ms(story, ts)?));
-    }
+    let mut preview = PreviewSession::new(story);
+    let frames = timestamps.into_iter()
+        .map(|ts| Ok((ts, preview.frame(ts)?)));
     compose_contact_sheet(
-        &frames,
+        frames,
         story.output_width,
         story.output_height,
         3,
@@ -437,12 +464,9 @@ pub fn render_review_sheet_from_video(
         }
     }
     let mut reader = VideoReader::open(video_path)?;
-    let mut frames = Vec::with_capacity(timestamps.len());
-    for &ts in &timestamps {
-        let img = reader.frame_at(ts as f64)?.clone();
-        frames.push((ts, img));
-    }
-    compose_contact_sheet(&frames, info.width, info.height, 3, 480, output_path, blind, false)
+    let frames = timestamps.into_iter()
+        .map(|ts| Ok((ts, reader.frame_at(ts as f64)?.clone())));
+    compose_contact_sheet(frames, info.width, info.height, 3, 480, output_path, blind, false)
 }
 
 /// Render a high-resolution micro-burst temporal strip from a screenplay around `at_ms`
@@ -460,14 +484,12 @@ pub fn render_review_strip_from_story(
     let step = step_ms.max(1);
     let dur = story.story_duration_ms.floor().max(0.0) as i64;
     let start = at_ms.clamp(0, dur);
-    let mut frames = Vec::with_capacity(n);
-    for i in 0..n {
-        let ts = (start + (i as i64) * step).clamp(0, dur);
-        frames.push((ts, compose_frame_at_ms(story, ts)?));
-    }
+    let mut preview = PreviewSession::new(story);
+    let frames = (0..n).map(|i| start.saturating_add((i as i64).saturating_mul(step)).min(dur))
+        .map(|ts| Ok((ts, preview.frame(ts)?)));
     let cols = if n <= 4 { n as u32 } else { 3 };
     compose_contact_sheet(
-        &frames,
+        frames,
         story.output_width,
         story.output_height,
         cols,
@@ -494,14 +516,10 @@ pub fn render_review_strip_from_video(
     let dur = info.duration_ms.floor().max(0.0) as i64;
     let start = at_ms.clamp(0, dur);
     let mut reader = VideoReader::open(video_path)?;
-    let mut frames = Vec::with_capacity(n);
-    for i in 0..n {
-        let ts = (start + (i as i64) * step).clamp(0, dur);
-        let img = reader.frame_at(ts as f64)?.clone();
-        frames.push((ts, img));
-    }
+    let frames = (0..n).map(|i| start.saturating_add((i as i64).saturating_mul(step)).min(dur))
+        .map(|ts| Ok((ts, reader.frame_at(ts as f64)?.clone())));
     let cols = if n <= 4 { n as u32 } else { 3 };
-    compose_contact_sheet(&frames, info.width, info.height, cols, 640, output_path, blind, true)
+    compose_contact_sheet(frames, info.width, info.height, cols, 640, output_path, blind, true)
 }
 
 /// Render an arbitrary list of `(label, frame)` tiles into a crisp 3-column studio contact sheet PNG
@@ -578,7 +596,7 @@ pub(crate) fn render_custom_labeled_sheet(
 
 #[allow(clippy::too_many_arguments)]
 fn compose_contact_sheet(
-    frames: &[(i64, RgbaImage)],
+    frames: impl ExactSizeIterator<Item = Result<(i64, RgbaImage)>>,
     src_w: u32,
     src_h: u32,
     cols: u32,
@@ -587,7 +605,7 @@ fn compose_contact_sheet(
     blind: bool,
     show_motion_delta: bool,
 ) -> Result<ReviewSheetReport> {
-    if frames.is_empty() {
+    if frames.len() == 0 {
         bail!("No frames available for review sheet");
     }
     let cols = cols.max(1);
@@ -605,9 +623,10 @@ fn compose_contact_sheet(
     let mut prev_sig: Option<FrameSignature> = None;
     let mut timestamps = Vec::with_capacity(frames.len());
 
-    for (idx, (ts, frame)) in frames.iter().enumerate() {
-        timestamps.push(*ts);
-        let sig = FrameSignature::extract(*ts as f64, frame);
+    for (idx, item) in frames.enumerate() {
+        let (ts, frame) = item?;
+        timestamps.push(ts);
+        let sig = FrameSignature::extract(ts as f64, &frame);
         let mad = prev_sig
             .as_ref()
             .map(|p| (p.luma_mad(&sig) * 100.0).round() / 100.0)
@@ -615,7 +634,7 @@ fn compose_contact_sheet(
         motion_mads.push(mad);
         prev_sig = Some(sig);
 
-        let thumb = imageops::resize(frame, tile_w, tile_h, imageops::FilterType::Triangle);
+        let thumb = imageops::resize(&frame, tile_w, tile_h, imageops::FilterType::Triangle);
         let col = (idx as u32) % cols;
         let row = (idx as u32) / cols;
         let ox = pad + col * (tile_w + pad);
@@ -635,11 +654,11 @@ fn compose_contact_sheet(
                 pm.stroke_path(&border, &bp, &st, Transform::identity(), None);
             }
             let label = if !blind && show_motion_delta && idx > 0 {
-                format!("#{}  {:.3}s  Δ{:.1}", idx + 1, *ts as f64 / 1000.0, mad)
+                format!("#{}  {:.3}s  Δ{:.1}", idx + 1, ts as f64 / 1000.0, mad)
             } else if show_motion_delta {
-                format!("#{}  {:.3}s", idx + 1, *ts as f64 / 1000.0)
+                format!("#{}  {:.3}s", idx + 1, ts as f64 / 1000.0)
             } else {
-                format!("#{}  {:.2}s", idx + 1, *ts as f64 / 1000.0)
+                format!("#{}  {:.2}s", idx + 1, ts as f64 / 1000.0)
             };
             let lw = fonts.measure_text_width(&label, 14.0) + 16.0;
             if let Some(pill) = rounded_rect_path(ox as f32 + 8.0, oy as f32 + 8.0, lw, 24.0, 12.0) {

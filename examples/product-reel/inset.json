@@ -1,0 +1,16 @@
+{
+  "version":1,
+  "recording":{"path":"../../assets/showcase/voxy-blender-capability-demo.mp4"},
+  "render":{"width":1920,"height":1080,"fps":60},
+  "edit":{
+    "clips":[{"start_ms":5250,"end_ms":8750}],
+    "camera":[
+      {"at_ms":0,"center":{"x":640,"y":360},"zoom":1},
+      {"at_ms":450,"center":{"x":640,"y":360},"zoom":1},
+      {"at_ms":1650,"center":{"x":1040,"y":365},"zoom":1.92},
+      {"at_ms":3500,"center":{"x":1040,"y":365},"zoom":1.92}
+    ],
+    "style":{"accent":"#16B9E6"},
+    "insets":[{"start_ms":600,"end_ms":3500,"source_rect":{"x":290,"y":142,"width":500,"height":440},"position":"top_left","width_ratio":0.325,"label":"3D VIEWPORT"}]
+  }
+}

@@ -92,8 +92,8 @@ impl CubeLut3D {
         let mut domain_max = [1.0_f32; 3];
         let mut data = Vec::new();
 
-        for line in input.lines() {
-            let trimmed = line.trim();
+        for line in input.trim_start_matches('\u{feff}').lines() {
+            let trimmed = line.split('#').next().unwrap_or_default().trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
@@ -140,6 +140,11 @@ impl CubeLut3D {
 
         if size < 2 {
             bail!("Invalid or missing LUT_3D_SIZE in .cube file");
+        }
+        if (0..3).any(|i| !domain_min[i].is_finite() || !domain_max[i].is_finite()
+            || domain_max[i] - domain_min[i] < 1e-8)
+            || data.iter().flatten().any(|v| !v.is_finite()) {
+            bail!("Invalid 3D LUT domain or non-finite sample");
         }
         let expected = size * size * size;
         if data.len() != expected {

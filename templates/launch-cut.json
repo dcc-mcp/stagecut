@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "name": "Launch Cut",
+  "screenplay": {
+    "version": 1,
+    "render": {"width":1920,"height":1080,"fps":60},
+    "edit": {
+      "sources": {
+        "hero":{"path":"slot:hero"},
+        "detail":{"path":"slot:detail"}
+      },
+      "scenes": [
+        {"kind":"clip","source":"hero","start_ms":0,"end_ms":2000,"audio_gain":0,"fit_mode":"cover","ken_burns":{"kind":"zoom_in"}},
+        {"kind":"clip","source":"detail","start_ms":0,"end_ms":3000,"audio_gain":0,"fit_mode":"cover","transition_in":{"kind":"diagonal_wipe","duration_ms":250}},
+        {"kind":"clip","source":"hero","start_ms":2000,"end_ms":5000,"audio_gain":0,"fit_mode":"cover","transition_in":{"kind":"iris_open","duration_ms":320},"ken_burns":{"kind":"zoom_out"}}
+      ],
+      "spotlights":[{"start_ms":2600,"end_ms":4300,"rect":{"x":510,"y":220,"width":900,"height":640},"shape":"ellipse","feather":90,"dim":0.58}],
+      "sound":{"sfx":{"gain":0.24,"clicks":false,"keystrokes":false,"transitions":true}},
+      "fade_out_ms":380
+    }
+  }
+}

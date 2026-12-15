@@ -6,6 +6,8 @@ pub(crate) mod motion_blur;
 pub(crate) mod perspective;
 mod spotlight;
 pub mod stylize;
+pub(crate) mod lut;
+pub(crate) mod privacy;
 
 use image::{imageops, Rgba, RgbaImage};
 
@@ -133,18 +135,20 @@ impl Mask {
 /// Opaque regions take precedence even if a larger blur is listed first.
 /// Restore them after filtering so insets also see the exact mask.
 pub(crate) fn apply_masks(img: &mut RgbaImage, masks: impl Iterator<Item = Mask> + Clone) {
-    for mask in masks.clone().filter(|m| m.style.opaque()) {
+    // Seal *all* secrets before the first neighbouring sample. Otherwise
+    // the halo of one rectangle could carry pixels out of an adjacent one.
+    let opaque = masks.clone().filter(|m| m.style.opaque());
+    for mask in opaque.clone() {
+        fill_opaque_rect(img, mask.rect);
+    }
+    for mask in masks.filter(|m| !m.style.opaque()) {
         mask.apply(img);
     }
-    let mut filtered = false;
-    for mask in masks.clone().filter(|m| !m.style.opaque()) {
-        filtered = true;
+    for mask in opaque.clone().filter(|m| m.style == RedactionStyle::Frosted) {
         mask.apply(img);
     }
-    if filtered {
-        for mask in masks.filter(|m| m.style.opaque()) {
-            mask.apply(img);
-        }
+    for mask in opaque.filter(|m| m.style == RedactionStyle::SolidBlack) {
+        mask.apply(img);
     }
 }
 

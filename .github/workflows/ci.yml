@@ -64,6 +64,9 @@ jobs:
       - name: Validate plugin manifests and canonical skills
         run: python scripts/validate_plugin.py
 
+      - name: Test optional Python helpers
+        run: python -m unittest discover -s tests -p "test_*.py"
+
       - name: Verify StageCut settings MCP and CLI
         run: python tests/check_settings_mcp.py
 

@@ -259,6 +259,7 @@ pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
             spotlights: Vec::new(),
             redactions: Vec::new(),
             graphics: Vec::new(),
+            luts: Vec::new(),
             watermark: None,
             insets: Vec::new(),
             style: Style {
@@ -294,7 +295,7 @@ pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
             preset: Some(opts.preset),
             width: None,
             height: None,
-            fps: opts.fps.clamp(15, 120),
+            fps: opts.fps.clamp(15, crate::screenplay::MAX_FPS),
             fit: true,
             loop_crossfade_ms: None,
         },

@@ -626,7 +626,7 @@ fn frosted_and_solid_black_redaction_styles_work() {
         }
     }
 
-    // Default redaction_style is "frosted" (opaque light panel).
+    // Default redaction_style is "frosted" (opaque gray core).
     let frosted_sp: Screenplay = serde_json::from_value(serde_json::json!({
         "version": 1,
         "recording": { "path": "source.webm" },
@@ -642,7 +642,7 @@ fn frosted_and_solid_black_redaction_styles_work() {
     let f_frosted = Compositor::new(&frosted_story).compose_frame(&frosted_story, &striped, 200.0);
     let p_mid = f_frosted.get_pixel(100, 60);
     // Subtle frosted blur must be brighter than black, smooth (no harsh stripes), and not blown-out white
-    assert!(p_mid[0] > 120 && p_mid[0] < 210, "expected subtle frosted blur, got {p_mid:?}");
+    assert!((30..100).contains(&p_mid[0]) && p_mid[0].abs_diff(p_mid[2]) <= 8, "expected subtle frosted blur, got {p_mid:?}");
     let p_adj = f_frosted.get_pixel(102, 60);
     assert!((p_mid[0] as i32 - p_adj[0] as i32).abs() < 12, "expected blurred smoothness");
 

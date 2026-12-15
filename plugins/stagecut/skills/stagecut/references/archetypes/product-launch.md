@@ -1,5 +1,10 @@
 # Product Launch Archetype (15–45 s)
 
+See [delivery and templates](../delivery.md) before choosing output settings. For a feature reel, begin with a short visual result and show what changes. Use the same source interval for the baseline and the annotated version. Give each cue a reason to exist. Avoid generic slogans, overlaid control names that do not match the software, and unsupported claims of automation.
+
+For a 60-second developer launch, reserve roughly 8 seconds for the footage and prompt, 20 for timeline, controls and privacy, 10 for grading, 9 for transitions and formats, and 13 for template reuse and installation. Match cuts on motion or strong musical accents. Hold commands long enough to read or supply them as copyable text beside the film. Treat the following shorter structure as an alternative.
+
+
 Use when the user wants a high-polish product reveal, release trailer, or social announcement video.
 
 ## Pre-Production (Director Loop)
