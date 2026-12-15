@@ -1,5 +1,9 @@
 # Wind study with SpeedTree and Unreal Engine
 
+To try the editing workflow without host software, use the
+[animated wind example](../auto-camera/README.md). The example demonstrates
+camera framing and magnification. Use recorded takes for engine measurements.
+
 Use two verified takes of the same tree, each at least 6.6 seconds long.
 Keep the camera, render settings, material textures, time scale and wind
 direction fixed. Change the intended bend and oscillation controls on both

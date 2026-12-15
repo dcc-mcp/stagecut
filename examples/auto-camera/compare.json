@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "render": { "width": 1920, "height": 1080, "fps": 24, "fit": true },
+  "edit": {
+    "sources": {
+      "original": { "path": "pine.mp4" },
+      "directed": { "path": "directed.mp4" }
+    },
+    "scenes": [
+      {
+        "kind": "compare", "mode": "side_by_side", "duration_ms": 9500,
+        "before": { "kind": "source", "source": "original", "at_ms": 0, "play": true, "label": "Original" },
+        "after": { "kind": "source", "source": "directed", "at_ms": 42, "play": true, "label": "StageCut  /  Auto camera" }
+      },
+      {
+        "kind": "compare", "mode": "side_by_side", "duration_ms": 5500,
+        "before": { "kind": "source", "source": "original", "at_ms": 9500, "play": true, "label": "Original" },
+        "after": { "kind": "source", "source": "directed", "at_ms": 9542, "play": true, "label": "StageCut  /  Detail lens" }
+      }
+    ],
+    "style": { "accent": "#1559BC" }
+  }
+}
