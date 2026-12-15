@@ -13,10 +13,8 @@ use stagecut::analyze_ref::{
     analyze_reference_with_options, parse_crop_spec, AnalyzeRefOptions,
 };
 use stagecut::annotation::annotate_screenshot;
-use stagecut::audit::audit_video;
-use stagecut::auto_camera::{
-    detect_idle_clips, generate_auto_camera, keyframes_to_screenplay_camera,
-};
+use stagecut::audit::{audit_with_regions, MotionRegion};
+use stagecut::auto_camera::{direct_recording, DirectorOptions};
 use stagecut::capture::encode_capture;
 use stagecut::effects::lut3d::{build_preset_lut, LutPreset};
 use stagecut::ffmpeg_ffi::Ffmpeg;
@@ -26,7 +24,7 @@ use stagecut::library::{
 };
 use stagecut::media::beats::detect_beats;
 use stagecut::media::{
-    available_video_formats, inspect_video, render_screenplay_range, render_with_encoder, render_single_frame,
+    available_video_formats, inspect_video, is_video_path, render_screenplay_range, render_with_encoder, render_single_frame,
 };
 use stagecut::model::CompiledStory;
 use stagecut::motion::sample_motion_curve;
@@ -47,13 +45,14 @@ use stagecut::qa::{
 };
 use stagecut::record::{run_record, run_screenshot, CursorMode, RecordRequest, ScreenshotRequest};
 use stagecut::screenplay::{
-    load_screenplay, screenplay_schema, AutoCameraConfig, CaptionPosition, CaptionTheme,
+    load_screenplay, screenplay_schema, CaptionPosition, CaptionTheme,
     ColorPreset, DesktopPreset, RenderPreset, DEFAULT_FPS,
 };
 use stagecut::terminal::record_cli_to_cast;
 use stagecut::vlog::{assemble_vlog, VlogAssembleOptions};
 
-const VERSION_STRING: &str = env!("CARGO_PKG_VERSION");
+// Local candidates carry SemVer build metadata without changing release manifests.
+const VERSION_STRING: &str = env!("STAGECUT_BUILD_VERSION");
 
 #[derive(Parser)]
 #[command(
@@ -216,6 +215,15 @@ enum Command {
         fps: u32,
     },
 
+    /// Verify finalized DCC-CUA showcase media and optionally save an editable screenplay
+    ImportCua {
+        /// Local showcase.manifest.json beside its MP4 segments and capture JSONL
+        manifest: PathBuf,
+        /// Omit for verification only
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+
     Validate {
         screenplay: PathBuf,
     },
@@ -254,6 +262,18 @@ enum Command {
     /// Audit an encoded video for cadence stutter, dead frames, flash/black glitches, and EBU R128 loudness
     Audit {
         video: PathBuf,
+        /// Measure changed pixels in a named rectangle. Repeat for control regions.
+        #[arg(long, value_name = "NAME=X,Y,W,H")]
+        region: Vec<MotionRegion>,
+        /// Minimum absolute RGB channel difference (1–255) for a changed pixel
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..), default_value_t = 18)]
+        threshold: u8,
+        /// First encoded timestamp for region measurements only
+        #[arg(long, requires = "region")]
+        start_ms: Option<i64>,
+        /// Exclusive end of the region measurements. Full-film QA is unchanged.
+        #[arg(long, requires = "region")]
+        end_ms: Option<i64>,
     },
 
     /// Deconstruct a local or public HTTPS reference video into shot cuts, pacing, palette, beat sync, storyboard sheet, and template
@@ -321,13 +341,43 @@ enum Command {
         blind: bool,
     },
 
-    /// Generate click-clustered auto-camera keyframes (and optionally speed up idle gaps)
+    /// Direct a capture report, recording screenplay or video into editable shots
     AutoCamera {
-        screenplay: PathBuf,
-        #[arg(short = 'o', long)]
-        output: PathBuf,
-        #[arg(long, default_value_t = 1.6)]
-        zoom: f64,
+        input: PathBuf,
+        /// Write an editable screenplay, preserving any existing camera by default
+        #[arg(short = 'o', long, required_unless_present = "dry_run")]
+        output: Option<PathBuf>,
+        /// Inspect shots and time savings without writing a file
+        #[arg(long, conflicts_with = "output")]
+        dry_run: bool,
+        /// Maximum magnification, 1.05–6 (default 1.6 or edit.camera_auto.zoom)
+        #[arg(long)]
+        zoom: Option<f64>,
+        /// Hold after the last action, 200–10000 ms
+        #[arg(long)]
+        dwell_ms: Option<i64>,
+        /// Time to zoom or pan to an action, 1–5000 ms
+        #[arg(long)]
+        response_ms: Option<u32>,
+        /// Fade the rendered cursor after 200–60000 idle milliseconds
+        #[arg(long)]
+        cursor_idle_ms: Option<u32>,
+        /// Add soft, timed spotlights over the action areas
+        #[arg(long)]
+        spotlight: bool,
+        /// Keep the overview and add a local detail lens instead of a camera track
+        #[arg(long, conflicts_with = "replace_camera")]
+        magnifier: bool,
+        /// Analyze local pixel changes if there are no visible clicks, drags or highlights
+        #[arg(long, conflicts_with = "focus_track")]
+        visual: bool,
+        /// Use external target rectangles in source pixels and source milliseconds
+        #[arg(long)]
+        focus_track: Option<PathBuf>,
+        /// Replace explicit camera keyframes when a new track can be built
+        #[arg(long)]
+        replace_camera: bool,
+        /// Accelerate low-change gaps in the selected clips of a silent edit
         #[arg(long)]
         trim_idle: bool,
     },
@@ -736,17 +786,6 @@ fn emit_json<T: Serialize>(value: &T, compact: bool) -> Result<()> {
     Ok(())
 }
 
-fn is_video_path(path: &std::path::Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "mp4" | "webm" | "mov" | "mkv" | "m4v" | "avi"
-            )
-        })
-}
-
 fn resolve_cli_range(
     start_ms: Option<i64>,
     end_ms: Option<i64>,
@@ -850,7 +889,7 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
                 scaling_backend: "cpu",
                 self_contained: true,
                 system_fonts_required: false,
-                version: env!("CARGO_PKG_VERSION"),
+                version: VERSION_STRING,
                 video_formats: available_video_formats()?,
                 update: cached_update.cloned(),
             };
@@ -924,6 +963,10 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             let report = encode_capture(&manifest, &output, fps)?;
             emit_json(&report, compact)?;
         }
+        Command::ImportCua { manifest, output } => {
+            let report = stagecut::capture::import_showcase(&manifest, output.as_deref())?;
+            emit_json(&report, compact)?;
+        }
         Command::Validate { screenplay } => {
             let story = load_and_compile(&screenplay)?;
             let report = story.validate_report();
@@ -957,8 +1000,8 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             let info = inspect_video(&video)?;
             emit_json(&info, compact)?;
         }
-        Command::Audit { video } => {
-            let report = audit_video(&video)?;
+        Command::Audit { video, region, threshold, start_ms, end_ms } => {
+            let report = audit_with_regions(&video, &region, threshold, start_ms, end_ms)?;
             emit_json(&report, compact)?;
         }
         Command::AnalyzeRef {
@@ -1023,62 +1066,15 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             emit_json(&report, compact)?;
         }
         Command::AutoCamera {
-            screenplay,
-            output,
-            zoom,
-            trim_idle,
+            input, output, dry_run: _, zoom, dwell_ms, response_ms,
+            cursor_idle_ms, spotlight, magnifier, visual, focus_track, replace_camera, trim_idle,
         } => {
-            if output.exists() {
-                bail!("Refusing to overwrite existing output {}", output.display());
-            }
-            let mut sp = load_screenplay(&screenplay)?;
-            if trim_idle && !sp.recording.path.trim().is_empty() {
-                let root = screenplay
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| std::path::Path::new("."));
-                let vid = root.join(&sp.recording.path);
-                let idle_clips = detect_idle_clips(&vid, &sp.recording.events, 2500, 5.0)?;
-                if !idle_clips.is_empty() {
-                    sp.edit.clips = idle_clips;
-                }
-            }
-            let story = CompiledStory::compile_auto(&sp, &screenplay)?;
-            let cfg = AutoCameraConfig {
-                enabled: true,
-                zoom,
-                cluster_ms: 1400,
-                dwell_ms: 1200,
-                return_ms: 500,
-                deadzone_px: 90.0,
+            let options = DirectorOptions {
+                zoom, dwell_ms, response_ms, cursor_idle_ms, spotlight, magnifier, visual,
+                focus_track, replace_camera, trim_idle,
             };
-            let kfs = generate_auto_camera(
-                &story.pointer_events,
-                story.crop,
-                story.story_duration_ms,
-                &cfg,
-            );
-            if !kfs.is_empty() {
-                sp.edit.camera = keyframes_to_screenplay_camera(&kfs, story.crop);
-            }
-            let out_dir = output
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| std::path::Path::new("."));
-            if !out_dir.exists() {
-                std::fs::create_dir_all(out_dir)?;
-            }
-            let mut tmp = tempfile::NamedTempFile::new_in(out_dir)?;
-            serde_json::to_writer_pretty(&mut tmp, &sp)?;
-            tmp.persist_noclobber(&output)?;
-            emit_json(
-                &serde_json::json!({
-                    "output": output.to_string_lossy(),
-                    "keyframes": sp.edit.camera.len(),
-                    "clips": sp.edit.clips.len(),
-                }),
-                compact,
-            )?;
+            let report = direct_recording(&input, output.as_deref(), &options)?;
+            emit_json(&report, compact)?;
         }
         Command::RecordCli {
             output,

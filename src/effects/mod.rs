@@ -5,6 +5,7 @@ pub mod lut3d;
 pub(crate) mod motion_blur;
 pub(crate) mod perspective;
 mod spotlight;
+mod magnifier;
 pub mod stylize;
 pub(crate) mod lut;
 pub(crate) mod privacy;
@@ -15,6 +16,7 @@ use crate::compositor::{apply_frosted_redaction, fill_opaque_rect};
 use crate::screenplay::{Rect, Redaction, RedactionStyle};
 
 pub(crate) use spotlight::SpotlightPass;
+pub(crate) use magnifier::Lens;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Mask {

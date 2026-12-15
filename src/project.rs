@@ -1360,6 +1360,64 @@ pub fn effect_manifest_registry() -> EffectRegistryReport {
                 ],
             },
             EffectManifest {
+                id: "stagecut.camera_auto.v1",
+                name: "Automatic recording camera",
+                category: "camera",
+                protocol: "native_rust",
+                cost_tier: "realtime_cpu",
+                when_to_use: "Use edit.camera_auto on recording clips, or run auto-camera --dry-run on a capture report. Use --visual only for estimates, --focus-track for measured rectangles.",
+                visual_effect: "Frames gestures, widens for rapid actions and pans directly between close shots. Explicit keyframes take precedence.",
+                parameters: vec![
+                    ParamDescriptor {
+                        key: "zoom", param_type: "float", widget: "slider",
+                        default: json!(1.6), range: Some([1.05, 6.0]), choices: None,
+                        description: "Maximum magnification, reduced to keep the whole interaction in frame.",
+                    },
+                    ParamDescriptor {
+                        key: "dwell_ms", param_type: "int", widget: "slider",
+                        default: json!(1200), range: Some([200.0, 10000.0]), choices: None,
+                        description: "Preferred hold after a gesture before returning to the overview.",
+                    },
+                ],
+            },
+            EffectManifest {
+                id: "stagecut.magnifier.v1",
+                name: "Detail lens",
+                category: "focus",
+                protocol: "native_rust",
+                cost_tier: "realtime_cpu",
+                when_to_use: "Use edit.magnifiers or auto-camera --magnifier to read controls while keeping a changing viewport in view.",
+                visual_effect: "Magnifies masked pixels around a fixed center or the recorded pointer. Captions and cursor stay at normal size.",
+                parameters: vec![
+                    ParamDescriptor {
+                        key: "radius", param_type: "float", widget: "slider",
+                        default: json!(112.0), range: Some([24.0, 320.0]), choices: None,
+                        description: "Radius in 720p reference pixels.",
+                    },
+                    ParamDescriptor {
+                        key: "zoom", param_type: "float", widget: "slider",
+                        default: json!(2.0), range: Some([1.05, 6.0]), choices: None,
+                        description: "Magnification inside the lens.",
+                    },
+                ],
+            },
+            EffectManifest {
+                id: "stagecut.compare.v1",
+                name: "Synchronized comparison",
+                category: "layout",
+                protocol: "native_rust",
+                cost_tier: "realtime_cpu",
+                when_to_use: "Use a compare scene with matching source crops for same-camera before and after motion.",
+                visual_effect: "Play either or both sources at normal speed from independent offsets. Compare scenes are silent.",
+                parameters: vec![
+                    ParamDescriptor {
+                        key: "play", param_type: "bool", widget: "toggle",
+                        default: json!(false), range: None, choices: None,
+                        description: "Enable per source side to play from at_ms for the full scene. Off holds a single frame.",
+                    },
+                ],
+            },
+            EffectManifest {
                 id: "stagecut.backdrop.v1",
                 name: "Studio Desktop Backdrop & Window Chrome",
                 category: "layout",

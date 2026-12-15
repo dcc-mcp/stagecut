@@ -185,6 +185,8 @@ pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
             );
             scenes.push(Scene::Clip {
                 source: key,
+                crop: None,
+                camera: Vec::new(),
                 start_ms,
                 end_ms,
                 speed: 1.0,
@@ -257,6 +259,7 @@ pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
             chapters: Vec::new(),
             highlights: Vec::new(),
             spotlights: Vec::new(),
+            magnifiers: Vec::new(),
             redactions: Vec::new(),
             graphics: Vec::new(),
             luts: Vec::new(),

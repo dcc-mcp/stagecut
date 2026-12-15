@@ -73,6 +73,8 @@ struct BezierPath {
 
 #[derive(Debug, Clone)]
 enum SegmentMotion {
+    /// A native press and release with no intermediate samples.
+    Drag,
     /// Spring-eased jump between sparse waypoints.
     Spring(Vec<CursorSample>),
     /// 1:1 timestamp-synced Catmull-Rom track for dense continuous drags/swipes.
@@ -84,6 +86,7 @@ pub struct CursorTrack {
     waypoints: Vec<Waypoint>,
     segments: Vec<SegmentMotion>,
     reduced_motion: bool,
+    idle_ms: Option<u32>,
 }
 
 impl CursorTrack {
@@ -97,6 +100,11 @@ impl CursorTrack {
                 | MappedPointerEvent::Scroll {
                     at_ms, position, ..
                 } => {
+                    // A sparse move after a long pause should wake the pointer as it
+                    // travels to the new position, not at the start of the pause.
+                    if story.cursor_idle_ms.is_some() && !story.reduced_motion {
+                        insert_approach_waypoint(&mut waypoints, *at_ms, [position.x, position.y]);
+                    }
                     waypoints.push(Waypoint {
                         at_ms: *at_ms,
                         pos: [position.x, position.y],
@@ -213,12 +221,13 @@ impl CursorTrack {
                 let w1 = &waypoints[i + 1];
                 let dist = hypot(w1.pos[0] - w0.pos[0], w1.pos[1] - w0.pos[1]);
                 let dt_ms = w1.at_ms - w0.at_ms;
-                if !w0.is_click
+                if w0.is_drag {
+                    segments.push(SegmentMotion::Drag);
+                } else if !w0.is_click
                     && !w1.is_click
                     && dt_ms > 0.0
                     && dt_ms <= 110.0
-                    && dist >= 0.5
-                    && dist <= SHORT_MOVE_THRESHOLD_PX
+                    && (0.5..=SHORT_MOVE_THRESHOLD_PX).contains(&dist)
                 {
                     let p_prev = if i > 0
                         && !waypoints[i - 1].is_click
@@ -249,6 +258,7 @@ impl CursorTrack {
             waypoints,
             segments,
             reduced_motion: story.reduced_motion,
+            idle_ms: story.cursor_idle_ms,
         }
     }
 
@@ -256,75 +266,76 @@ impl CursorTrack {
         self.waypoints.is_empty()
     }
 
+    /// Visibility affects only the pointer sprite. Follow-cursor spotlights and
+    /// gesture timing still have access to the complete position track.
+    pub fn opacity_at(&self, at_ms: f64) -> f64 {
+        if self.is_empty() {
+            return 0.0;
+        }
+        let Some(delay) = self.idle_ms else { return 1.0; };
+        let index = self.waypoints.partition_point(|w| w.at_ms <= at_ms);
+        let next = self.waypoints.get(index);
+        let fade_in = next.map_or(0.0, |w| smootherstep(1.0 - (w.at_ms - at_ms) / 120.0));
+        if index == 0 {
+            return if self.reduced_motion { 0.0 } else { fade_in };
+        }
+        let last = &self.waypoints[index - 1];
+        if last.is_drag {
+            return 1.0;
+        }
+        let idle = at_ms - last.at_ms - f64::from(delay);
+        if self.reduced_motion {
+            return if idle <= 0.0 { 1.0 } else { 0.0 };
+        }
+        if next.is_some_and(|w| w.pos != last.pos) {
+            return 1.0;
+        }
+        (1.0 - smootherstep(idle / 180.0)).max(fade_in)
+    }
+
     pub fn sample_at(&self, at_ms: f64) -> Option<CursorSample> {
         if self.waypoints.is_empty() {
             return None;
         }
-        if self.reduced_motion || self.waypoints.len() == 1 {
-            let mut chosen = &self.waypoints[0];
-            for wp in &self.waypoints {
-                if at_ms >= wp.at_ms {
-                    chosen = wp;
-                } else {
-                    break;
-                }
-            }
+        let next = self.waypoints.partition_point(|wp| wp.at_ms <= at_ms);
+        if self.reduced_motion || next == 0 || next == self.waypoints.len() {
+            let chosen = &self.waypoints[next.saturating_sub(1)];
             return Some(CursorSample {
                 position: chosen.pos,
                 rotation: 0.0,
             });
         }
 
-        if at_ms <= self.waypoints[0].at_ms {
-            return Some(CursorSample {
-                position: self.waypoints[0].pos,
-                rotation: 0.0,
-            });
-        }
-
-        for i in 0..self.segments.len() {
-            let w0 = &self.waypoints[i];
-            let w1 = &self.waypoints[i + 1];
-            if at_ms <= w1.at_ms {
-                let seg_dur_s = ((w1.at_ms - w0.at_ms) / 1000.0).max(0.001);
-                let elapsed_s = ((at_ms - w0.at_ms) / 1000.0).max(0.0);
-                let (samples, fidx) = match &self.segments[i] {
-                    SegmentMotion::Continuous(samples) => {
-                        if samples.len() <= 1 {
-                            return Some(samples[0]);
-                        }
-                        let last_idx = (samples.len() - 1) as f64;
-                        let frac_seg = (elapsed_s / seg_dur_s).clamp(0.0, 1.0);
-                        (samples, frac_seg * last_idx)
-                    }
-                    SegmentMotion::Spring(samples) => {
-                        if samples.len() <= 1 {
-                            return Some(samples[0]);
-                        }
-                        let last_idx = (samples.len() - 1) as f64;
-                        let anim_dur_s = (last_idx / SIM_HZ).min(seg_dur_s);
-                        (samples, ((elapsed_s / anim_dur_s) * last_idx).min(last_idx))
-                    }
-                };
-                let i0 = (fidx.floor() as usize).min(samples.len() - 1);
-                let i1 = (i0 + 1).min(samples.len() - 1);
-                let frac = fidx - i0 as f64;
-                let a = samples[i0];
-                let b = samples[i1];
+        let i = next - 1;
+        let w0 = &self.waypoints[i];
+        let w1 = &self.waypoints[next];
+        let duration = w1.at_ms - w0.at_ms;
+        let elapsed = at_ms - w0.at_ms;
+        let (samples, progress) = match &self.segments[i] {
+            SegmentMotion::Drag => {
+                let t = elapsed / duration;
                 return Some(CursorSample {
-                    position: [
-                        a.position[0] + (b.position[0] - a.position[0]) * frac,
-                        a.position[1] + (b.position[1] - a.position[1]) * frac,
-                    ],
-                    rotation: a.rotation + (b.rotation - a.rotation) * frac,
+                    position: std::array::from_fn(|k| w0.pos[k] + t * (w1.pos[k] - w0.pos[k])),
+                    rotation: 0.0,
                 });
             }
-        }
-
-        let last = self.waypoints.last().unwrap();
+            SegmentMotion::Continuous(samples) => (samples, elapsed / duration),
+            SegmentMotion::Spring(samples) => {
+                if samples.len() == 1 {
+                    return Some(samples[0]);
+                }
+                let spring_ms = (samples.len() - 1) as f64 * 1000.0 / SIM_HZ;
+                (samples, (elapsed / duration.min(spring_ms)).min(1.0))
+            }
+        };
+        let fidx = progress * (samples.len() - 1) as f64;
+        let i0 = fidx.floor() as usize;
+        let frac = fidx - i0 as f64;
+        let a = samples[i0];
+        let b = samples[(i0 + 1).min(samples.len() - 1)];
         Some(CursorSample {
-            position: last.pos,
-            rotation: 0.0,
+            position: std::array::from_fn(|k| a.position[k] + (b.position[k] - a.position[k]) * frac),
+            rotation: a.rotation + (b.rotation - a.rotation) * frac,
         })
     }
 

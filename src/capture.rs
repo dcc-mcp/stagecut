@@ -6,6 +6,9 @@
 //! `yuv420p`), and writes normalized recording metadata to stdout and adjacent
 //! `<stem>.json` without overwriting existing files.
 
+mod showcase;
+pub use showcase::{import_showcase, ImportReport};
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

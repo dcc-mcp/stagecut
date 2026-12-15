@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 
 use crate::effects::stylize::StylizeConfig;
 use crate::screenplay::{
-    Backdrop, Caption, CardSpec, ColorGrade, Cover, Edit, FitMode, KenBurnsSpec, Recording, Render,
+    Backdrop, Caption, CardSpec, ColorGrade, CompareSide, Cover, Edit, FitMode, KenBurnsSpec, Recording, Render,
     RenderPreset, Scene, Screenplay, SoundConfig, Style, TimedCard, TransitionKind, TransitionSpec,
     DEFAULT_FPS,
 };
@@ -917,9 +917,28 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
         // overlays use a different coordinate system and cannot be copied here.
         if !screenplay.edit.scenes.is_empty() {
             let edit = &screenplay.edit;
+            // A comparison can be the only consumer of its video sources. Store
+            // those bindings without copying recorded events or window metadata.
+            let mut compare_sources = BTreeMap::new();
+            for scene in &edit.scenes {
+                if let Scene::Compare { before, after, .. } = scene {
+                    for side in [before, after] {
+                        if let CompareSide::Source { source, .. } = side {
+                            if let Some(rec) = edit.sources.get(source).or_else(||
+                                (source == "default").then_some(&screenplay.recording)) {
+                                compare_sources.insert(source, &rec.path);
+                            }
+                        }
+                    }
+                }
+            }
+            if !compare_sources.is_empty() {
+                sc.insert("compare_sources".into(), json!(compare_sources));
+            }
             sc.insert("canvas_overlays".into(), json!({
                 "highlights": edit.highlights,
                 "spotlights": edit.spotlights,
+                "magnifiers": edit.magnifiers,
                 "redactions": edit.redactions,
                 "insets": edit.insets,
                 "graphics": edit.graphics,
@@ -930,6 +949,8 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
             let unsupported: Vec<_> = [
                 ("redactions", !edit.redactions.is_empty()),
                 ("spotlights", !edit.spotlights.is_empty()),
+                ("magnifiers", !edit.magnifiers.is_empty()),
+                ("camera", !edit.camera.is_empty() || edit.camera_auto.is_some_and(|c| c.enabled)),
                 ("highlights", !edit.highlights.is_empty()),
                 ("insets", !edit.insets.is_empty()),
                 ("graphics", !edit.graphics.is_empty()),
@@ -984,6 +1005,8 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
             match scene {
                 Scene::Clip {
                     source,
+                    crop,
+                    camera,
                     start_ms,
                     end_ms,
                     speed,
@@ -1015,6 +1038,12 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
                         serde_json::to_value(fit_mode).unwrap_or(json!("cover")),
                     );
                     extra.insert("audio_gain".to_string(), json!(audio_gain));
+                    if let Some(crop) = crop {
+                        extra.insert("crop".to_string(), json!(crop));
+                    }
+                    if !camera.is_empty() {
+                        extra.insert("camera".to_string(), json!(camera));
+                    }
                     if let Some(kb) = ken_burns {
                         extra.insert(
                             "ken_burns".to_string(),
@@ -1549,6 +1578,11 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
                             .unwrap_or(1.0);
                         scenes.push(Scene::Clip {
                             source: source_key,
+                            crop: sc.and_then(|v| v.get("crop")).cloned()
+                                .map(serde_json::from_value).transpose().context("Invalid clip crop")?,
+                            camera: sc.and_then(|v| v.get("camera")).cloned()
+                                .map(serde_json::from_value).transpose().context("Invalid clip camera")?
+                                .unwrap_or_default(),
                             start_ms,
                             end_ms,
                             speed: c.speed_scalar(),
@@ -1562,6 +1596,25 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
                             voiceover,
                             vibe: None,
                         });
+                    }
+                }
+            }
+        }
+    }
+
+    // Prefer edited V1 bindings. Restore comparison-only media from metadata.
+    if let Some(paths) = sc_root.and_then(|v| v.get("compare_sources")) {
+        let paths: BTreeMap<String, String> = serde_json::from_value(paths.clone())
+            .context("Invalid StageCut comparison sources")?;
+        for scene in &scenes {
+            if let Scene::Compare { before, after, .. } = scene {
+                for side in [before, after] {
+                    if let CompareSide::Source { source, .. } = side {
+                        if let Some(path) = paths.get(source) {
+                            sources.entry(source.clone()).or_insert_with(|| Recording {
+                                path: path.clone(), ..Recording::default()
+                            });
+                        }
                     }
                 }
             }
@@ -1653,6 +1706,7 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
             chapters,
             highlights: overlays.highlights,
             spotlights: overlays.spotlights,
+            magnifiers: overlays.magnifiers,
             redactions: overlays.redactions,
             graphics: overlays.graphics,
             watermark,

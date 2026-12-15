@@ -5,7 +5,7 @@ Use for step-by-step tutorials, feature explanations, or multi-panel desktop/bro
 ## Anti-Robotic Capture & Pacing
 - Wait for UI stabilization before the first action; leave 500–800 ms opening hold.
 - Pause 300–500 ms before clicking so `cursor_style: "auto"` transitions cleanly into a pointing hand.
-- Use `stagecut auto-camera raw-screenplay.json -o screenplay.json --zoom 1.5 --trim-idle` to cluster clicks into smooth zoom holds and accelerate long waiting spans automatically.
+- Review [automatic camera and detail lens options](../recording-director.md). Run `stagecut auto-camera raw.json --dry-run --json`, then `stagecut auto-camera raw.json -o screenplay.json --zoom 1.5 --spotlight --cursor-idle-ms 850`. Add `--trim-idle` only for silent waiting spans where real-time motion is unimportant.
 - Hold 1.5–2.5 s on every verified outcome before zooming out or fading out.
 
 ## Clarity Primitives

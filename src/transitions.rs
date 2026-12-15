@@ -492,12 +492,9 @@ pub(crate) fn compose_compare(
     accent: [u8; 3],
     fonts: &FontChain,
 ) -> RgbaImage {
-    let (w, h) = before.dimensions();
-    let after_fitted = if after.dimensions() == (w, h) {
-        std::borrow::Cow::Borrowed(after)
-    } else {
-        std::borrow::Cow::Owned(reframe_to_canvas(after, w, h, FitMode::Contain, None, 0.0))
-    };
+    debug_assert_eq!(before.dimensions(), after.dimensions());
+    let (pane_w, h) = before.dimensions();
+    let w = if mode == CompareMode::SideBySide { pane_w * 2 } else { pane_w };
 
     let scale_ui = (h as f32 / 540.0).clamp(0.6, 2.0);
     let mut out = RgbaImage::from_pixel(w, h, Rgba([10, 12, 16, 255]));
@@ -505,11 +502,8 @@ pub(crate) fn compose_compare(
     match mode {
         CompareMode::SideBySide => {
             let half = w / 2;
-            let left_img = reframe_to_canvas(before, half.max(1), h, FitMode::Contain, None, 0.0);
-            let right_img =
-                reframe_to_canvas(&after_fitted, (w - half).max(1), h, FitMode::Contain, None, 0.0);
-            imageops::replace(&mut out, &left_img, 0, 0);
-            imageops::replace(&mut out, &right_img, half.into(), 0);
+            imageops::replace(&mut out, before, 0, 0);
+            imageops::replace(&mut out, after, half.into(), 0);
             for y in 0..h {
                 for dx in -1_i32..=1 {
                     let px = (half as i32 + dx).clamp(0, w as i32 - 1) as u32;
@@ -537,11 +531,12 @@ pub(crate) fn compose_compare(
                 let s = smootherstep((p - 0.5) * 2.0);
                 0.18 + 0.66 * s
             };
-            let split_x = ((w as f64 * split_frac).round() as u32).clamp(4, w.saturating_sub(4));
+            let margin = 4.min(w / 2);
+            let split_x = ((w as f64 * split_frac).round() as u32).clamp(margin, w - margin);
 
             let stride = w as usize * 4;
             let b_raw = before.as_raw();
-            let a_raw = after_fitted.as_raw();
+            let a_raw = after.as_raw();
             let split_bytes = split_x as usize * 4;
 
             out.as_mut()

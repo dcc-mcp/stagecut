@@ -181,6 +181,11 @@ See [Recorders & event timing](references/recorders-and-timing.md) for coordinat
 
 ## 3. Compose and visually verify
 
+For an existing capture or DCC-CUA manifest, see [Direct a recording](references/recording-director.md).
+Use `import-cua` for finalized segments and `auto-camera --dry-run` before baking
+camera, spotlight or magnifier cues. For wind and other small viewport changes,
+compare timed regions on the raw sources and keep evidence shots at normal speed.
+
 ### Annotated screenshot
 
 Write `annotations.json` with `highlights`, `redactions` and an optional bottom `caption`. Use opaque frosted or black masks for tokens, emails and paths. Blur and pixelation retain source information.

@@ -1,0 +1,25 @@
+{
+  "name": "Wind study · matched viewports",
+  "version": 1,
+  "screenplay": {
+    "version": 1,
+    "render": { "width": 1920, "height": 1080, "fps": 24, "fit": true },
+    "edit": {
+      "sources": {
+        "breeze": { "path": "slot:breeze" },
+        "gale": { "path": "slot:gale" }
+      },
+      "scenes": [
+        {
+          "kind": "compare",
+          "mode": "side_by_side",
+          "duration_ms": 6000,
+          "before": { "kind": "source", "source": "breeze", "at_ms": 600, "play": true, "label": "Breeze", "fit_mode": "cover" },
+          "after": { "kind": "source", "source": "gale", "at_ms": 600, "play": true, "label": "Gale", "fit_mode": "cover" }
+        }
+      ],
+      "style": { "accent": "#1559BC" },
+      "fade_out_ms": 240
+    }
+  }
+}
