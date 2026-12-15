@@ -5,7 +5,7 @@
       "release-type": "rust",
       "include-component-in-tag": false,
       "include-v-in-tag": true,
-      "draft": true,
+      "draft": false,
       "force-tag-creation": true,
       "bump-minor-pre-major": true,
       "changelog-sections": [
