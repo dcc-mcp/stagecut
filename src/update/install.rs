@@ -460,9 +460,14 @@ fn stale_skills_in(
         }
         for skill in SKILLS {
             let dir = root.join(skill);
-            if let Some(old) = skill_version(&dir, skill)? {
-                if stable(&old)? < target {
-                    stale.insert(dir.canonicalize()?, skill);
+            // Local discovery is best-effort. A foreign or unreadable
+            // manifest cannot establish ownership and must never be replaced.
+            let Ok(Some(old)) = skill_version(&dir, skill) else {
+                continue;
+            };
+            if stable(&old)? < target {
+                if let Ok(path) = dir.canonicalize() {
+                    stale.insert(path, skill);
                 }
             }
         }
@@ -481,23 +486,14 @@ fn skills_install_in(
     roots: &BTreeSet<PathBuf>,
     txn: &mut Transaction,
 ) -> Result<usize> {
-    let mut refreshed = 0;
-    let mut physical = BTreeSet::new();
+    let stale = stale_skills_in(roots, version)?;
     for skill in SKILLS {
-        let initial = src.join(skill);
-        copy_files(&initial, &dest.join(skill), txn)?;
-        for root in roots {
-            let installed = root.join(skill);
-            if let Some(old) = skill_version(&installed, skill)? {
-                let installed = installed.canonicalize()?;
-                if stable(&old)? < stable(version)? && physical.insert(installed.clone()) {
-                    copy_files(&initial, &installed, txn)?;
-                    refreshed += 1;
-                }
-            }
-        }
+        copy_files(&src.join(skill), &dest.join(skill), txn)?;
     }
-    Ok(refreshed)
+    for (installed, name) in &stale {
+        copy_files(&src.join(name), installed, txn)?;
+    }
+    Ok(stale.len())
 }
 
 fn skills_install(src: &Path, dest: &Path, version: &str, txn: &mut Transaction) -> Result<usize> {
@@ -833,9 +829,15 @@ mod tests {
             files: Vec::new(),
         };
         assert_eq!(stale_skills_in(&roots, "0.6.0").unwrap().len(), 2);
+        let damaged = openclaw_skills.join("pr-demo-video");
+        fs::create_dir_all(&damaged).unwrap();
+        fs::write(damaged.join("SKILL.md"), [0xff, 0xfe]).unwrap();
+        assert!(skill_version(&damaged, "pr-demo-video").is_err());
+        assert_eq!(stale_skills_in(&roots, "0.6.0").unwrap().len(), 2);
         let refreshed = skills_install_in(&src, &dest, "0.6.0", &roots, &mut txn).unwrap();
         assert!(stale_skills_in(&roots, "0.6.0").unwrap().is_empty());
         assert_eq!(refreshed, 2);
+        assert_eq!(fs::read(damaged.join("SKILL.md")).unwrap(), [0xff, 0xfe]);
         assert!(fs::read_to_string(old_stagecut.join("SKILL.md"))
             .unwrap()
             .contains("0.6.0"));
