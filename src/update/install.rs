@@ -448,6 +448,32 @@ fn installed_skill_roots() -> BTreeSet<PathBuf> {
     )
 }
 
+fn stale_skills_in(
+    roots: &BTreeSet<PathBuf>,
+    version: &str,
+) -> Result<BTreeMap<PathBuf, &'static str>> {
+    let target = stable(version)?;
+    let mut stale = BTreeMap::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        for skill in SKILLS {
+            let dir = root.join(skill);
+            if let Some(old) = skill_version(&dir, skill)? {
+                if stable(&old)? < target {
+                    stale.insert(dir.canonicalize()?, skill);
+                }
+            }
+        }
+    }
+    Ok(stale)
+}
+
+pub(super) fn stale_skills(version: &str) -> Result<usize> {
+    Ok(stale_skills_in(&installed_skill_roots(), version)?.len())
+}
+
 fn skills_install_in(
     src: &Path,
     dest: &Path,
@@ -524,7 +550,9 @@ pub(super) fn apply(status: Status) -> Result<Report> {
         reload_required: false,
         bundled_skills: None,
     };
-    if !status.update_available {
+    let skills_only =
+        !status.update_available && status.latest_version == CURRENT && status.outdated_skills > 0;
+    if !status.update_available && !skills_only {
         return Ok(report);
     }
 
@@ -565,6 +593,36 @@ pub(super) fn apply(status: Status) -> Result<Report> {
         )?;
         Ok(path)
     };
+
+    if skills_only {
+        // Recheck ownership and versions after taking the installation lock.
+        // Stage and verify only the required archives. Leave the CLI/DLLs alone.
+        let stale = stale_skills_in(&installed_skill_roots(), CURRENT)?;
+        let mut txn = Transaction {
+            rollback: tempfile::tempdir_in(dir)?,
+            files: Vec::new(),
+        };
+        let names = stale.values().copied().collect::<BTreeSet<_>>();
+        for name in names {
+            let package = get_package(&format!("{name}-{CURRENT}.zip"))?;
+            let source = temp.path().join(name);
+            unpack_zip(&package, &source)?;
+            if skill_version(&source, name)?.as_deref() != Some(CURRENT) {
+                bail!("Official {name} package version does not match the runtime");
+            }
+        }
+        for (installed, name) in stale {
+            if let Err(err) = copy_files(&temp.path().join(name), &installed, &mut txn) {
+                txn.restore()
+                    .with_context(|| format!("Skill refresh failed: {err}"))?;
+                return Err(err);
+            }
+            report.skills_refreshed += 1;
+        }
+        report.reload_required = report.skills_refreshed > 0;
+        report.update_command = None;
+        return Ok(report);
+    }
 
     let runtime = get_package(&archive)?;
     let unpacked = temp.path().join("runtime");
@@ -774,7 +832,9 @@ mod tests {
             rollback: tempfile::tempdir().unwrap(),
             files: Vec::new(),
         };
+        assert_eq!(stale_skills_in(&roots, "0.6.0").unwrap().len(), 2);
         let refreshed = skills_install_in(&src, &dest, "0.6.0", &roots, &mut txn).unwrap();
+        assert!(stale_skills_in(&roots, "0.6.0").unwrap().is_empty());
         assert_eq!(refreshed, 2);
         assert!(fs::read_to_string(old_stagecut.join("SKILL.md"))
             .unwrap()

@@ -31,6 +31,7 @@ pub struct Status {
     current_version: &'static str,
     latest_version: String,
     update_available: bool,
+    outdated_skills: usize,
     same_major: bool,
     auto_eligible: bool,
     policy: UpdatePolicy,
@@ -121,6 +122,7 @@ fn status(latest: String) -> Result<Status> {
         current_version: CURRENT,
         latest_version: latest,
         update_available,
+        outdated_skills: 0,
         same_major,
         auto_eligible,
         policy,
@@ -270,7 +272,17 @@ pub fn check() -> Result<Status> {
             let _ = Cache::write(&dir, Some(latest.clone()));
         }
     }
-    status(latest)
+    let mut result = status(latest)?;
+    // Only an explicit check scans local installs. Keep normal startup independent
+    // of the number of agents and preserve the runtime-only meaning of update_available.
+    if result.latest_version == CURRENT {
+        result.outdated_skills = install::stale_skills(CURRENT)?;
+        if result.outdated_skills > 0 {
+            result.update_command = Some(APPLY);
+            result.auto_eligible = result.policy == UpdatePolicy::Auto;
+        }
+    }
+    Ok(result)
 }
 
 fn validate_auto_apply(status: &Status) -> Result<()> {

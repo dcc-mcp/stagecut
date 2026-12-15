@@ -276,6 +276,8 @@ Choose a structure for the audience and destination with the [PR, showcase, and 
 
 ## Update StageCut
 
+An explicit `stagecut update check --json` also reports `outdated_skills` when the CLI matches the latest stable release. In that case `stagecut update apply` repairs only older, matching official Skill installations using checksum-verified archives. It leaves the CLI and shared libraries unchanged. Check `skills_refreshed` and `reload_required` separately from the runtime's `updated` flag. The normal cached check avoids scanning agent directories.
+
 Ordinary StageCut commands report a cached update notice on stderr. The initial check and periodic refresh run in the background. Query `stagecut --version` for the current version, or run `stagecut update check --json` for a fresh check (`--check` / `--apply` remain supported as compatibility aliases).
 
 StageCut follows the `dcc-mcp-update-policy/v1` contract (`ask` by default, `auto` for same-major updates, or `off`):
