@@ -93,7 +93,9 @@ impl FocusTrack {
                         y: (rect.y + rect.height) * sy,
                     },
                     story.crop,
-                ) {
+                )
+                .filter(|t| t.min.x < t.max.x && t.min.y < t.max.y)
+                {
                     targets.push(target);
                 }
             }

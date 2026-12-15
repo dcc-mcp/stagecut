@@ -111,6 +111,9 @@ fn visit_assets(
 /// project or export directory. Never write machine-specific paths in templates.
 pub fn resolve_project_assets(story: &Screenplay, base: &Path) -> Result<Screenplay> {
     let mut value = serde_json::to_value(story)?;
+    if let Some(Value::String(path)) = value.pointer_mut("/edit/style/font_path") {
+        *path = path.trim().to_owned();
+    }
     visit_assets(&mut value, &mut |path| {
         if !path.is_empty() && !Path::new(path).is_absolute() && !path.contains("://") {
             let source = base.join(&*path);

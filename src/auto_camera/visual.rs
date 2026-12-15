@@ -154,13 +154,11 @@ fn stabilize(changes: &[Target], crop: Crop, end_ms: f64) -> Vec<Target> {
                 regions.push((change, 1));
             }
         }
-        if let Some((mut target, _)) = regions.into_iter().max_by_key(|(t, n)| {
+        if let Some((target, _)) = regions.into_iter().max_by_key(|(t, n)| {
             let area = (t.max.x - t.min.x) * (t.max.y - t.min.y);
             (*n, area.round() as u64)
         }) {
             if target.start as f64 + MIN_REMAINING_MS as f64 <= end_ms {
-                // A sample can lag the visible change by up to one sampling period.
-                target.start = first.start;
                 targets.push(target);
             }
         }
@@ -195,6 +193,33 @@ pub(super) fn detect(story: &CompiledStory) -> Result<Vec<Target>> {
 mod tests {
     use super::*;
     use image::Rgba;
+
+    #[test]
+    fn repeated_change_keeps_its_own_arrival_time() {
+        let crop = Crop {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        let changed = |at, x| {
+            Target::new(
+                at,
+                at,
+                Point { x, y: 50. },
+                Point { x: x + 50., y: 90. },
+                crop,
+            )
+            .unwrap()
+        };
+        let result = stabilize(
+            &[changed(250, 10.), changed(1000, 500.), changed(1250, 520.)],
+            crop,
+            3000.,
+        );
+        assert_eq!(result.len(), 1);
+        assert_eq!((result[0].start, result[0].end), (1000, 1250));
+    }
 
     #[test]
     fn localized_change_is_mapped_back_to_crop_and_private_regions_are_ignored() {

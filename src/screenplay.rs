@@ -187,6 +187,30 @@ pub enum Event {
 }
 
 impl Event {
+    /// A native drag ends at release. Link it to its press before cuts remove
+    /// events, ignoring keyboard events interleaved with pointer samples.
+    pub(crate) fn with_drag_starts(events: &[Self]) -> impl Iterator<Item = (&Self, Option<i64>)> {
+        let mut press = None;
+        events.iter().map(move |event| {
+            let start = match event {
+                Self::Shortcut { .. } | Self::Typing { .. } => None,
+                Self::Move { source_ms, position } => {
+                    press = Some((*source_ms, *position));
+                    None
+                }
+                Self::Drag { from, .. } => press
+                    .take()
+                    .filter(|(_, pos)| pos == from)
+                    .map(|(at, _)| at),
+                _ => {
+                    press = None;
+                    None
+                }
+            };
+            (event, start)
+        })
+    }
+
     pub fn source_ms(&self) -> i64 {
         match self {
             Event::Move { source_ms, .. }
@@ -313,17 +337,6 @@ impl Edit {
             )*};
         }
         include_cues!(captions, cards, highlights, spotlights, magnifiers, insets, graphics, luts);
-        for keys in self.camera.windows(2) {
-            let [a, b] = [keys[0], keys[1]];
-            if a.center != b.center
-                || a.zoom != b.zoom
-                || a.tilt_x != b.tilt_x
-                || a.tilt_y != b.tilt_y
-                || a.perspective != b.perspective
-            {
-                intervals.push((a.at_ms, b.at_ms));
-            }
-        }
         intervals
     }
 }

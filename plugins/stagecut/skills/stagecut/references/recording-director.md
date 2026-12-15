@@ -14,6 +14,11 @@ authorized host route. No additional model, service or browser is required.
 | Old recording without clicks | Prefer authored highlights or a focus track. Use `--visual` to estimate areas of change and review every suggestion. |
 | Existing recording screenplay | Keep the authored clips and camera. Add `--replace-camera` only to replace explicit keyframes. |
 
+For a single segment use the recording workflow below. A multi-segment
+manifest produces a scene timeline. For that case, validate and render
+`take/base.json` directly, or direct each MP4 separately and copy its keys
+to the matching clip as described below.
+
 ~~~sh
 stagecut import-cua take/showcase.manifest.json -o take/base.json --json
 stagecut auto-camera take/base.json --visual --dry-run --json
