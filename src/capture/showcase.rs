@@ -362,10 +362,7 @@ pub fn import_showcase(path: &Path, output: Option<&Path>) -> Result<ImportRepor
         version: 1,
         recording,
         edit,
-        render: Render {
-            fps: manifest.fps,
-            ..Default::default()
-        },
+        render: Render::for_recording(manifest.width, manifest.height, manifest.fps),
     };
     CompiledStory::compile_auto(&sp, output.unwrap_or(path))?;
     if let Some(dest) = output {

@@ -302,6 +302,32 @@ pub struct Edit {
     pub scenes: Vec<Scene>,
 }
 
+impl Edit {
+    /// Story-time intervals that need their original reading or movement time.
+    /// A persistent redaction alone is not evidence of activity.
+    pub(crate) fn activity_intervals(&self) -> Vec<(i64, i64)> {
+        let mut intervals = Vec::new();
+        macro_rules! include_cues {
+            ($($field:ident),*) => {$(
+                intervals.extend(self.$field.iter().map(|cue| (cue.start_ms, cue.end_ms)));
+            )*};
+        }
+        include_cues!(captions, cards, highlights, spotlights, magnifiers, insets, graphics, luts);
+        for keys in self.camera.windows(2) {
+            let [a, b] = [keys[0], keys[1]];
+            if a.center != b.center
+                || a.zoom != b.zoom
+                || a.tilt_x != b.tilt_x
+                || a.tilt_y != b.tilt_y
+                || a.perspective != b.perspective
+            {
+                intervals.push((a.at_ms, b.at_ms));
+            }
+        }
+        intervals
+    }
+}
+
 fn default_padding() -> f32 {
     40.0
 }
@@ -1034,6 +1060,17 @@ impl Default for Render {
 }
 
 impl Render {
+    /// New edits follow the recorded window, rounding odd edges for 4:2:0 output.
+    pub(crate) fn for_recording(width: u32, height: u32, fps: u32) -> Self {
+        let even = |n: u32| n.saturating_add(n % 2);
+        Self {
+            width: Some(even(width)),
+            height: Some(even(height)),
+            fps,
+            ..Self::default()
+        }
+    }
+
     pub fn effective_width(&self) -> u32 {
         self.width
             .or_else(|| self.preset.map(|p| p.dimensions().0))

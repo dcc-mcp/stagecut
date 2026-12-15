@@ -597,7 +597,7 @@ pub(crate) fn compose_compare(
                     st.width = (2.0 * scale_ui).max(1.4);
                     pm.stroke_path(&cp, &p, &st, Transform::identity(), None);
                 }
-                composite_pixmap_onto(&mut out, &pm);
+                composite_pixmap_onto(&mut out, &pm, 0, 0);
             }
 
             if split_x > 120 {
@@ -612,7 +612,7 @@ pub(crate) fn compose_compare(
                 );
             }
             if w - split_x > 120 {
-                let fs = (14.0 * scale_ui).clamp(11.0, 22.0);
+                let fs = compare_font_size(scale_ui);
                 let bw = fonts.measure_text_width(after_label, fs) + 26.0 * scale_ui;
                 let bx = (w as f32 - 20.0 * scale_ui - bw).max(split_x as f32 + 12.0);
                 draw_compare_badge(&mut out, after_label, bx, 20.0 * scale_ui, accent, scale_ui, fonts);
@@ -621,6 +621,10 @@ pub(crate) fn compose_compare(
     }
 
     out
+}
+
+fn compare_font_size(scale_ui: f32) -> f32 {
+    (14.0 * scale_ui).max(11.0)
 }
 
 fn draw_compare_badge(
@@ -632,13 +636,18 @@ fn draw_compare_badge(
     scale_ui: f32,
     fonts: &FontChain,
 ) {
-    let fs = (14.0 * scale_ui).clamp(11.0, 22.0);
+    let fs = compare_font_size(scale_ui);
     let pad_x = 13.0 * scale_ui;
-    let h = (28.0 * scale_ui).clamp(22.0, 42.0);
+    let h = 2.0 * fs;
     let tw = fonts.measure_text_width(text, fs);
     let w = tw + pad_x * 2.0;
-    if let Some(mut pm) = Pixmap::new(img.width(), img.height()) {
-        if let Some(path) = rounded_rect_path(x, y, w, h, h * 0.5) {
+    // Only rasterize the label and its antialiased border on each playback frame.
+    let left = (x.floor() as u32).saturating_sub(1);
+    let top = (y.floor() as u32).saturating_sub(1);
+    let width = (w.ceil() as u32 + 3).min(img.width().saturating_sub(left));
+    let height = (h.ceil() as u32 + 3).min(img.height().saturating_sub(top));
+    if let Some(mut pm) = Pixmap::new(width, height) {
+        if let Some(path) = rounded_rect_path(x - left as f32, y - top as f32, w, h, h * 0.5) {
             let mut fill = Paint::default();
             fill.anti_alias = true;
             fill.set_color_rgba8(tint[0], tint[1], tint[2], 225);
@@ -650,15 +659,16 @@ fn draw_compare_badge(
             pm.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
             pm.stroke_path(&path, &border, &st, Transform::identity(), None);
         }
-        composite_pixmap_onto(img, &pm);
+        composite_pixmap_onto(img, &pm, left, top);
     }
     fonts.draw_text_centered_y(img, text, x + pad_x, y + h * 0.5, fs, [255, 255, 255], 1.0);
 }
 
-fn composite_pixmap_onto(img: &mut RgbaImage, pm: &Pixmap) {
+fn composite_pixmap_onto(img: &mut RgbaImage, pm: &Pixmap, left: u32, top: u32) {
     let row_bytes = img.width() as usize * 4;
-    for (y, src) in pm.data().chunks_exact(row_bytes).enumerate() {
-        let dst = &mut img.as_mut()[y * row_bytes..(y + 1) * row_bytes];
+    let rows = img.as_mut().chunks_exact_mut(row_bytes).skip(top as usize);
+    for (dst, src) in rows.zip(pm.data().chunks_exact(pm.width() as usize * 4)) {
+        let dst = &mut dst[left as usize * 4..];
         for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
             let sa = s[3] as u32;
             if sa == 0 {
@@ -683,6 +693,19 @@ fn composite_pixmap_onto(img: &mut RgbaImage, pm: &Pixmap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparison_label_blends_only_inside_its_tile() {
+        let base = Rgba([20, 40, 80, 255]);
+        let mut image = RgbaImage::from_pixel(12, 8, base);
+        let mut tile = Pixmap::new(3, 2).unwrap();
+        tile.fill(tiny_skia::Color::WHITE);
+        composite_pixmap_onto(&mut image, &tile, 9, 6);
+        for (x, y, pixel) in image.enumerate_pixels() {
+            let expected = if x >= 9 && y >= 6 { Rgba([255; 4]) } else { base };
+            assert_eq!(*pixel, expected);
+        }
+    }
 
     #[test]
     fn capcut_style_transitions_blend_cleanly() {
