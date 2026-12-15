@@ -38,40 +38,6 @@ fn activity(events: &[Event]) -> Vec<(i64, i64)> {
     spans
 }
 
-/// Existing captions, gestures and editorial effects keep their reading time. Privacy
-/// masks can span the entire edit and are retimed outwards after speed decisions.
-fn protected_times(sp: &Screenplay) -> Vec<(i64, i64)> {
-    let e = &sp.edit;
-    let mut times = Vec::new();
-    macro_rules! reserve {
-        ($($list:expr),*) => {$(
-            times.extend($list.iter().map(|cue| (cue.start_ms, cue.end_ms)));
-        )*};
-    }
-    reserve!(
-        e.captions,
-        e.cards,
-        e.highlights,
-        e.spotlights,
-        e.magnifiers,
-        e.insets,
-        e.graphics,
-        e.luts
-    );
-    for keys in e.camera.windows(2) {
-        let [a, b] = [keys[0], keys[1]];
-        if a.center != b.center
-            || a.zoom != b.zoom
-            || a.tilt_x != b.tilt_x
-            || a.tilt_y != b.tilt_y
-            || a.perspective != b.perspective
-        {
-            times.push((a.at_ms, b.at_ms));
-        }
-    }
-    times
-}
-
 fn merge_spans(mut spans: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
     spans.sort_unstable();
     let mut merged: Vec<(i64, i64)> = Vec::new();
@@ -255,7 +221,7 @@ pub(super) fn accelerate(
     let mut reader = VideoReader::open(&story.source_path)?;
     let mut spans = activity(&sp.recording.events);
     spans.extend(preserve);
-    for (a, b) in protected_times(sp) {
+    for (a, b) in sp.edit.activity_intervals() {
         spans.push((
             story.story_to_source_ms(a as f64).floor() as i64,
             story.story_to_source_ms(b as f64).ceil() as i64,

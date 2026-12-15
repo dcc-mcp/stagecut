@@ -105,6 +105,7 @@ fn verify_each_decoded_sample_pause_and_digest_before_writing() {
     assert!(import_showcase(&manifest, Some(&out)).is_err());
     let sp = load_screenplay(&out).unwrap();
     assert_eq!(sp.edit.scenes.len(), 2);
+    assert_eq!((sp.render.width, sp.render.height), (Some(160), Some(90)));
     assert_eq!(
         CompiledStory::compile_auto(&sp, &out).unwrap().story_frames,
         10

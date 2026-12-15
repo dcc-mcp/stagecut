@@ -148,22 +148,28 @@ pub fn lint_screenplay(
 
     // 4. Long unaccelerated dead-time check (single-source)
     if story.compiled_scenes.is_empty() && dur > 5000.0 {
-        let mut marks: Vec<f64> = vec![0.0, dur];
-        marks.extend(story.pointer_events.iter().map(|e| e.at_ms()));
-        marks.extend(story.input_events.iter().map(|e| e.start_ms));
-        marks.extend(story.camera.iter().map(|k| k.at_ms as f64));
-        marks.sort_by(|a, b| a.total_cmp(b));
-        for w in marks.windows(2) {
-            let gap = w[1] - w[0];
-            if gap > 4200.0 && story.active_fast_forward(w[0] + gap * 0.5).is_none() {
+        let mut activity: Vec<_> = screenplay.edit.activity_intervals().into_iter()
+            .map(|(a, b)| (a as f64, b as f64))
+            .collect();
+        activity.extend(story.pointer_events.iter().map(|e| (e.at_ms(), e.at_ms())));
+        activity.extend(story.input_events.iter().map(|e| (e.start_ms, e.release_ms.unwrap_or(e.start_ms))));
+        activity.extend(story.camera.iter().map(|k| (k.at_ms as f64, k.at_ms as f64)));
+        activity.extend(story.fast_forward.iter().map(|f| (f.from_ms, f.to_ms)));
+        activity.push((dur, dur));
+        activity.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut last_end: f64 = 0.0;
+        for (start, end) in activity {
+            let gap = start.min(dur) - last_end;
+            if gap > 4200.0 {
                 issues.push(LintIssue {
                     code: "unaccelerated_idle_gap",
                     severity: LintSeverity::Info,
-                    at_ms: w[0].round() as i64,
-                    message: format!("Idle segment of {:.1}s has no events, camera move, or fast-forward", gap / 1000.0),
+                    at_ms: last_end.round() as i64,
+                    message: format!("No input, camera move, timed effect or fast-forward for {:.1}s", gap / 1000.0),
                     fix: "Trim or speed up waiting spans with edit.clips or `stagecut auto-camera --trim-idle`".into(),
                 });
             }
+            last_end = last_end.max(end);
         }
     }
 

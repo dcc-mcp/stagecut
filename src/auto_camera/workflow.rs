@@ -116,10 +116,7 @@ fn new_recording(recording: Recording, fps: u32, info: &VideoInfo) -> Screenplay
             audio: (info.audio_streams > 0).then_some(Audio { source_track: 0 }),
             ..Edit::default()
         },
-        render: Render {
-            fps,
-            ..Render::default()
-        },
+        render: Render::for_recording(info.width, info.height, fps),
     }
 }
 

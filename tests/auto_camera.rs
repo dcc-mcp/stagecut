@@ -21,6 +21,7 @@ fn external_focus_scales_from_native_window_and_respects_the_cut() {
     let track = dir.path().join("focus.json");
     let output = dir.path().join("directed.json");
     let doc = json!({"version":1,"recording":{"path":"raw.webm"},
+        "render":{"width":320,"height":180},
         "edit":{"clips":[{"start_ms":1000,"end_ms":8000,"speed":2}]}});
     std::fs::write(&path, doc.to_string()).unwrap();
     let mut regions = json!({"version":1,"dimensions":{"width":320,"height":180},"targets":[
@@ -39,6 +40,10 @@ fn external_focus_scales_from_native_window_and_respects_the_cut() {
     assert_eq!(plan.shots[0].arrive_ms, 1000);
     let saved = stagecut::screenplay::load_screenplay(&output).unwrap();
     assert_eq!(
+        (saved.render.width, saved.render.height),
+        (Some(320), Some(180))
+    );
+    assert_eq!(
         saved.edit.magnifiers[0].center,
         Some(stagecut::screenplay::Point { x: 110., y: 50. })
     );
@@ -53,12 +58,39 @@ fn external_focus_scales_from_native_window_and_respects_the_cut() {
     let retimed = direct_recording(&full, Some(&trimmed), &guarded).unwrap();
     assert!(retimed.saved_ms > 0.);
     let edit = stagecut::screenplay::load_screenplay(&trimmed).unwrap();
+    assert_eq!(
+        (edit.render.width, edit.render.height),
+        (Some(160), Some(90))
+    );
     for clip in edit.edit.clips.iter().filter(|c| c.speed > 1.) {
         assert!(clip.start_ms >= 4500 || clip.end_ms <= 3000);
     }
     regions["targets"][1]["rect"]["width"] = json!(140);
     std::fs::write(&track, regions.to_string()).unwrap();
     assert!(direct_recording(&path, None, &opts).is_err());
+}
+
+#[test]
+fn pacing_lint_respects_reading_time_and_reports_the_uncovered_tail() {
+    let idle_starts = |data: Value| {
+        let story = compile(data.clone()).unwrap();
+        let sp = serde_json::from_value(data).unwrap();
+        stagecut::qa::lint_screenplay(&story, &sp, None)
+            .issues
+            .into_iter()
+            .filter(|issue| issue.code == "unaccelerated_idle_gap")
+            .map(|issue| issue.at_ms)
+            .collect::<Vec<_>>()
+    };
+    let mut doc = recording(json!([]));
+    assert_eq!(idle_starts(doc.clone()), vec![0]);
+    doc["edit"]["magnifiers"] = json!([{
+        "start_ms":200,"end_ms":5600,"center":{"x":330,"y":280},"zoom":2
+    }]);
+    doc["edit"]["captions"] = json!([{"start_ms":300,"end_ms":1300,"text":"Wind"}]);
+    assert!(idle_starts(doc.clone()).is_empty());
+    doc["edit"]["magnifiers"][0]["end_ms"] = json!(1150);
+    assert_eq!(idle_starts(doc), vec![1300]);
 }
 
 #[test]
@@ -167,6 +199,7 @@ fn capture_report_to_editable_screenplay_supports_dry_run_and_relocation() {
     assert!(direct_recording(&input, Some(&dest), &opts).is_err());
     let sp = stagecut::screenplay::load_screenplay(&dest).unwrap();
     assert_eq!(sp.render.fps, 10);
+    assert_eq!((sp.render.width, sp.render.height), (Some(160), Some(90)));
     assert_eq!(sp.edit.style.cursor_idle_ms, Some(750));
     assert_eq!(sp.edit.spotlights.len(), 2);
     assert!(!std::fs::read_to_string(&dest)
@@ -181,6 +214,19 @@ fn capture_report_to_editable_screenplay_supports_dry_run_and_relocation() {
         .warnings
         .iter()
         .any(|s| s.contains("existing camera")));
+
+    // A second pass can enlarge details without replacing the first pass's shots.
+    let layered = dir.path().join("layered.json");
+    let lenses = DirectorOptions {
+        magnifier: true,
+        zoom: Some(2.2),
+        ..Default::default()
+    };
+    let report = direct_recording(&dest, Some(&layered), &lenses).unwrap();
+    let layered = stagecut::screenplay::load_screenplay(&layered).unwrap();
+    assert_eq!(report.added_magnifiers, 2);
+    assert_eq!(layered.edit.camera, sp.edit.camera);
+    assert_eq!(layered.edit.spotlights, sp.edit.spotlights);
 }
 
 #[test]

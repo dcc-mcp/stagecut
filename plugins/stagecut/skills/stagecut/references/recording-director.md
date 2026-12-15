@@ -36,6 +36,10 @@ The producer's nominal FPS is an output setting. Inspect actual timestamps for
 uneven sampling. A different destination directory may require local absolute
 asset paths. Share a relative project or a slot-only template.
 
+New edits from a video, a capture report or a CUA manifest use the encoded window
+size, rounding odd dimensions up to even pixels. An existing screenplay keeps
+its render settings.
+
 ## Select focus
 
 ~~~sh
@@ -66,7 +70,8 @@ With no usable target, `--visual` samples selected clips at 250 ms intervals.
 It ignores masked cells and filters tiny or widespread changes. Motion, captions
 and popups can still be mistaken for the intended control. The report includes
 `focus_source`, proposed `shots`, the materialized keyframe count and warnings.
-Review the target and crop before delivery. No evidence leaves the view unchanged.
+Review the target and crop before delivery. If StageCut finds no usable target,
+it leaves the camera unchanged and reports a warning.
 
 For repeated renders use `"camera_auto": {"zoom": 1.6}` under `edit` or bake
 the CLI result once. A shot adapts its zoom to fit both drag endpoints. Rapid
@@ -116,6 +121,11 @@ Each source side in a `compare` scene can opt into `"play": true`, a source
 plus elapsed time at normal speed. Both inputs must cover the entire duration.
 Omit `play` for a still. Audio is not mixed from comparison panes. Use matching
 camera, geometry, viewport, color and offsets. Label separate takes as such.
+
+StageCut adds one cover frame before the story. When pairing an unedited input
+with a StageCut render, advance the rendered side by one frame. For example,
+at 24 fps use `at_ms: 0` for the original and `at_ms: 42` for the render.
+If both inputs have the same cover duration, keep their offsets equal.
 
 ~~~sh
 stagecut audit capture.mp4 --region crown=473,110,243,240 --region root=579,468,22,24 --region sky=420,117,65,105 --threshold 18 --start-ms 600 --end-ms 6600 --json
