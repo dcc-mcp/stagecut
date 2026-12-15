@@ -190,21 +190,17 @@ fn targets(
     duration: i64,
 ) -> (Vec<Target>, FocusSource) {
     let mut targets = Vec::new();
-    for (i, event) in events.iter().enumerate() {
+    for event in events {
         let at = (event.at_ms().round() as i64).clamp(0, duration);
         let target = match event {
             MappedPointerEvent::Click { position, .. }
             | MappedPointerEvent::DoubleClick { position, .. } => {
                 Target::new(at, at, *position, *position, crop)
             }
-            MappedPointerEvent::Drag { from, to, .. } => {
-                // Native capture emits a move at the press and a drag at release.
-                let start = match i.checked_sub(1).map(|n| &events[n]) {
-                    Some(MappedPointerEvent::Move {
-                        at_ms, position, ..
-                    }) if position == from => (*at_ms).round() as i64,
-                    _ => at.saturating_sub(200),
-                };
+            MappedPointerEvent::Drag {
+                from, to, press_ms, ..
+            } => {
+                let start = press_ms.map_or_else(|| at.saturating_sub(200), |ms| ms.round() as i64);
                 Target::new(start.clamp(0, at), at, *from, *to, crop)
             }
             MappedPointerEvent::Move { .. } | MappedPointerEvent::Scroll { .. } => None,
@@ -312,6 +308,7 @@ fn frame_targets(
         let reset = home_until.map_or(back <= duration, |until| until - back >= 240);
         let hold = match next {
             Some(n) if !reset => n.start - approach.min((n.start - group.end) * 2 / 3),
+            None if !reset => duration,
             _ => dwell,
         };
         if hold > arrive {
@@ -374,4 +371,31 @@ pub fn keyframes_to_screenplay_camera(
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_shot_reports_the_end_of_the_edit_if_the_return_wont_fit() {
+        let crop = Crop {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 360,
+        };
+        let p = Point { x: 200., y: 120. };
+        let plan = frame_targets(
+            vec![Target::new(1500, 1500, p, p, crop).unwrap()],
+            FocusSource::Pointer,
+            crop,
+            3000,
+            &AutoCameraConfig::default(),
+            500.,
+        );
+        assert_eq!(plan.shots[0].hold_until_ms, 3000);
+        assert_eq!(plan.keyframes.last().unwrap().at_ms, 3000);
+        assert!(plan.keyframes.last().unwrap().zoom > 1.);
+    }
 }

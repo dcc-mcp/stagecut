@@ -74,6 +74,9 @@ pub enum MappedPointerEvent {
     Drag {
         at_ms: f64,
         source_ms: i64,
+        /// First retained instant of the native drag, in story time.
+        #[serde(skip)]
+        press_ms: Option<f64>,
         from: Point,
         to: Point,
         button: Button,
@@ -306,6 +309,19 @@ pub struct SceneReport {
 }
 
 impl CompiledStory {
+    /// The compiled track includes both authored and automatic camera moves.
+    pub(crate) fn camera_moves(&self) -> impl Iterator<Item = (i64, i64)> + '_ {
+        self.camera.windows(2).filter_map(|keys| {
+            let (a, b) = (&keys[0], &keys[1]);
+            (a.center_norm != b.center_norm
+                || a.zoom != b.zoom
+                || a.tilt_x != b.tilt_x
+                || a.tilt_y != b.tilt_y
+                || a.perspective != b.perspective)
+                .then_some((a.at_ms, b.at_ms))
+        })
+    }
+
     /// Compile a screenplay automatically, supporting both single-source `recording + clips`
     /// and multi-scene `edit.scenes` (including terminal/card/image/compare timelines).
     pub fn compile_auto(screenplay: &Screenplay, screenplay_path: &Path) -> Result<Self> {
@@ -602,7 +618,7 @@ impl CompiledStory {
         let mut input_events = Vec::new();
         let mut prev_event_ms: Option<i64> = None;
 
-        for ev in &screenplay.recording.events {
+        for (ev, drag_start) in Event::with_drag_starts(&screenplay.recording.events) {
             let ms = ev.source_ms();
             if ms < 0 || (ms as f64) > src_dur + 1.0 {
                 bail!("recording.events: times must be ordered and inside recording");
@@ -670,6 +686,12 @@ impl CompiledStory {
                         pointer_events.push(MappedPointerEvent::Drag {
                             at_ms,
                             source_ms: ms,
+                            press_ms: drag_start.map(|start| {
+                                let i = clips.partition_point(|c| c.source_end_ms <= start);
+                                let clip = &clips[i.min(clips.len() - 1)];
+                                clip.story_start_ms
+                                    + (start - clip.source_start_ms).max(0) as f64 / clip.speed
+                            }),
                             from: *from,
                             to: *to,
                             button: *button,

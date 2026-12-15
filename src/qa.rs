@@ -153,7 +153,10 @@ pub fn lint_screenplay(
             .collect();
         activity.extend(story.pointer_events.iter().map(|e| (e.at_ms(), e.at_ms())));
         activity.extend(story.input_events.iter().map(|e| (e.start_ms, e.release_ms.unwrap_or(e.start_ms))));
-        activity.extend(story.camera.iter().map(|k| (k.at_ms as f64, k.at_ms as f64)));
+        if !story.reduced_motion {
+            activity.extend(story.camera.iter().map(|k| (k.at_ms as f64, k.at_ms as f64)));
+            activity.extend(story.camera_moves().map(|(a, b)| (a as f64, b as f64)));
+        }
         activity.extend(story.fast_forward.iter().map(|f| (f.from_ms, f.to_ms)));
         activity.push((dur, dur));
         activity.sort_by(|a, b| a.0.total_cmp(&b.0));

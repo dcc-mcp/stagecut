@@ -149,12 +149,26 @@ impl CursorTrack {
                 }
                 MappedPointerEvent::Drag {
                     at_ms,
+                    press_ms,
                     from,
                     to,
                     button,
                     ..
                 } => {
-                    insert_approach_waypoint(&mut waypoints, *at_ms, [from.x, from.y]);
+                    if let Some(press) = press_ms {
+                        if waypoints.last().is_none_or(|last| last.at_ms < *press) {
+                            waypoints.push(Waypoint {
+                                at_ms: *press,
+                                pos: [from.x, from.y],
+                                is_click: false,
+                                is_double_click: false,
+                                is_drag: true,
+                                button: *button,
+                            });
+                        }
+                    } else {
+                        insert_approach_waypoint(&mut waypoints, *at_ms, [from.x, from.y]);
+                    }
                     // If cursor isn't already at `from`, arrive at `from` slightly before drag.
                     if let Some(last) = waypoints.last() {
                         let d = hypot(from.x - last.pos[0], from.y - last.pos[1]);

@@ -11,6 +11,54 @@ use stagecut::scaling::View;
 use stagecut::screenplay::Screenplay;
 
 #[test]
+fn duplicate_redactions_are_rejected_before_editing() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.json");
+    let output = dir.path().join("out.json");
+    std::fs::write(
+        &input,
+        r#"{"version":1,"recording":{"path":"raw.mp4"},"edit":{
+        "redactions":[{"start_ms":0,"end_ms":900,"rect":{"x":1,"y":1,"width":10,"height":10}}],
+        "redactions":[]}}"#,
+    )
+    .unwrap();
+    let err = direct_recording(&input, Some(&output), &DirectorOptions::default()).unwrap_err();
+    assert!(err.to_string().contains("duplicate field"), "{err}");
+    assert!(!output.exists());
+}
+
+#[test]
+fn relocating_an_edit_preserves_the_trimmed_font_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let font = dir.path().join("ui.ttf");
+    std::fs::write(&font, b"asset reference").unwrap();
+    let mut doc = recording(json!([]));
+    doc["edit"]["style"] = json!({"font_path":" ui.ttf "});
+    let sp = serde_json::from_value(doc).unwrap();
+    let relocated = stagecut::template::resolve_project_assets(&sp, dir.path()).unwrap();
+    assert_eq!(
+        Path::new(relocated.edit.style.font_path.as_ref().unwrap()),
+        font
+    );
+}
+
+#[test]
+fn a_removed_press_does_not_attach_a_drag_to_an_earlier_move() {
+    let mut data = recording(json!([
+        {"type":"move","source_ms":100,"position":{"x":100,"y":200}},
+        {"type":"move","source_ms":2300,"position":{"x":100,"y":200}},
+        {"type":"drag","source_ms":5000,"from":{"x":100,"y":200},"to":{"x":420,"y":200}}
+    ]));
+    data["edit"]["clips"] = json!([{"start_ms":0,"end_ms":1200},{"start_ms":3000,"end_ms":6000}]);
+    let story = compile(data).unwrap();
+    let cursor = CursorTrack::build(&story);
+    assert!(cursor.active_drag_at(500., [100., 200.]).is_none());
+    assert!(cursor.active_drag_at(1400., [100., 200.]).is_some());
+    assert_eq!(evaluate_camera(&story.camera, 1200., false).zoom, 2.4);
+    assert_eq!(evaluate_camera(&story.camera, 100., false).zoom, 1.0);
+}
+
+#[test]
 fn external_focus_scales_from_native_window_and_respects_the_cut() {
     if stagecut::ffmpeg_ffi::Ffmpeg::get().is_err() {
         return;
@@ -65,7 +113,21 @@ fn external_focus_scales_from_native_window_and_respects_the_cut() {
     for clip in edit.edit.clips.iter().filter(|c| c.speed > 1.) {
         assert!(clip.start_ms >= 4500 || clip.end_ms <= 3000);
     }
-    regions["targets"][1]["rect"]["width"] = json!(140);
+    let cropped = json!({"version":1,"recording":{"path":"raw.webm"},
+        "edit":{"clips":[{"start_ms":0,"end_ms":6000}],
+          "crop":{"x":50,"y":0,"width":110,"height":90}}});
+    std::fs::write(&path, cropped.to_string()).unwrap();
+    regions["targets"] = json!([{"start_ms":1500,"end_ms":2500,
+        "rect":{"x":50,"y":20,"width":50,"height":38}}]);
+    std::fs::write(&track, regions.to_string()).unwrap();
+    assert!(direct_recording(&path, None, &opts)
+        .unwrap()
+        .shots
+        .is_empty());
+    regions["targets"][0]["rect"]["width"] = json!(51);
+    std::fs::write(&track, regions.to_string()).unwrap();
+    assert_eq!(direct_recording(&path, None, &opts).unwrap().shots.len(), 1);
+    regions["targets"][0]["rect"]["width"] = json!(300);
     std::fs::write(&track, regions.to_string()).unwrap();
     assert!(direct_recording(&path, None, &opts).is_err());
 }
@@ -91,6 +153,12 @@ fn pacing_lint_respects_reading_time_and_reports_the_uncovered_tail() {
     assert!(idle_starts(doc.clone()).is_empty());
     doc["edit"]["magnifiers"][0]["end_ms"] = json!(1150);
     assert_eq!(idle_starts(doc), vec![1300]);
+
+    let mut auto = recording(json!([click(5500, 320, 180)]));
+    auto["edit"]["style"] = json!({"camera_response_ms":5000});
+    assert!(idle_starts(auto.clone()).is_empty());
+    auto["edit"]["style"]["reduced_motion"] = json!(true);
+    assert_eq!(idle_starts(auto), vec![0]);
 }
 
 #[test]
@@ -279,6 +347,48 @@ fn idle_acceleration_preserves_cuts_overlays_masks_and_transitions() {
     assert_eq!(s.pointer_events[0].at_ms(), 2100.);
     assert_eq!(s.story_to_source_ms(2100.), 9000.);
     assert_eq!(report.shots[0].arrive_ms, 2100);
+}
+
+#[test]
+fn idle_trimming_keeps_native_drags_chapter_edges_and_both_blend_windows() {
+    if stagecut::ffmpeg_ffi::Ffmpeg::get().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    static_video(dir.path());
+    let events = serde_json::from_value::<Vec<stagecut::screenplay::Event>>(json!([
+        {"type":"move","source_ms":300,"position":{"x":10,"y":8}},
+        {"type":"shortcut","source_ms":2000,"key":"Shift","modifiers":[]},
+        {"type":"drag","source_ms":11000,"from":{"x":10,"y":8},"to":{"x":120,"y":8}}
+    ]))
+    .unwrap();
+    let clips =
+        stagecut::auto_camera::detect_idle_clips(&dir.path().join("raw.webm"), &events, 2500, 5.)
+            .unwrap();
+    assert!(clips.iter().all(|c| c.speed == 1.));
+
+    let input = dir.path().join("timeline.json");
+    let output = dir.path().join("trimmed.json");
+    let doc = json!({"version":1,"recording":{"path":"raw.webm"},"edit":{
+        "clips":[{"start_ms":0,"end_ms":3000},{"start_ms":3000,"end_ms":9000},
+                 {"start_ms":9000,"end_ms":12000}],
+        "chapters":[{"start_ms":302,"end_ms":303,"title":"Cue"}],
+        "clip_transitions":[{"after_clip":0,"kind":"crossfade","duration_ms":3000},
+                            {"after_clip":1,"kind":"crossfade","duration_ms":3000}]
+    }});
+    std::fs::write(&input, doc.to_string()).unwrap();
+    let opts = DirectorOptions {
+        trim_idle: true,
+        ..Default::default()
+    };
+    let report = direct_recording(&input, Some(&output), &opts).unwrap();
+    assert!(report.saved_ms > 0.);
+    let sp = stagecut::screenplay::load_screenplay(&output).unwrap();
+    let chapter = &sp.edit.chapters[0];
+    assert!(chapter.start_ms < chapter.end_ms);
+    for fast in sp.edit.clips.iter().filter(|c| c.speed > 1.) {
+        assert!(fast.start_ms >= 4500 && fast.end_ms <= 7500);
+    }
 }
 
 fn recording(events: Value) -> Value {

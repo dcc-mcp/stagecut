@@ -449,7 +449,11 @@ impl Compositor {
         // 5b. Compute focal highlight/spotlight rects for automatic top/bottom caption placement.
         let mut focal_rects: Vec<[f32; 4]> = Vec::new();
         if let Some(view) = view {
-            let region = story.output_region;
+            let region = if story.compiled_scenes.is_empty() {
+                story.output_region
+            } else {
+                crate::scaling::Crop { x: 0, y: 0, width: out.width(), height: out.height() }
+            };
             let mut local = view;
             local.left += region.x as f64 * view.step_x;
             local.top += region.y as f64 * view.step_y;

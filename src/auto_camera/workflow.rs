@@ -54,6 +54,11 @@ struct CaptureMeta {
     cursor: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct InputKind {
+    capture: Option<serde::de::IgnoredAny>,
+}
+
 fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -79,9 +84,13 @@ fn read_input(path: &Path, warnings: &mut Vec<&'static str>) -> Result<(Screenpl
         return Ok((new_recording(recording, fps, &info), info));
     }
     let text = fs::read_to_string(path).with_context(|| format!("Read {}", path.display()))?;
-    let value: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
-    if value.get("capture").is_some() {
-        let report: CaptureReport = serde_path_to_error::deserialize(value)?;
+    let text = text.trim_start_matches('\u{feff}');
+    // Decode the original tokens into the selected type. A JSON object map
+    // would silently replace duplicate fields, including privacy masks.
+    let kind: InputKind = serde_json::from_str(text)?;
+    let mut input = serde_json::Deserializer::from_str(text);
+    if kind.capture.is_some() {
+        let report: CaptureReport = serde_path_to_error::deserialize(&mut input)?;
         let capture = report.capture;
         ensure!((1..=MAX_FPS).contains(&capture.fps), "Invalid capture.fps");
         ensure!(
@@ -94,7 +103,7 @@ fn read_input(path: &Path, warnings: &mut Vec<&'static str>) -> Result<(Screenpl
         }
         return Ok((new_recording(report.recording, capture.fps, &info), info));
     }
-    let sp: Screenplay = serde_path_to_error::deserialize(value)?;
+    let sp: Screenplay = serde_path_to_error::deserialize(&mut input)?;
     ensure!(
         sp.edit.scenes.is_empty() && !sp.recording.path.trim().is_empty(),
         "auto-camera requires a recording with edit.clips, a video or a capture report"

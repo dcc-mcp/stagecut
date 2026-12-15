@@ -14,23 +14,14 @@ const SPEED: i64 = 5;
 /// A press, held key or native drag reserves its entire source-time interval.
 fn activity(events: &[Event]) -> Vec<(i64, i64)> {
     let mut spans = Vec::new();
-    for (i, event) in events.iter().enumerate() {
+    for (event, drag_start) in Event::with_drag_starts(events) {
         let at = event.source_ms();
         let (start, end) = match event {
             Event::Shortcut {
                 duration_ms: Some(ms),
                 ..
             } => (at, at.saturating_add(*ms as i64)),
-            Event::Drag { from, .. } => {
-                let start = match i.checked_sub(1).map(|n| &events[n]) {
-                    Some(Event::Move {
-                        source_ms,
-                        position,
-                    }) if position == from => *source_ms,
-                    _ => at.saturating_sub(200),
-                };
-                (start, at)
-            }
+            Event::Drag { .. } => (drag_start.unwrap_or(at.saturating_sub(200)), at),
             _ => (at, at),
         };
         spans.push((start.saturating_sub(400), end.saturating_add(600)));
@@ -221,10 +212,30 @@ pub(super) fn accelerate(
     let mut reader = VideoReader::open(&story.source_path)?;
     let mut spans = activity(&sp.recording.events);
     spans.extend(preserve);
-    for (a, b) in sp.edit.activity_intervals() {
+    for (a, b) in sp
+        .edit
+        .activity_intervals()
+        .into_iter()
+        .chain(story.camera_moves())
+    {
         spans.push((
             story.story_to_source_ms(a as f64).floor() as i64,
             story.story_to_source_ms(b as f64).ceil() as i64,
+        ));
+    }
+    // Protect chapter boundaries without excluding an entire chapter from trimming.
+    for chapter in &sp.edit.chapters {
+        for boundary in [chapter.start_ms, chapter.end_ms] {
+            let at = story.story_to_source_ms(boundary as f64).floor() as i64;
+            spans.push((at.saturating_sub(1), at.saturating_add(1)));
+        }
+    }
+    for transition in &story.clip_transitions {
+        let cut = story.clips[transition.after_clip].story_end_ms;
+        let half = transition.duration_ms as f64 * 0.5;
+        spans.push((
+            story.story_to_source_ms(cut - half).floor() as i64,
+            story.story_to_source_ms(cut + half).ceil() as i64,
         ));
     }
     let spans = merge_spans(spans);

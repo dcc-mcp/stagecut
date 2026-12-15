@@ -70,6 +70,7 @@ pub(super) struct RegionSampler {
     start_ms: i64,
     end_ms: i64,
     previous: Option<RgbaImage>,
+    origin: Option<f64>,
     first: Option<f64>,
     last: f64,
 }
@@ -111,12 +112,14 @@ impl RegionSampler {
             start_ms: range.0,
             end_ms: range.1,
             previous: None,
+            origin: None,
             first: None,
             last: 0.,
         })
     }
 
     pub(super) fn push(&mut self, pts: f64, image: RgbaImage) -> Result<()> {
+        let pts = pts - *self.origin.get_or_insert(pts);
         if self.tracks.is_empty() || pts < self.start_ms as f64 || pts >= self.end_ms as f64 {
             return Ok(());
         }
@@ -185,6 +188,19 @@ impl RegionSampler {
 mod tests {
     use super::*;
     use image::Rgba;
+
+    #[test]
+    fn regional_windows_are_relative_to_the_first_encoded_frame() {
+        let regions = ["tree=0,0,2,2".parse().unwrap()];
+        let mut meter = RegionSampler::new(&regions, 18, (0, 100), 2, 2).unwrap();
+        for pts in [5000., 5050., 5100.] {
+            meter.push(pts, RgbaImage::new(2, 2)).unwrap();
+        }
+        let result = meter.finish().unwrap();
+        assert_eq!(result[0].pairs, 1);
+        assert_eq!(result[0].last_ms, 50.);
+    }
+
     #[test]
     fn temporal_window_threshold_and_background_are_independent() {
         let regions = [

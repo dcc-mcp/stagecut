@@ -194,7 +194,7 @@ impl FrameMap {
         Ok(Some(line.sample))
     }
 
-    fn check(&mut self, index: u64, seg: &Segment, pts: f64) -> Result<()> {
+    fn check(&mut self, index: u64, seg: &Segment, local_index: u64, pts: f64) -> Result<()> {
         let mut sample = self.next()?;
         if let Some(Sample::Pause {
             media_end_ms,
@@ -204,6 +204,7 @@ impl FrameMap {
             ensure!(
                 media_end_ms == seg.start_ms
                     && next_media_sample_index == index
+                    && local_index == 0
                     && pts.abs() <= 0.5
                     && seg.index > 0,
                 "CUA pause does not match a segment boundary"
@@ -280,7 +281,8 @@ pub fn import_showcase(path: &Path, output: Option<&Path>) -> Result<ImportRepor
     let beside = output.is_none() || out_dir.canonicalize().ok().as_deref() == Some(dir);
     for s in &manifest.segments {
         let file = sibling(dir, &s.path, ".mp4")?;
-        ensure!(paths.insert(file.clone()), "Duplicate CUA segment");
+        ensure!(paths.insert(file.canonicalize()?), "Duplicate CUA segment");
+        hashes.push(digest(&file)?);
         let info = inspect_video(&file)?;
         ensure!(
             (info.width, info.height) == (s.width, s.height)
@@ -290,7 +292,7 @@ pub fn import_showcase(path: &Path, output: Option<&Path>) -> Result<ImportRepor
         );
         let mut reader = VideoReader::open(&file)?;
         let mut last = None;
-        for _ in 0..s.frames {
+        for local_index in 0..s.frames {
             let (pts, frame) = reader
                 .next_sequential()?
                 .context("Missing decoded CUA sample")?;
@@ -302,7 +304,7 @@ pub fn import_showcase(path: &Path, output: Option<&Path>) -> Result<ImportRepor
                 "Invalid CUA video sample {index}"
             );
             if let Some(map) = &mut mapping {
-                map.check(index, s, pts)?;
+                map.check(index, s, local_index, pts)?;
             }
             last = Some(pts);
             index += 1;
@@ -312,7 +314,6 @@ pub fn import_showcase(path: &Path, output: Option<&Path>) -> Result<ImportRepor
             "Extra video samples in CUA segment {}",
             s.index
         );
-        hashes.push(digest(&file)?);
         let name = if beside {
             Path::new(file.file_name().unwrap())
         } else {
@@ -364,7 +365,17 @@ pub fn import_showcase(path: &Path, output: Option<&Path>) -> Result<ImportRepor
         edit,
         render: Render::for_recording(manifest.width, manifest.height, manifest.fps),
     };
-    CompiledStory::compile_auto(&sp, output.unwrap_or(path))?;
+    CompiledStory::compile_auto(&sp, output.unwrap_or(&input))?;
+    // Inspectors and decoders open paths independently. Recheck every segment
+    // after compilation so a replacement cannot silently change the receipt.
+    for (segment, expected) in manifest.segments.iter().zip(&hashes) {
+        let file = sibling(dir, &segment.path, ".mp4")?;
+        ensure!(
+            digest(&file)? == *expected,
+            "CUA segment {} changed during import",
+            segment.index
+        );
+    }
     if let Some(dest) = output {
         fs::create_dir_all(out_dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(out_dir)?;
@@ -381,4 +392,37 @@ pub fn import_showcase(path: &Path, output: Option<&Path>) -> Result<ImportRepor
         media_sha256: hashes,
         warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_submillisecond_second_frame_is_not_a_pause_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map.jsonl");
+        let pause = serde_json::json!({"schema":SCHEMA, "kind":"pause",
+            "media_end_ms":500,"next_media_sample_index":6});
+        let frame = serde_json::json!({"schema":SCHEMA,"kind":"frame",
+            "media_sample_index":6,"segment_index":1,"media_start_ms":500,
+            "encoded_width":160,"encoded_height":90});
+        fs::write(&path, format!("{pause}\n{frame}\n")).unwrap();
+        let segment: Segment = serde_json::from_value(serde_json::json!({
+            "index":1,"path":"part.mp4","start_ms":500,"duration_ms":500,
+            "frames":5,"width":160,"height":90,"fps":10,"finalized":true
+        }))
+        .unwrap();
+        let mut map = FrameMap {
+            input: BufReader::new(File::open(path).unwrap()),
+            hash: Sha256::new(),
+            records: 0,
+            buffer: Vec::new(),
+        };
+        assert!(map
+            .check(6, &segment, 1, 0.25)
+            .unwrap_err()
+            .to_string()
+            .contains("pause"));
+    }
 }
