@@ -50,6 +50,7 @@ jobs:
       sha: ${{ steps.resolve.outputs.sha }}
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
+      demo_prefix: stagecut-offline-skills-install-demo
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -329,6 +330,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.source.outputs.tag }}
           SOURCE_SHA: ${{ needs.source.outputs.sha }}
+          DEMO_PREFIX: ${{ needs.source.outputs.demo_prefix }}
         run: |
           set -euo pipefail
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)" = "$SOURCE_SHA"
@@ -338,7 +340,10 @@ jobs:
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
           fi
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber ./*.tar.gz ./*.zip ./SHA256SUMS.txt
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | sort > "$RUNNER_TEMP/uploaded-assets"
+          # On retries the downstream demo job may already have uploaded either asset.
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' |
+            grep -Fvx -e "${DEMO_PREFIX}.mp4" -e "${DEMO_PREFIX}-cover.png" |
+            sort > "$RUNNER_TEMP/uploaded-assets"
           printf '%s\n' *.tar.gz *.zip SHA256SUMS.txt | sort > "$RUNNER_TEMP/expected-assets"
           diff -u "$RUNNER_TEMP/expected-assets" "$RUNNER_TEMP/uploaded-assets"
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft=false
@@ -353,7 +358,7 @@ jobs:
       tag: ${{ needs.source.outputs.tag }}
       video_path: assets/showcase/install-offline-skills.mp4
       cover_path: assets/showcase/install-offline-skills-thumb.png
-      asset_prefix: stagecut-offline-skills-install-demo
+      asset_prefix: ${{ needs.source.outputs.demo_prefix }}
       section_title: Offline Skills Bundle Installation & Feature Demo
       summary: "Includes self-contained `stagecut-skills-bundle-<version>-<platform>.zip` archives with prebuilt `stagecut` CLI + LGPL 2.1 FFmpeg 8.1 runtime for zero-download offline installation."
 
