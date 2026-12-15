@@ -1,0 +1,374 @@
+use std::path::Path;
+
+use serde_json::{json, Value};
+use stagecut::auto_camera::{direct_recording, DirectorOptions};
+use stagecut::compositor::Compositor;
+use stagecut::media::VideoInfo;
+use stagecut::model::CompiledStory;
+use stagecut::motion::evaluate_camera;
+use stagecut::motion::CursorTrack;
+use stagecut::scaling::View;
+use stagecut::screenplay::Screenplay;
+
+#[test]
+fn external_focus_scales_from_native_window_and_respects_the_cut() {
+    if stagecut::ffmpeg_ffi::Ffmpeg::get().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    static_video(dir.path());
+    let path = dir.path().join("take.json");
+    let track = dir.path().join("focus.json");
+    let output = dir.path().join("directed.json");
+    let doc = json!({"version":1,"recording":{"path":"raw.webm"},
+        "edit":{"clips":[{"start_ms":1000,"end_ms":8000,"speed":2}]}});
+    std::fs::write(&path, doc.to_string()).unwrap();
+    let mut regions = json!({"version":1,"dimensions":{"width":320,"height":180},"targets":[
+        {"start_ms":0,"end_ms":800,"rect":{"x":40,"y":10,"width":50,"height":16}},
+        {"start_ms":3000,"end_ms":4500,"rect":{"x":200,"y":90,"width":40,"height":20}}]});
+    std::fs::write(&track, regions.to_string()).unwrap();
+    let opts = DirectorOptions {
+        focus_track: Some(track.clone()),
+        magnifier: true,
+        spotlight: true,
+        ..Default::default()
+    };
+    let plan = direct_recording(&path, Some(&output), &opts).unwrap();
+    assert_eq!(plan.focus_source, stagecut::auto_camera::FocusSource::Track);
+    assert_eq!(plan.shots.len(), 1);
+    assert_eq!(plan.shots[0].arrive_ms, 1000);
+    let saved = stagecut::screenplay::load_screenplay(&output).unwrap();
+    assert_eq!(
+        saved.edit.magnifiers[0].center,
+        Some(stagecut::screenplay::Point { x: 110., y: 50. })
+    );
+    assert!(saved.edit.camera.is_empty() && saved.recording.events.is_empty());
+    let full = dir.path().join("raw.webm");
+    let trimmed = dir.path().join("trimmed.json");
+    let guarded = DirectorOptions {
+        focus_track: Some(track.clone()),
+        trim_idle: true,
+        ..Default::default()
+    };
+    let retimed = direct_recording(&full, Some(&trimmed), &guarded).unwrap();
+    assert!(retimed.saved_ms > 0.);
+    let edit = stagecut::screenplay::load_screenplay(&trimmed).unwrap();
+    for clip in edit.edit.clips.iter().filter(|c| c.speed > 1.) {
+        assert!(clip.start_ms >= 4500 || clip.end_ms <= 3000);
+    }
+    regions["targets"][1]["rect"]["width"] = json!(140);
+    std::fs::write(&track, regions.to_string()).unwrap();
+    assert!(direct_recording(&path, None, &opts).is_err());
+}
+
+#[test]
+fn pointer_fades_without_losing_its_position_or_a_held_drag() {
+    let mut data = recording(json!([
+        {"type":"move","source_ms":500,"position":{"x":120,"y":180}},
+        {"type":"move","source_ms":2600,"position":{"x":360,"y":200}},
+        {"type":"drag","source_ms":4200,"from":{"x":360,"y":200},"to":{"x":760,"y":400}},
+        click(5200,760,400)
+    ]));
+    data["edit"]["style"] = json!({"cursor_idle_ms":400});
+    data["edit"]["camera_auto"] = json!({"enabled":false});
+    let story = compile(data.clone()).unwrap();
+    let track = CursorTrack::build(&story);
+    assert_eq!(track.opacity_at(0.0), 0.0);
+    assert_eq!(track.opacity_at(500.0), 1.0);
+    assert!((track.opacity_at(990.0) - 0.5).abs() < 0.001);
+    assert_eq!(track.opacity_at(1350.0), 0.0);
+    assert_eq!(track.sample_at(1350.0).unwrap().position, [120.0, 180.0]);
+    assert_eq!(track.opacity_at(3400.0), 1.0);
+    assert_eq!(track.sample_at(3400.0).unwrap().position, [560.0, 300.0]);
+    assert_eq!(track.opacity_at(4900.0), 0.0);
+    assert_eq!(track.opacity_at(5200.0), 1.0);
+    let source = image::RgbaImage::from_pixel(1000, 600, image::Rgba([45, 55, 65, 255]));
+    let compositor = Compositor::new(&story);
+    assert_ne!(compositor.compose_frame(&story, &source, 500.0), source);
+    assert_eq!(compositor.compose_frame(&story, &source, 1350.0), source);
+    data["edit"]["style"] = json!({"cursor_idle_ms":199});
+    assert!(compile(data.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("cursor_idle_ms"));
+    data["edit"]["style"] = json!({"cursor_idle_ms":400,"reduced_motion":true});
+    let reduced = CursorTrack::build(&compile(data.clone()).unwrap());
+    assert_eq!(reduced.opacity_at(990.0), 0.0);
+    assert_eq!(reduced.opacity_at(3400.0), 1.0);
+    data["edit"]["style"] = json!({});
+    assert_eq!(
+        CursorTrack::build(&compile(data).unwrap()).opacity_at(1350.0),
+        1.0
+    );
+}
+
+#[test]
+fn clustered_clicks_and_distant_actions_obey_response_and_dwell() {
+    let mut data = recording(json!([
+        click(1200, 180, 180),
+        click(1600, 210, 180),
+        click(5000, 880, 190)
+    ]));
+    data["edit"]["style"] = json!({"camera_response_ms":350});
+    let s = compile(data).unwrap();
+    assert_eq!(
+        s.camera.iter().map(|k| k.at_ms).collect::<Vec<_>>(),
+        vec![0, 850, 1200, 2800, 3300, 4650, 5000, 6000]
+    );
+    assert_eq!(evaluate_camera(&s.camera, 3700.0, false).zoom, 1.0);
+    assert_eq!(evaluate_camera(&s.camera, 5800.0, false).zoom, 2.4);
+}
+
+fn static_video(dir: &Path) {
+    use stagecut::media::{EncodeProfile, WebmEncoder};
+    let mut writer = WebmEncoder::create(
+        &dir.join("raw.webm"),
+        160,
+        90,
+        10,
+        EncodeProfile::Offline,
+        None,
+    )
+    .unwrap();
+    let image = image::RgbaImage::from_pixel(160, 90, image::Rgba([20, 40, 60, 255]));
+    for i in 0..120 {
+        writer.encode_rgba(&image, i).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+#[test]
+fn capture_report_to_editable_screenplay_supports_dry_run_and_relocation() {
+    if stagecut::ffmpeg_ffi::Ffmpeg::get().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    static_video(dir.path());
+    let input = dir.path().join("raw.json");
+    let dest = dir.path().join("elsewhere").join("demo.json");
+    let raw = json!({
+        "capture":{"fps":10,"backend":"test","source":{"name":"private window title"}},
+        "recording":{"path":"raw.webm","dimensions":{"width":160,"height":90},
+            "events":[click(900,35,40),click(5000,112,42)]}
+    });
+    std::fs::write(&input, raw.to_string()).unwrap();
+    let opts = DirectorOptions {
+        spotlight: true,
+        zoom: Some(2.),
+        cursor_idle_ms: Some(750),
+        ..Default::default()
+    };
+    let preview = direct_recording(&input, None, &opts).unwrap();
+    assert!(preview.output.is_none() && !dest.exists());
+    let report = direct_recording(&input, Some(&dest), &opts).unwrap();
+    assert_eq!(report.shots.len(), 2);
+    assert_eq!(report.added_spotlights, 2);
+    assert_eq!(report.keyframes, preview.keyframes);
+    assert!(direct_recording(&input, Some(&dest), &opts).is_err());
+    let sp = stagecut::screenplay::load_screenplay(&dest).unwrap();
+    assert_eq!(sp.render.fps, 10);
+    assert_eq!(sp.edit.style.cursor_idle_ms, Some(750));
+    assert_eq!(sp.edit.spotlights.len(), 2);
+    assert!(!std::fs::read_to_string(&dest)
+        .unwrap()
+        .contains("private window title"));
+    let s = CompiledStory::compile_auto(&sp, &dest).unwrap();
+    assert_eq!(s.camera.len(), report.keyframes);
+    assert_eq!(s.story_frames, 120);
+    let result = direct_recording(&dest, None, &opts).unwrap();
+    assert_eq!(result.added_spotlights, 0);
+    assert!(result
+        .warnings
+        .iter()
+        .any(|s| s.contains("existing camera")));
+}
+
+#[test]
+fn idle_acceleration_preserves_cuts_overlays_masks_and_transitions() {
+    if stagecut::ffmpeg_ffi::Ffmpeg::get().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    static_video(dir.path());
+    let input = dir.path().join("source.json");
+    let output = dir.path().join("edit.json");
+    let doc = json!({
+    "version":1,
+    "recording":{"path":"raw.webm","events":[click(400,40,30),click(9000,100,40)]},
+    "edit":{
+        "clips":[{"start_ms":1000,"end_ms":7000},{"start_ms":8000,"end_ms":11000,"speed":2}],
+        "clip_transitions":[{"after_clip":0,"kind":"crossfade","duration_ms":150}],
+        "cover":{"at_ms":6500},
+        "captions":[{"start_ms":6000,"end_ms":7200,"text":"Read this"}],
+        "chapters":[{"start_ms":0,"end_ms":6000,"title":"Open"},{"start_ms":6000,"end_ms":7500,"title":"Finish"}],
+        "redactions":[{"start_ms":302,"end_ms":303,"rect":{"x":12,"y":6,"width":58,"height":24}},
+            {"start_ms":0,"end_ms":7500,"rect":{"x":0,"y":0,"width":10,"height":10}}]
+    }});
+    std::fs::write(&input, doc.to_string()).unwrap();
+    let report = direct_recording(
+        &input,
+        Some(&output),
+        &DirectorOptions {
+            trim_idle: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.saved_ms, 4400.0);
+    let sp = stagecut::screenplay::load_screenplay(&output).unwrap();
+    assert_eq!(sp.edit.clips.len(), 4);
+    assert_eq!(sp.edit.clips[0].start_ms, 1000);
+    assert_eq!(sp.edit.clips[2].end_ms, 7000);
+    assert_eq!(sp.edit.clips[3].start_ms, 8000);
+    assert_eq!(sp.edit.clips[3].speed, 2.);
+    assert_eq!(sp.edit.clip_transitions[0].after_clip, 2);
+    assert_eq!(sp.edit.redactions[0].start_ms, 260);
+    assert_eq!(sp.edit.redactions[0].end_ms, 261);
+    assert_eq!(sp.edit.redactions[1].end_ms, 3100);
+    assert_eq!(sp.edit.chapters[1].start_ms, 1600);
+    assert_eq!(sp.edit.captions[0].start_ms, 1600);
+    assert_eq!(sp.edit.cover.at_ms, 2100);
+    let s = CompiledStory::compile_auto(&sp, &output).unwrap();
+    assert_eq!(s.pointer_events.len(), 1);
+    assert_eq!(s.pointer_events[0].at_ms(), 2100.);
+    assert_eq!(s.story_to_source_ms(2100.), 9000.);
+    assert_eq!(report.shots[0].arrive_ms, 2100);
+}
+
+fn recording(events: Value) -> Value {
+    json!({
+        "version":1,
+        "recording":{"path":"fixture.mp4","events":events},
+        "edit":{"clips":[{"start_ms":0,"end_ms":6000}],"camera_auto":{"zoom":2.4}},
+        "render":{"width":1000,"height":600}
+    })
+}
+
+fn compile(data: Value) -> anyhow::Result<CompiledStory> {
+    let sp: Screenplay = serde_json::from_value(data)?;
+    CompiledStory::compile(
+        &sp,
+        Path::new("test.json"),
+        &VideoInfo {
+            width: 1000,
+            height: 600,
+            duration_ms: 6000.0,
+            fps: 30.0,
+            audio_streams: 0,
+            codec: "h264".into(),
+            pixel_format: "yuv420p".into(),
+        },
+    )
+}
+
+fn click(ms: i64, x: u32, y: u32) -> Value {
+    json!({"type":"click","source_ms":ms,"position":{"x":x,"y":y}})
+}
+
+fn assert_visible(story: &CompiledStory, ms: f64, x: f64, y: f64) {
+    let cam = evaluate_camera(&story.camera, ms, false);
+    let view = View::from_camera(story.crop, cam, 1000, 600);
+    let [px, py] = view.map_point(x, y);
+    assert!(
+        (-0.01..=1000.01).contains(&px) && (-0.01..=600.01).contains(&py),
+        "({x},{y}) at {ms}ms projected to ({px},{py}) in {cam:?}"
+    );
+}
+
+#[test]
+fn pan_arrives_on_the_second_click_without_an_intermediate_reset() {
+    let s = compile(recording(json!([
+        click(1000, 110, 130),
+        click(1780, 880, 490)
+    ])))
+    .unwrap();
+    assert_visible(&s, 1000.0, 110.0, 130.0);
+    assert_visible(&s, 1780.0, 880.0, 490.0);
+    for ms in (1000..=1780).step_by(10) {
+        assert!(evaluate_camera(&s.camera, ms as f64, false).zoom > 2.3);
+    }
+    assert_eq!(s.camera.first().unwrap().at_ms, 0);
+    assert_eq!(s.camera.last().unwrap().zoom, 1.0);
+    assert!(s.camera.windows(2).all(|p| p[0].at_ms < p[1].at_ms));
+}
+
+#[test]
+fn rapid_far_apart_actions_share_a_wider_shot() {
+    let s = compile(recording(json!([
+        click(1000, 170, 200),
+        click(1090, 840, 460)
+    ])))
+    .unwrap();
+    for ms in [1000.0, 1045.0, 1090.0] {
+        assert_visible(&s, ms, 170.0, 200.0);
+        assert_visible(&s, ms, 840.0, 460.0);
+    }
+}
+
+#[test]
+fn a_long_drag_is_framed_from_the_recorded_press_to_release() {
+    let s = compile(recording(json!([
+        {"type":"move","source_ms":800,"position":{"x":200,"y":210}},
+        {"type":"drag","source_ms":2200,"from":{"x":200,"y":210},"to":{"x":810,"y":460}}
+    ])))
+    .unwrap();
+    for ms in [800.0, 1400.0, 2200.0] {
+        assert!(evaluate_camera(&s.camera, ms, false).zoom > 1.1);
+        assert_visible(&s, ms, 200.0, 210.0);
+        assert_visible(&s, ms, 810.0, 460.0);
+    }
+}
+
+#[test]
+fn crop_excludes_outside_clicks_and_move_only_input() {
+    let mut data = recording(json!([click(350,40,120),
+         {"type":"move","source_ms":800,"position":{"x":500,"y":310}}]));
+    data["edit"]["crop"] = json!({"x":200,"y":120,"width":600,"height":360});
+    let s = compile(data).unwrap();
+    assert_eq!(s.camera.len(), 1);
+    assert_eq!(s.camera[0].zoom, 1.0);
+}
+
+#[test]
+fn authored_highlights_can_frame_a_recording_without_telemetry() {
+    let mut data = recording(json!([]));
+    data["edit"]["highlights"] = json!([{"start_ms":980,"end_ms":2400,
+        "rect":{"x":120,"y":210,"width":550,"height":200}}]);
+    let s = compile(data).unwrap();
+    for ms in [980.0, 1800.0, 2400.0] {
+        assert!(evaluate_camera(&s.camera, ms, false).zoom > 1.1);
+        assert_visible(&s, ms, 120.0, 210.0);
+        assert_visible(&s, ms, 670.0, 410.0);
+    }
+}
+
+#[test]
+fn timing_is_mapped_to_edited_story_and_fractional_end_never_rounds_up() {
+    let mut data = recording(json!([click(200, 40, 50), click(5000, 830, 500)]));
+    data["edit"]["clips"] = json!([{"start_ms":1000,"end_ms":6000,"speed":3.0}]);
+    data["edit"]["camera_auto"]["dwell_ms"] = json!(200);
+    let s = compile(data).unwrap();
+    assert_eq!(s.pointer_events.len(), 1);
+    assert_visible(&s, 4000.0 / 3.0, 830.0, 500.0);
+    assert!(s.camera.last().unwrap().at_ms as f64 <= s.story_duration_ms);
+}
+
+#[test]
+fn auto_camera_validates_contract_and_honors_manual_overrides() {
+    for (key, bad) in [
+        ("zoom", 0),
+        ("cluster_ms", -1),
+        ("dwell_ms", 0),
+        ("return_ms", 7000),
+        ("deadzone_px", 0),
+    ] {
+        let mut data = recording(json!([click(500, 420, 140)]));
+        data["edit"]["camera_auto"][key] = json!(bad);
+        assert!(compile(data).unwrap_err().to_string().contains(key));
+    }
+    let mut data = recording(json!([click(500, 420, 140)]));
+    data["edit"]["camera"] = json!([{"at_ms":0,"center":{"x":480,"y":320},"zoom":1.25}]);
+    let s = compile(data).unwrap();
+    assert_eq!(s.camera.len(), 1);
+    assert_eq!(s.camera[0].zoom, 1.25);
+}

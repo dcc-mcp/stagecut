@@ -168,7 +168,8 @@ pub fn lint_screenplay(
     }
 
     // 4b. Static single-source camera check (no zoom, pan, or tilt over >= 5s walkthrough)
-    if story.compiled_scenes.is_empty() && dur >= 5000.0 {
+    if story.compiled_scenes.is_empty() && dur >= 5000.0
+        && story.magnifiers.is_empty() && !story.reduced_motion {
         let first_center = story.camera.first().map(|k| k.center_norm);
         let has_camera_motion = story.camera.iter().any(|k| {
             k.zoom > 1.02
@@ -225,13 +226,13 @@ pub fn lint_screenplay(
         }
 
         // 4d. Warn when single-source-only overlays are attached to a multi-scene screenplay
-        if !screenplay.edit.camera.is_empty() {
+        if !screenplay.edit.camera.is_empty() || screenplay.edit.camera_auto.is_some_and(|c| c.enabled) {
             issues.push(LintIssue {
                 code: "multi_scene_ignored_overlay",
                 severity: LintSeverity::Warning,
                 at_ms: 0,
-                message: "Multi-scene timelines ignore edit.camera".into(),
-                fix: "Use per-scene ken_burns or a single recording with camera keyframes".into(),
+                message: "Multi-scene timelines ignore edit.camera and edit.camera_auto".into(),
+                fix: "Use camera keyframes on each clip scene, ken_burns or a single recording".into(),
             });
         }
 
@@ -296,9 +297,27 @@ pub fn lint_screenplay(
             texts_to_scan.push((hl.start_ms, l.clone()));
         }
     }
-    for tc in &screenplay.edit.cards {
-        if let CardSpec::CodeCard { code, .. } | CardSpec::DiffCard { diff: code, .. } = &tc.card {
-            texts_to_scan.push((tc.start_ms, code.clone()));
+    let timed = story.cards.iter().map(|tc| (tc.start_ms, &tc.card));
+    let standalone = story.compiled_scenes.iter().filter_map(|scene| {
+        if let crate::model::CompiledSceneKind::Card { card } = &scene.kind {
+            Some((scene.story_start_ms.round() as i64, card))
+        } else {
+            None
+        }
+    });
+    for (at, card) in timed.chain(standalone) {
+        match card {
+            CardSpec::CodeCard { code, .. } | CardSpec::DiffCard { diff: code, .. } => {
+                texts_to_scan.push((at, code.clone()));
+            }
+            CardSpec::Readout { title, rows, .. } => {
+                texts_to_scan.push((at, title.clone()));
+                for row in rows {
+                    texts_to_scan.push((at, row.label.clone()));
+                    texts_to_scan.push((at, row.value.clone()));
+                }
+            }
+            _ => {}
         }
     }
     for sc in &screenplay.edit.scenes {
@@ -369,6 +388,15 @@ pub fn lint_screenplay(
 }
 
 fn detect_sensitive_text(text: &str) -> Option<&'static str> {
+    if text.split_whitespace().any(|word| {
+        word.split_once('@').is_some_and(|(local, host)| {
+            !local.is_empty() && host.split_once('.').is_some_and(|(domain, suffix)| {
+                !domain.is_empty() && suffix.chars().take_while(char::is_ascii_alphabetic).count() >= 2
+            })
+        })
+    }) {
+        return Some("an email address");
+    }
     if text.contains("ghp_") || text.contains("gho_") || text.contains("github_pat_") {
         return Some("a GitHub token");
     }

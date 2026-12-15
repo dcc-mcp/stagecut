@@ -27,6 +27,7 @@ stagecut render trial.json -o trial.mp4
 ~~~
 
 - **Edit** with 21 transitions, numbered callouts, live insets, spotlights, protected gray masks, and timed RGB 3D LUTs with a comparison wipe. Scene overlays use output pixels. Source-driven camera moves and tracked controls use recording pixels.
+- **Direct recordings** with [automatic framing, detail lenses and synchronized comparisons](plugins/stagecut/skills/stagecut/references/recording-director.md). Use a StageCut capture report, verified DCC-CUA segments, an external track or optional local visual analysis. Inspect the proposed shots before writing the edit.
 - **Edit by transcript** with the [optional SRT helper](plugins/stagecut/skills/stagecut/scripts/rough_cut.py). Review filler candidates, omit explicit cue numbers, retime captions and plan preview ranges without installing a speech model.
 - **Reuse** a local template or inspect one at a direct HTTPS URL. Supply a trusted SHA-256 and explicit file bindings to save a remote template as a screenplay. Templates cannot run scripts.
 - **Deliver** platform-specific cuts. The live option produces settings for an external encoder. The optional file helper measures loudness and true peak after AAC encoding. It does not upload.
@@ -156,6 +157,22 @@ stagecut template instantiate tpl_styleframe_dcc_reveal -o ./reveal.otiod \
   - Dynamically loads FFmpeg 8.1 shared libraries at runtime with 64-bit compile guards and runtime ABI major-version checks (`avutil 60`, `avcodec 62`, `avformat 62`, `avfilter 11`, `swscale 9`).
 
 ## Frame a recording and direct attention
+
+For a recorded walkthrough, preview the camera plan and bake it to a fresh screenplay.
+The adjacent StageCut JSON report preserves genuine pointer events. Use the MP4
+with `--visual` for a recording without telemetry. Use `--magnifier` to enlarge
+controls in place and keep the viewport visible.
+
+~~~sh
+stagecut auto-camera recording.json --dry-run --json
+stagecut auto-camera recording.json --spotlight --cursor-idle-ms 850 -o directed.json
+stagecut auto-camera examples/desktop.json --visual --dry-run --json
+stagecut import-cua take/showcase.manifest.json -o take/base.json --json
+stagecut template templates/wind-comparison.json --json
+~~~
+
+See the [SpeedTree to Unreal walkthrough](examples/wind-study/README.md) for
+per-clip framing, verified parameter labels and a matched two-video motion test.
 
 [Try the seven-second example](examples/desktop.json) with the bundled Maya footage.
 It starts with a desktop frame, spotlights the character with an ellipse,

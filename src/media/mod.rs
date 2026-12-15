@@ -46,6 +46,16 @@ use crate::transitions::{blend_transition, compose_compare, reframe_to_canvas};
 
 pub const MAX_RENDER_BYTES: u64 = 100 * 1024 * 1024;
 
+/// File types routed directly to the local decoder by review and auto-camera.
+pub fn is_video_path(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "mp4" | "webm" | "mov" | "mkv" | "m4v" | "avi"
+        )
+    })
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VideoInfo {
     pub width: u32,
@@ -1979,6 +1989,8 @@ fn render_single_scene_canvas(
             source_path,
             source_start_ms,
             source_end_ms,
+            crop,
+            camera,
             speed,
             speed_ramp,
             fit_mode,
@@ -1997,10 +2009,22 @@ fn render_single_scene_canvas(
                 scene_dur,
             );
             let src = ctx.inputs.video_frame_at(source_path, src_ms)?;
+            let patch = crop.map(|r| image::imageops::crop_imm(src, r.x, r.y, r.width, r.height).to_image());
+            let src = patch.as_ref().unwrap_or(src);
+            // Reuse the same camera easing as single recordings. Feed the evaluated
+            // pose into the existing fit pass to avoid resampling the source twice.
+            let pose = (!camera.is_empty()).then(|| {
+                let state = crate::motion::evaluate_camera(camera, local_ms, story.reduced_motion);
+                KenBurnsSpec::Custom {
+                    start_center: state.center_norm, end_center: state.center_norm,
+                    start_zoom: state.zoom, end_zoom: state.zoom,
+                }
+            });
+            let motion = pose.as_ref().or(ken_burns.as_ref());
             let mut canvas = if let Some(bg) = story.backdrop.as_ref() {
-                SceneRenderContext::frame_in_backdrop(&mut ctx.prepared_backdrops, bg, src, w, h, *fit_mode, ken_burns.as_ref(), progress)
+                SceneRenderContext::frame_in_backdrop(&mut ctx.prepared_backdrops, bg, src, w, h, *fit_mode, motion, progress)
             } else {
-                reframe_to_canvas(src, w, h, *fit_mode, ken_burns.as_ref(), progress)
+                reframe_to_canvas(src, w, h, *fit_mode, motion, progress)
             };
             if let Some(grade) = color.as_ref().or(story.color.as_ref()) {
                 let seed = ((scene.story_start_ms + local_ms) * story.fps as f64 / 1000.0).round() as u64;
@@ -2104,6 +2128,9 @@ fn render_single_scene_canvas(
             mode,
             sweep_ms,
         } => {
+            // Fit once at the actual pane size. A portrait tree crop can use
+            // the full height of a landscape split without double letterboxing.
+            let w = if *mode == crate::screenplay::CompareMode::SideBySide { w / 2 } else { w };
             let render_side = |side: &CompiledCompareSide, ctx: &mut SceneRenderContext| -> Result<(RgbaImage, String)> {
                 match side {
                     CompiledCompareSide::Image { path, label } => {
@@ -2113,11 +2140,17 @@ fn render_single_scene_canvas(
                     CompiledCompareSide::Source {
                         source_path,
                         at_ms,
+                        play,
+                        crop,
+                        fit_mode,
                         label,
                         backdrop,
                         color,
                     } => {
-                        let raw = ctx.inputs.video_frame_at(source_path, *at_ms as f64)?;
+                        let elapsed = if *play { local_ms.min((scene_dur - 0.01).max(0.0)) } else { 0.0 };
+                        let raw = ctx.inputs.video_frame_at(source_path, *at_ms as f64 + elapsed)?;
+                        let patch = crop.map(|r| image::imageops::crop_imm(raw, r.x, r.y, r.width, r.height).to_image());
+                        let raw = patch.as_ref().unwrap_or(raw);
                         let mut framed = if let Some(bg) = backdrop {
                             let region = crate::scaling::fitted_region(
                                 crate::scaling::Crop { x: 0, y: 0, width: raw.width(), height: raw.height() },
@@ -2130,11 +2163,11 @@ fn render_single_scene_canvas(
                                 width: region.width,
                                 height: region.height,
                             };
-                            let fitted = reframe_to_canvas(raw, region.width, region.height, FitMode::Contain, None, 0.0);
+                            let fitted = reframe_to_canvas(raw, region.width, region.height, *fit_mode, None, 0.0);
                             let prepared = bg.prepare(region);
                             bg.composite(prepared.as_ref(), region, fitted)
                         } else {
-                            reframe_to_canvas(raw, w, h, FitMode::Contain, None, 0.0)
+                            reframe_to_canvas(raw, w, h, *fit_mode, None, 0.0)
                         };
                         if let Some(grade) = color {
                             crate::effects::color::apply_color_grade(&mut framed, grade, 1);

@@ -79,12 +79,17 @@ LUTs apply to the composed RGB canvas before graphics. Use RGB .cube files with 
 The optional standard-library helper accepts a source-aligned SRT and an existing video.
 It reports standalone filler candidates in English and Chinese. Inspect those cue numbers
 before omitting anything. This removes exact cue spans including source audio and retimes
-all retained captions. It preserves gaps. Never feed the helper story captions already
+all retained captions. It preserves gaps by default. Use `--min-gap-ms 1200 --keep-gap-ms 300`
+to cut the middle of gaps of at least 1.2 seconds, retaining 150 ms on either side.
+The helper checks subtitle times only. Review source cuts with `--dry-run` because
+uncaptioned material may still contain speech or an important action. Intro and tail
+are preserved. Never feed the helper story captions already
 shifted for a thumbnail. Supply a transcript from an existing editor or local ASR tool.
 No speech model or hosted service is installed.
 
 ~~~sh
 python scripts/rough_cut.py transcript source.mp4 source.srt -o first.json
+python scripts/rough_cut.py transcript source.mp4 source.srt --min-gap-ms 1200 --keep-gap-ms 300 --dry-run
 python scripts/rough_cut.py transcript source.mp4 source.srt --omit 3 8 -o revised.json
 python scripts/rough_cut.py slices revised.json --seconds 10
 stagecut render revised.json --start-ms 0 --end-ms 10000 -o review.mp4

@@ -7,7 +7,7 @@ use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
 
-use crate::effects::{apply_masks, Mask, SpotlightPass};
+use crate::effects::{apply_masks, Lens, Mask, SpotlightPass};
 use crate::fonts::FontChain;
 use crate::graphics::Graphics;
 use crate::model::{CompiledStory, FastForwardInterval};
@@ -45,6 +45,7 @@ const CURSOR_DART: &[(f32, f32)] = &[
 pub(crate) struct CachedBase {
     view: View,
     focus: SpotlightPass,
+    lens: Option<Lens>,
     pixels: RgbaImage,
 }
 
@@ -115,6 +116,10 @@ impl Compositor {
             .then(|| out.clone());
         SpotlightPass::at(out.dimensions(), view, &story.spotlights, &self.cursor_track,
             story_ms, story.reduced_motion).apply(&mut out);
+        if let Some(lens) = Lens::at(out.dimensions(), view, &story.magnifiers,
+            &self.cursor_track, story_ms, story.reduced_motion) {
+            lens.apply(&mut out, story.accent_rgb);
+        }
         graphics.draw(&mut out, story_ms)?;
         Ok(self.compose_annotations(out, view, inset.as_ref(), story, story_ms))
     }
@@ -134,6 +139,10 @@ impl Compositor {
             &self.cursor_track, story_ms, story.reduced_motion,
         );
         let mapped = view.positioned_in(region);
+        let lens = Lens::at(
+            (region.width, region.height), view, &story.magnifiers,
+            &self.cursor_track, story_ms, story.reduced_motion,
+        );
         let mut source = Cow::Borrowed(source_frame);
         let masks = active_masks(story, story_ms);
         let has_tilt = pose.tilt_x.abs() >= 0.05 || pose.tilt_y.abs() >= 0.05;
@@ -155,7 +164,7 @@ impl Compositor {
             cache
         };
         if let Some(hit) = cache.as_deref().and_then(Option::as_ref) {
-            if hit.view == view && hit.focus == focus {
+            if hit.view == view && hit.focus == focus && hit.lens == lens {
                 return (hit.pixels.clone(), mapped, source);
             }
         }
@@ -179,6 +188,9 @@ impl Compositor {
             crate::effects::stylize::apply_stylize(&mut content, stylize);
         }
         focus.apply(&mut content);
+        if let Some(active) = lens {
+            active.apply(&mut content, story.accent_rgb);
+        }
         let pixels = self.frame_content_tilted(
             story,
             content,
@@ -187,7 +199,7 @@ impl Compositor {
             pose.perspective,
         );
         if let Some(slot) = cache {
-            *slot = Some(CachedBase { view, focus, pixels: pixels.clone() });
+            *slot = Some(CachedBase { view, focus, lens, pixels: pixels.clone() });
         }
         (pixels, mapped, source)
     }
@@ -300,7 +312,8 @@ impl Compositor {
         for ripple in self.cursor_track.click_ripples_at(story_ms) {
             draw_click_ripple(&mut out, view, ripple, story.accent_rgb, scale_ui);
         }
-        if let Some(sample) = cursor_sample {
+        let opacity = self.cursor_track.opacity_at(story_ms);
+        if let Some(sample) = cursor_sample.filter(|_| opacity > 0.0) {
             let [cx, cy] = view.map_point(sample.position[0], sample.position[1]);
             let bounce = self.cursor_track.click_scale_at(story_ms);
             let hand = story.cursor_style == CursorStyle::Hand ||
@@ -332,13 +345,13 @@ impl Compositor {
                             scale,
                             story.accent_rgb,
                             false,
-                            alpha_mul,
+                            alpha_mul * opacity,
                         );
                     }
                 }
             }
 
-            draw_cursor(
+            draw_cursor_alpha(
                 &mut out,
                 sprite,
                 hotspot,
@@ -348,6 +361,7 @@ impl Compositor {
                 scale,
                 story.accent_rgb,
                 !story.reduced_motion,
+                opacity,
             );
         }
 
@@ -435,6 +449,15 @@ impl Compositor {
         // 5b. Compute focal highlight/spotlight rects for automatic top/bottom caption placement.
         let mut focal_rects: Vec<[f32; 4]> = Vec::new();
         if let Some(view) = view {
+            let region = story.output_region;
+            let mut local = view;
+            local.left += region.x as f64 * view.step_x;
+            local.top += region.y as f64 * view.step_y;
+            if let Some(lens) = Lens::at((region.width, region.height), local, &story.magnifiers,
+                &self.cursor_track, story_ms, story.reduced_motion) {
+                let [x, y, w, h] = lens.bounds();
+                focal_rects.push([x + region.x as f32, y + region.y as f32, w, h]);
+            }
             let cursor_sample = self.cursor_track.sample_at(story_ms);
             for spot in &story.spotlights {
                 if is_interval_active(story_ms, spot.start_ms, spot.end_ms) {
@@ -2445,32 +2468,6 @@ fn cursor_pixels(pm: &Pixmap) -> RgbaImage {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_cursor(
-    img: &mut RgbaImage,
-    sprite: &RgbaImage,
-    tip: [f64; 2],
-    cx: f64,
-    cy: f64,
-    rotation_deg: f64,
-    scale: f64,
-    accent: [u8; 3],
-    with_glow: bool,
-) {
-    draw_cursor_alpha(
-        img,
-        sprite,
-        tip,
-        cx,
-        cy,
-        rotation_deg,
-        scale,
-        accent,
-        with_glow,
-        1.0,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
 fn draw_cursor_alpha(
     img: &mut RgbaImage,
     sprite: &RgbaImage,
@@ -2505,7 +2502,7 @@ fn draw_cursor_alpha(
                 let d = ((px as f64 - gcx).powi(2) + (py as f64 - gcy).powi(2)).sqrt();
                 if d < glow_r {
                     let norm = d / glow_r;
-                    let a = 0.48 * (-norm * norm * 3.2).exp() * (1.0 - norm);
+                    let a = 0.48 * (-norm * norm * 3.2).exp() * (1.0 - norm) * alpha_mul;
                     blend_pixel(img, px as u32, py as u32, accent[0], accent[1], accent[2], a);
                 }
             }
@@ -2564,7 +2561,7 @@ fn draw_cursor_alpha(
     }
 }
 
-fn sample_bilinear(img: &RgbaImage, u: f64, v: f64) -> [f64; 4] {
+pub(crate) fn sample_bilinear(img: &RgbaImage, u: f64, v: f64) -> [f64; 4] {
     let x0 = u.floor() as u32;
     let y0 = v.floor() as u32;
     let x1 = (x0 + 1).min(img.width() - 1);

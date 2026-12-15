@@ -23,8 +23,16 @@ A recording uses source-space coordinates. Multi-scene overlays use the output c
 
 - [Remotion agents](https://www.remotion.dev/docs/agents/) and [HyperFrames](https://hyperframes.heygen.com/) also offer coding-agent workflows. StageCut specializes in capture evidence, shot timing and DCC annotations. An arbitrary web composition can exceed its fixed effect vocabulary.
 - [Remotion Lambda](https://www.remotion.dev/docs/lambda/) distributes rendering across workers. StageCut can produce a preview plan but has no distributed queue, remote cache or frame-accurate distributed audio assembly.
-- [Descript](https://www.descript.com/features) offers transcript editing and Studio Sound. The SRT adapter requires timed input and human-selected omissions. Word-level alignment, speech enhancement and speaker separation would require a separate provider.
-- [Screen Studio](https://screen.studio/) combines recording, automatic framing and sound polish. StageCut has scripted camera controls and a review workflow. It has no comparable direct-manipulation timeline interface.
+- [Descript shortens word gaps](https://help.descript.com/hc/en-us/articles/10164807277453-Adjusting-word-gaps-in-bulk). StageCut can preview explicit omissions and shorten internal gaps in an existing SRT. Subtitle gaps provide no guarantee of silence. Word alignment and speaker separation remain external.
+- [Screen Studio zooms](https://screen.studio/guide/adding-editing-zooms) and [cursor controls](https://screen.studio/guide/cursor) informed the recording workflow. StageCut now plans crop-aware gestures, visual estimates and idle pointer fades. It exposes editable JSON rather than a direct-manipulation timeline.
+
+## Recording direction and verification
+
+The [recording guide](../plugins/stagecut/skills/stagecut/references/recording-director.md) covers the CLI contract. Capture import stays offline. The importer checks decoded segment times against the frame map and reports video digests. An event log is needed to prove an operation completed. Neither a valid hash nor motion alone proves a particular action.
+
+Pointer events, timed highlights, optional pixel-change analysis and source-time focus files feed one shot planner. External trackers can provide rectangles without fabricating cursor gestures. Renderers consume normal keyframes and masked lens patches. Each clip camera runs on a local scene clock. A comparison can play both sides at 1× with independently fitted crops. OTIO metadata retains clip framing, compare-only media paths and canvas magnifiers.
+
+For custom graphics, [Remotion PNG sequences](https://www.remotion.dev/docs/renderer/render-frames) and [HyperFrames exports](https://hyperframes.heygen.com/tools/ai-motion-graphics) can feed the existing local image sequence or clip boundary. StageCut does not install either renderer. Use the screenplay source kind `sequence` for numbered PNGs.
 
 The next integration priority is a local, opt-in speech adapter emitting timed cues with source ranges. Keep inference on the provider side, with explicit consent before sending media to a service. A second priority is content-addressed render jobs with deterministic asset manifests. Reuse the compiler's frame ranges and verify audio seams before enabling distributed assembly.
 

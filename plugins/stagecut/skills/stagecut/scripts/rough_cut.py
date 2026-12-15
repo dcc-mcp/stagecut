@@ -41,40 +41,73 @@ def cues(raw):
     return result
 
 
-def rough_cut(entries, skip, media, audio):
-    """Trim only explicitly selected cue spans. Retain pauses, intro and tail."""
+def planned_cuts(entries, skip, min_gap_ms=None, keep_gap_ms=300):
+    """List exact half-open source cuts. Omitted cues never count as pauses."""
+    if not entries:
+        raise ValueError("A transcript needs at least one cue")
     if not skip <= set(range(1, len(entries) + 1)):
         raise ValueError("Unknown cue number")
-    if entries[-1][1] > media["duration_ms"] + 1:
-        raise ValueError("Subtitle extends beyond the source")
     if len(skip) == len(entries):
         raise ValueError("Select at least one cue to retain")
+    if min_gap_ms is not None and not 0 <= keep_gap_ms < min_gap_ms:
+        raise ValueError("Expected 0 <= keep-gap-ms < min-gap-ms")
+    cuts = []
+    for index, (start, end, _) in enumerate(entries, 1):
+        if index > 1 and min_gap_ms is not None:
+            previous = entries[index - 2][1]
+            if start - previous >= min_gap_ms:
+                # Retain rest on both sides so the cut stays away from syllables.
+                left = keep_gap_ms // 2
+                cuts.append(
+                    {
+                        "kind": "gap",
+                        "start_ms": previous + left,
+                        "end_ms": start - (keep_gap_ms - left),
+                    }
+                )
+        if index in skip:
+            cuts.append({"kind": "cue", "start_ms": start, "end_ms": end})
+    return cuts
+
+
+def rough_cut(entries, skip, media, audio, min_gap_ms=None, keep_gap_ms=300):
+    """Keep original speed, intro and tail. Pause shortening is opt-in."""
+    cuts = planned_cuts(entries, skip, min_gap_ms, keep_gap_ms)
+    return apply_cuts(entries, skip, media, audio, cuts)
+
+
+def apply_cuts(entries, skip, media, audio, cuts):
+    if entries[-1][1] > media["duration_ms"] + 1:
+        raise ValueError("Subtitle extends beyond the source")
     scenes, captions, suggestions = [], [], []
     cursor = removed = 0
+    next_cut = iter(cuts)
+    cut = next(next_cut, None)
     for index, (start, end, text) in enumerate(entries, 1):
         if text.casefold().strip(" .,!?:;。，！？…") in FILLERS:
             suggestions.append(index)
-        if index in skip:
-            if cursor < start:
-                scenes.append((cursor, start))
-            cursor = end
-            removed += end - start
-        else:
+        while cut and cut["end_ms"] <= end:
+            if cursor < cut["start_ms"]:
+                scenes.append((cursor, cut["start_ms"]))
+            cursor = cut["end_ms"]
+            removed += cursor - cut["start_ms"]
+            cut = next(next_cut, None)
+        if index not in skip:
             captions.append(
-                dict(start_ms=start - removed, end_ms=end - removed, text=text)
+                {"start_ms": start - removed, "end_ms": end - removed, "text": text}
             )
     tail = max(entries[-1][1], math.floor(media["duration_ms"]))
     if cursor < tail:
         scenes.append((cursor, tail))
     clips = [
-        dict(
-            kind="clip",
-            source="main",
-            start_ms=a,
-            end_ms=b,
-            audio_gain=int(audio),
-            fit_mode="contain",
-        )
+        {
+            "kind": "clip",
+            "source": "main",
+            "start_ms": a,
+            "end_ms": b,
+            "audio_gain": int(audio),
+            "fit_mode": "contain",
+        }
         for a, b in scenes
     ]
     return clips, captions, suggestions
@@ -87,12 +120,14 @@ def slices(plan, seconds):
     frames, fps = plan["story_frames"], plan["fps"]
     for first in range(0, frames, fps * seconds):
         last = min(first + fps * seconds, frames)
-        yield dict(
-            start_frame=first,
-            end_frame=last,
-            start_ms=first * 1000 // fps,
-            end_ms=min(math.ceil(plan["duration_ms"]), (last * 1000 + fps - 1) // fps),
-        )
+        yield {
+            "start_frame": first,
+            "end_frame": last,
+            "start_ms": first * 1000 // fps,
+            "end_ms": min(
+                math.ceil(plan["duration_ms"]), (last * 1000 + fps - 1) // fps
+            ),
+        }
 
 
 def cli(binary, *args):
@@ -109,7 +144,21 @@ def main():
     cmd.add_argument("video", type=Path)
     cmd.add_argument("srt", type=Path)
     cmd.add_argument("--omit", type=int, nargs="+", default=[])
-    cmd.add_argument("-o", "--output", type=Path, required=True)
+    cmd.add_argument(
+        "--min-gap-ms",
+        type=int,
+        help="Shorten internal subtitle gaps at least this long",
+    )
+    cmd.add_argument(
+        "--keep-gap-ms",
+        type=int,
+        help="Total pause to leave across each cut (default 300)",
+    )
+    destination = cmd.add_mutually_exclusive_group(required=True)
+    destination.add_argument("-o", "--output", type=Path)
+    destination.add_argument(
+        "--dry-run", action="store_true", help="List source cuts without writing files"
+    )
     cmd = modes.add_parser("slices")
     cmd.add_argument("screenplay", type=Path)
     cmd.add_argument("--seconds", type=int, default=10)
@@ -118,23 +167,45 @@ def main():
         plan = cli(args.stagecut, "validate", args.screenplay)
         print(json.dumps(list(slices(plan, args.seconds))))
         return
-    if args.output.suffix.lower() != ".json" or args.output.exists():
+    if args.output and (args.output.suffix.lower() != ".json" or args.output.exists()):
         parser.error("Choose a fresh .json output")
+    if args.keep_gap_ms is not None and args.min_gap_ms is None:
+        parser.error("--keep-gap-ms requires --min-gap-ms")
+    keep = args.keep_gap_ms if args.keep_gap_ms is not None else 300
     media = cli(args.stagecut, "inspect", args.video)
-    items = cues(args.srt.read_text(encoding="utf-8-sig"))
-    scenes, captions, suggestions = rough_cut(
-        items, set(args.omit), media, media["audio_streams"] > 0
-    )
+    try:
+        items = cues(args.srt.read_text(encoding="utf-8-sig"))
+        skip = set(args.omit)
+        cuts = planned_cuts(items, skip, args.min_gap_ms, keep)
+        scenes, captions, suggestions = apply_cuts(
+            items, skip, media, media["audio_streams"] > 0, cuts
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    summary = {
+        "candidates": suggestions,
+        "omitted": sorted(skip),
+        "cuts": cuts,
+        "saved_ms": sum(c["end_ms"] - c["start_ms"] for c in cuts),
+    }
+    if args.dry_run:
+        print(json.dumps(summary))
+        return
     video = args.video.resolve()
     try:
         source = os.path.relpath(video, args.output.parent.resolve())
     except ValueError:
         source = str(video)
-    doc = dict(
-        version=1,
-        edit=dict(sources={"main": {"path": source}}, scenes=scenes, captions=captions),
-        render=dict(fps=max(1, min(240, round(media["fps"] or 30))), fit=True),
-    )
+    doc = {
+        "version": 1,
+        "edit": {
+            "sources": {"main": {"path": source}},
+            "scenes": scenes,
+            "captions": captions,
+        },
+        "render": {"fps": max(1, min(240, round(media["fps"] or 30))), "fit": True},
+    }
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
         # Validate against the actual destination directory before publishing.
         staged = Path(tmp) / "rough.json"
@@ -148,12 +219,7 @@ def main():
         os.link(staged, args.output)
     print(
         json.dumps(
-            dict(
-                candidates=suggestions,
-                omitted=sorted(set(args.omit)),
-                frames=report["story_frames"],
-                output=str(args.output),
-            )
+            dict(summary, frames=report["story_frames"], output=str(args.output))
         )
     )
 

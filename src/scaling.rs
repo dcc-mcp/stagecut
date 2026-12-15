@@ -16,6 +16,14 @@ pub struct Crop {
     pub height: u32,
 }
 
+impl Crop {
+    pub(crate) fn fits(self, w: u32, h: u32) -> bool {
+        self.width > 0 && self.height > 0
+            && self.width <= w && self.height <= h
+            && self.x <= w - self.width && self.y <= h - self.height
+    }
+}
+
 pub(crate) fn fitted_region(crop: Crop, canvas_width: u32, canvas_height: u32) -> Crop {
     let source_scaled_width = u64::from(crop.width) * u64::from(canvas_height);
     let canvas_scaled_width = u64::from(canvas_width) * u64::from(crop.height);

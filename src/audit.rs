@@ -9,6 +9,9 @@
 //! - Shot cut boundaries & pacing metrics
 //! - ITU-R BS.1770-4 / EBU R128 integrated loudness (LUFS), sample peak, clipping, and silence gaps
 
+mod regions;
+pub use regions::{MotionRegion, RegionMotion};
+
 use std::path::Path;
 
 use anyhow::{bail, Result};
@@ -82,6 +85,8 @@ pub struct AuditReport {
     pub codec: String,
     pub pixel_format: String,
     pub video: VideoAuditMetrics,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub motion_regions: Vec<RegionMotion>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioAuditMetrics>,
     pub issues: Vec<AuditIssue>,
@@ -741,16 +746,30 @@ pub fn default_blind_review_checklist() -> Vec<String> {
 
 /// Run a complete post-render video & audio audit on an encoded `.mp4` / `.webm` / `.mov` file.
 pub fn audit_video(path: &Path) -> Result<AuditReport> {
+    audit_with_regions(path, &[], 18, None, None)
+}
+
+/// Run the regular full-video audit and optional region measurements in one decode pass.
+pub fn audit_with_regions(
+    path: &Path, regions: &[MotionRegion], threshold: u8, start_ms: Option<i64>, end_ms: Option<i64>,
+) -> Result<AuditReport> {
     if !path.exists() {
         bail!("Video file not found: {}", path.display());
     }
     let info = inspect_video(path)?;
+    let interval = (start_ms.unwrap_or(0), end_ms.unwrap_or(info.duration_ms.ceil() as i64));
+    if interval.1 > info.duration_ms.ceil() as i64 {
+        bail!("Motion audit interval exceeds video duration");
+    }
+    let mut sampler = regions::RegionSampler::new(regions, threshold, interval, info.width, info.height)?;
     let mut reader = VideoReader::open(path)?;
     let mut analyzer = VideoFrameAnalyzer::new(info.fps);
 
     while let Some((pts_ms, frame)) = reader.next_sequential()? {
         analyzer.push_frame(pts_ms, &frame);
+        sampler.push(pts_ms, frame)?;
     }
+    let motion_regions = sampler.finish()?;
     let (video, mut issues) = analyzer.finalize(info.duration_ms);
 
     let audio = if info.audio_streams > 0 && info.duration_ms > 0.0 {
@@ -797,6 +816,7 @@ pub fn audit_video(path: &Path) -> Result<AuditReport> {
         codec: info.codec,
         pixel_format: info.pixel_format,
         video,
+        motion_regions,
         audio,
         issues,
         blind_review_checklist: default_blind_review_checklist(),

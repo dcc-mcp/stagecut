@@ -215,7 +215,7 @@ pub enum TypingDisplay {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Edit {
     /// Timed RGB .cube grades on the canvas before annotations.
@@ -249,6 +249,9 @@ pub struct Edit {
     /// Keep selected recording regions sharp while dimming or defocusing the surroundings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spotlights: Vec<Spotlight>,
+    /// Circular detail lenses. Omit the center to track the rendered pointer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub magnifiers: Vec<Magnifier>,
     /// Single recording: source pixels before camera moves. Scenes: output canvas
     /// pixels after transitions and overlays. Use opaque masks for secrets.
     #[serde(default)]
@@ -744,6 +747,29 @@ pub struct Spotlight {
     pub vignette: f32,
 }
 
+fn default_lens_radius() -> f64 { 112.0 }
+fn default_lens_zoom() -> f64 { 2.0 }
+
+/// In-place detail magnification without moving the surrounding frame.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Magnifier {
+    #[schemars(range(min = 0))]
+    pub start_ms: i64,
+    #[schemars(range(min = 1))]
+    pub end_ms: i64,
+    /// Recording pixels, or canvas pixels for scenes. Omit to follow the pointer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub center: Option<Point>,
+    /// Radius in 720p reference pixels.
+    #[serde(default = "default_lens_radius")]
+    #[schemars(range(min = 24.0, max = 320.0))]
+    pub radius: f64,
+    #[serde(default = "default_lens_zoom")]
+    #[schemars(range(min = 1.05, max = 6.0))]
+    pub zoom: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Redaction {
@@ -851,6 +877,11 @@ pub struct Style {
     /// Cursor scale relative to the built-in size.
     #[serde(default = "default_cursor_size")]
     pub cursor_size: f64,
+    /// Fade the rendered pointer after this many idle milliseconds. Omit to keep it visible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 200, max = 60000))]
+    pub cursor_idle_ms: Option<u32>,
+    /// Automatic camera approach and pan time in story milliseconds.
     #[serde(default = "default_camera_response_ms")]
     pub camera_response_ms: f64,
     /// Keep the selected region centered and disable cursor flourishes and click bounce.
@@ -890,6 +921,7 @@ impl Default for Style {
             shortcut_style: ShortcutStyle::default(),
             accent: default_accent(),
             cursor_size: default_cursor_size(),
+            cursor_idle_ms: None,
             camera_response_ms: default_camera_response_ms(),
             reduced_motion: false,
             redaction_style: RedactionStyle::Frosted,
@@ -1249,9 +1281,52 @@ pub struct AutoCameraConfig {
     pub deadzone_px: f64,
 }
 
+impl Default for AutoCameraConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            zoom: default_auto_zoom(),
+            cluster_ms: default_cluster_ms(),
+            dwell_ms: default_dwell_ms(),
+            return_ms: default_return_ms(),
+            deadzone_px: default_deadzone_px(),
+        }
+    }
+}
+
+impl AutoCameraConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !(1.05..=6.0).contains(&self.zoom) {
+            bail!("edit.camera_auto.zoom must be in 1.05..=6");
+        }
+        if !(200..=10000).contains(&self.cluster_ms) {
+            bail!("edit.camera_auto.cluster_ms must be in 200..=10000");
+        }
+        if !(200..=10000).contains(&self.dwell_ms) {
+            bail!("edit.camera_auto.dwell_ms must be in 200..=10000");
+        }
+        if !(150..=5000).contains(&self.return_ms) {
+            bail!("edit.camera_auto.return_ms must be in 150..=5000");
+        }
+        if !(10.0..=1000.0).contains(&self.deadzone_px) {
+            bail!("edit.camera_auto.deadzone_px must be in 10..=1000");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CardSpec {
+    /// Display supplied settings or measurements without inventing intermediate values.
+    Readout {
+        #[schemars(length(min = 1))]
+        title: String,
+        #[schemars(length(min = 1, max = 6))]
+        rows: Vec<ReadoutRow>,
+        #[serde(default)]
+        position: WatermarkPosition,
+    },
     TitleCard {
         #[schemars(length(min = 1))]
         title: String,
@@ -1304,6 +1379,15 @@ pub enum CardSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reveal_ms: Option<u32>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReadoutRow {
+    #[schemars(length(min = 1))]
+    pub label: String,
+    #[schemars(length(min = 1))]
+    pub value: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1405,8 +1489,18 @@ pub enum CompareMode {
 pub enum CompareSide {
     Source {
         source: String,
+        /// Source start for playback, or the held frame when play is false.
         #[serde(default)]
+        #[schemars(range(min = 0))]
         at_ms: i64,
+        /// Advance at 1x with the comparison clock. Omit for a still frame.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        play: bool,
+        /// Optional recording-space viewport, before fitting into the pane.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crop: Option<Crop>,
+        #[serde(default)]
+        fit_mode: FitMode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1762,6 +1856,12 @@ pub struct VibeMotion {
 pub enum Scene {
     Clip {
         source: String,
+        /// Source pixels to keep before fitting or animating this clip.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crop: Option<Crop>,
+        /// Flat keyframes in full source pixels, timed from the start of this scene.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        camera: Vec<Camera>,
         #[schemars(range(min = 0))]
         start_ms: i64,
         #[schemars(range(min = 1))]
@@ -2006,7 +2106,7 @@ pub fn screenplay_schema() -> serde_json::Value {
                 }
             }
         }
-        for k in ["Caption", "Overlay", "Redaction", "Spotlight"] {
+        for k in ["Caption", "Overlay", "Redaction", "Spotlight", "Magnifier"] {
             if let Some(obj) = defs.get_mut(k).and_then(|v| v.get_mut("properties")) {
                 if let Some(end) = obj.get_mut("end_ms").and_then(|v| v.as_object_mut()) {
                     end.remove("minimum");

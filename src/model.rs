@@ -14,7 +14,7 @@ use crate::screenplay::{
     parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, CaptionPosition,
     CaptionStyle, CaptionTheme, CardSpec, Chapter, ChapterBarPosition, ClipTransition, ColorGrade,
     CompareMode, CompareSide, Cover, CursorStyle, DiagramSpec, Event, FitMode, Inset, KenBurnsSpec,
-    Overlay, Platform, Point, Rect, Redaction, RedactionStyle, RenderPreset, Scene, Screenplay,
+    Magnifier, Overlay, Platform, Point, Rect, Redaction, RedactionStyle, RenderPreset, Scene, Screenplay,
     ShortcutStyle, SoundConfig, SpeedRamp, Spotlight, TimedCard, TransitionSpec, TypingDisplay,
     VibeMotion, Watermark, WatermarkPosition, MAX_ZOOM,
 };
@@ -139,6 +139,9 @@ pub(crate) enum CompiledCompareSide {
     Source {
         source_path: PathBuf,
         at_ms: i64,
+        play: bool,
+        crop: Option<Crop>,
+        fit_mode: FitMode,
         label: String,
         backdrop: Option<CompiledBackdrop>,
         color: Option<ColorGrade>,
@@ -154,6 +157,8 @@ pub(crate) enum CompiledSceneKind {
     Clip {
         source_key: String,
         source_path: PathBuf,
+        crop: Option<Crop>,
+        camera: Vec<CompiledCameraKeyframe>,
         source_start_ms: i64,
         source_end_ms: i64,
         speed: f64,
@@ -238,12 +243,14 @@ pub struct CompiledStory {
     pub highlights: Vec<Overlay>,
     pub redactions: Vec<Redaction>,
     pub spotlights: Vec<Spotlight>,
+    pub magnifiers: Vec<Magnifier>,
     pub insets: Vec<Inset>,
     pub pointer_events: Vec<MappedPointerEvent>,
     pub input_events: Vec<MappedInputEvent>,
     pub fast_forward: Vec<FastForwardInterval>,
     pub accent_rgb: [u8; 3],
     pub cursor_size: f64,
+    pub cursor_idle_ms: Option<u32>,
     pub cursor_style: CursorStyle,
     pub shortcut_style: ShortcutStyle,
     pub camera_response_ms: f64,
@@ -276,6 +283,7 @@ pub struct ValidateReport {
     pub scenes: Vec<SceneReport>,
     pub clips: usize,
     pub spotlights: usize,
+    pub magnifiers: usize,
     pub backdrop: bool,
     pub cover: Cover,
     pub dimensions: [u32; 2],
@@ -358,11 +366,7 @@ impl CompiledStory {
                 height: src_h,
             },
             Some(c) => {
-                if c.width == 0
-                    || c.height == 0
-                    || c.x.saturating_add(c.width) > src_w
-                    || c.y.saturating_add(c.height) > src_h
-                {
+                if !c.fits(src_w, src_h) {
                     bail!("edit.crop must be nonempty and inside the recording");
                 }
                 c
@@ -553,6 +557,9 @@ impl CompiledStory {
         }
 
         // Camera keyframes
+        if let Some(cfg) = &screenplay.edit.camera_auto {
+            cfg.validate()?;
+        }
         let camera = compile_camera(&screenplay.edit.camera, src_w, src_h, crop, story_duration_ms)?;
 
         // Captions
@@ -748,6 +755,9 @@ impl CompiledStory {
         if pointer_events.is_empty() && screenplay.edit.spotlights.iter().any(|s| s.follow_cursor) {
             bail!("edit.spotlights: follow_cursor requires a pointer event in the edited clips");
         }
+        if pointer_events.is_empty() && screenplay.edit.magnifiers.iter().any(|m| m.center.is_none()) {
+            bail!("edit.magnifiers: provide center or a pointer event in the edited clips");
+        }
         let graphics = screenplay
             .edit
             .graphics
@@ -765,29 +775,18 @@ impl CompiledStory {
         };
 
         // Optional auto-camera if explicit camera keyframes were omitted
-        let camera = if screenplay.edit.camera.is_empty() {
-            if let Some(cfg) = screenplay.edit.camera_auto.as_ref().filter(|c| c.enabled) {
-                let auto = crate::auto_camera::generate_auto_camera(
-                    &pointer_events,
-                    crop,
-                    story_duration_ms,
-                    cfg,
-                );
-                if auto.is_empty() {
-                    camera
-                } else {
-                    auto
-                }
-            } else {
-                camera
-            }
-        } else {
-            camera
-        };
+        let camera = screenplay.edit.camera_auto.as_ref()
+            .filter(|cfg| cfg.enabled && screenplay.edit.camera.is_empty())
+            .map(|cfg| crate::auto_camera::plan_camera(
+                &pointer_events, &screenplay.edit.highlights, crop,
+                story_duration_ms, cfg, camera_response_ms,
+            ).keyframes)
+            .filter(|track| !track.is_empty())
+            .unwrap_or(camera);
 
         // Validate clip transitions, cards, fades, loop crossfade, sound
         for (i, tr) in screenplay.edit.clip_transitions.iter().enumerate() {
-            if tr.after_clip + 1 >= clips.len() {
+            if tr.after_clip >= clips.len().saturating_sub(1) {
                 bail!("edit.clip_transitions[{i}].after_clip is out of range");
             }
             if tr.duration_ms < 50 || tr.duration_ms > 3000 {
@@ -830,12 +829,14 @@ impl CompiledStory {
             highlights: screenplay.edit.highlights.clone(),
             redactions: screenplay.edit.redactions.clone(),
             spotlights: screenplay.edit.spotlights.clone(),
+            magnifiers: screenplay.edit.magnifiers.clone(),
             insets: screenplay.edit.insets.clone(),
             pointer_events,
             input_events,
             fast_forward,
             accent_rgb,
             cursor_size,
+            cursor_idle_ms: screenplay.edit.style.cursor_idle_ms,
             cursor_style: screenplay.edit.style.cursor_style,
             shortcut_style: screenplay.edit.style.shortcut_style,
             camera_response_ms,
@@ -932,6 +933,8 @@ impl CompiledStory {
             let (dur, transition_in, kind) = match scene {
                 Scene::Clip {
                     source,
+                    crop,
+                    camera,
                     start_ms,
                     end_ms,
                     speed,
@@ -971,12 +974,29 @@ impl CompiledStory {
                         *speed
                     };
                     let seg_dur = (*end_ms - *start_ms) as f64 / eff_speed;
+                    let bounds = crop.unwrap_or(Crop {
+                        x: 0, y: 0, width: src.info.width, height: src.info.height,
+                    });
+                    if !bounds.fits(src.info.width, src.info.height) {
+                        bail!("edit.scenes[{i}].crop must be inside '{source}'");
+                    }
+                    let track = if camera.is_empty() {
+                        Vec::new()
+                    } else {
+                        if ken_burns.is_some() || camera.iter().any(|k| k.tilt_x != 0.0 || k.tilt_y != 0.0) {
+                            bail!("edit.scenes[{i}].camera needs flat keyframes without ken_burns");
+                        }
+                        compile_camera(camera, src.info.width, src.info.height, bounds, seg_dur)
+                            .with_context(|| format!("edit.scenes[{i}].camera"))?
+                    };
                     (
                         seg_dur,
                         *transition_in,
                         CompiledSceneKind::Clip {
                             source_key: source.clone(),
                             source_path: src.path.clone(),
+                            crop: *crop,
+                            camera: track,
                             source_start_ms: *start_ms,
                             source_end_ms: *end_ms,
                             speed: *speed,
@@ -1033,6 +1053,7 @@ impl CompiledStory {
                     if *duration_ms < 100 {
                         bail!("edit.scenes[{i}]: card duration_ms must be >= 100");
                     }
+                    crate::cards::readout::validate(card).with_context(|| format!("edit.scenes[{i}].card"))?;
                     (
                         *duration_ms as f64,
                         *transition_in,
@@ -1068,11 +1089,15 @@ impl CompiledStory {
                     if *duration_ms < 100 {
                         bail!("edit.scenes[{i}]: compare duration_ms must be >= 100");
                     }
+                    let pane_width = if *mode == CompareMode::SideBySide { output_width / 2 } else { output_width };
                     let compile_side = |side: &CompareSide, side_name: &str| -> Result<CompiledCompareSide> {
                         match side {
                             CompareSide::Source {
                                 source,
                                 at_ms,
+                                play,
+                                crop,
+                                fit_mode,
                                 label,
                                 backdrop,
                                 color,
@@ -1082,13 +1107,28 @@ impl CompiledStory {
                                         "edit.scenes[{i}].{side_name}: unknown source '{source}'"
                                     )
                                 })?;
+                                let duration = src.info.duration_ms;
+                                if *at_ms < 0 || *at_ms as f64 >= duration ||
+                                    (*play && *at_ms as f64 + *duration_ms as f64 > duration + 1.0) {
+                                    bail!("edit.scenes[{i}].{side_name}: comparison interval exceeds source '{source}'");
+                                }
+                                if crop.is_some_and(|c| !c.fits(src.info.width, src.info.height)) {
+                                    bail!("edit.scenes[{i}].{side_name}.crop must be inside '{source}'");
+                                }
                                 let cb = backdrop
                                     .as_ref()
-                                    .map(|b| CompiledBackdrop::compile(b, &root, output_width, output_height))
+                                    .map(|b| CompiledBackdrop::compile(b, &root, pane_width, output_height))
                                     .transpose()?;
+                                if cb.as_ref().is_some_and(|bg| 2 * bg.padding >= pane_width ||
+                                    2 * bg.padding + bg.chrome_header_height() >= output_height) {
+                                    bail!("edit.scenes[{i}].{side_name}.backdrop leaves no room for the source");
+                                }
                                 Ok(CompiledCompareSide::Source {
                                     source_path: src.path.clone(),
                                     at_ms: *at_ms,
+                                    play: *play,
+                                    crop: *crop,
+                                    fit_mode: *fit_mode,
                                     label: label.clone().unwrap_or_else(|| side_name.to_string()),
                                     backdrop: cb,
                                     color: compile_color_grade(color.as_ref(), &root)
@@ -1272,6 +1312,9 @@ impl CompiledStory {
         if screenplay.edit.spotlights.iter().any(|spot| spot.follow_cursor) {
             bail!("Scene spotlights require fixed canvas rectangles. Use recording + clips to follow a recorded cursor");
         }
+        if screenplay.edit.magnifiers.iter().any(|m| m.center.is_none()) {
+            bail!("Scene magnifiers require a center in canvas pixels");
+        }
         validate_common_v2(screenplay, &root, story_duration_ms)?;
 
         let graphics = screenplay
@@ -1345,12 +1388,14 @@ impl CompiledStory {
             highlights: screenplay.edit.highlights.clone(),
             redactions: screenplay.edit.redactions.clone(),
             spotlights: screenplay.edit.spotlights.clone(),
+            magnifiers: screenplay.edit.magnifiers.clone(),
             insets: screenplay.edit.insets.clone(),
             pointer_events: Vec::new(),
             input_events: Vec::new(),
             fast_forward: Vec::new(),
             accent_rgb,
             cursor_size: screenplay.edit.style.cursor_size,
+            cursor_idle_ms: screenplay.edit.style.cursor_idle_ms,
             cursor_style: screenplay.edit.style.cursor_style,
             shortcut_style: screenplay.edit.style.shortcut_style,
             camera_response_ms: screenplay.edit.style.camera_response_ms,
@@ -1407,6 +1452,7 @@ impl CompiledStory {
             scenes,
             clips: self.clips.len(),
             spotlights: self.spotlights.len(),
+            magnifiers: self.magnifiers.len(),
             backdrop: self.backdrop.is_some(),
             cover: self.cover,
             dimensions: [self.output_width, self.output_height],
@@ -1567,6 +1613,16 @@ fn validate_overlays(
         }
     }
 
+    for (i, lens) in screenplay.edit.magnifiers.iter().enumerate() {
+        if lens.start_ms < 0 || lens.end_ms <= lens.start_ms || lens.end_ms as f64 > story_duration_ms
+            || !(24.0..=320.0).contains(&lens.radius) || !(1.05..=6.0).contains(&lens.zoom) {
+            bail!("edit.magnifiers[{i}] needs a valid interval, radius in 24..=320 and zoom in 1.05..=6");
+        }
+        if let Some(center) = lens.center {
+            validate_point(center, src_w, src_h).with_context(|| format!("edit.magnifiers[{i}].center"))?;
+        }
+    }
+
     for (i, inset) in screenplay.edit.insets.iter().enumerate() {
         if inset.start_ms < 0
             || inset.end_ms <= inset.start_ms
@@ -1597,6 +1653,11 @@ fn validate_overlays(
 }
 
 fn validate_common_v2(screenplay: &Screenplay, root: &Path, story_dur: f64) -> Result<()> {
+    if let Some(delay) = screenplay.edit.style.cursor_idle_ms {
+        if !(200..=60000).contains(&delay) {
+            bail!("edit.style.cursor_idle_ms must be in 200..=60000");
+        }
+    }
     if let Some(f) = screenplay.edit.fade_in_ms {
         if f > 5000 {
             bail!("edit.fade_in_ms must be <= 5000");
@@ -1613,6 +1674,7 @@ fn validate_common_v2(screenplay: &Screenplay, root: &Path, story_dur: f64) -> R
         }
     }
     for (i, c) in screenplay.edit.cards.iter().enumerate() {
+        crate::cards::readout::validate(&c.card).with_context(|| format!("edit.cards[{i}]"))?;
         if c.start_ms < 0 || c.end_ms <= c.start_ms || (c.end_ms as f64) > story_dur + 1.0 {
             bail!("edit.cards[{i}] must be non-empty and within story duration");
         }

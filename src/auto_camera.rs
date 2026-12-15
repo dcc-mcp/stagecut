@@ -1,170 +1,359 @@
-//! Automatic click-clustering zoom/pan camera generation and idle-span detection.
+//! Plan editable recording shots in story time, before cover-frame insertion.
+mod idle;
+mod track;
+mod visual;
+mod workflow;
 
-use std::path::Path;
-
-use anyhow::Result;
-
-use crate::media::{inspect_video, VideoReader};
 use crate::model::{CompiledCameraKeyframe, MappedPointerEvent};
 use crate::scaling::Crop;
-use crate::screenplay::{AutoCameraConfig, Camera, Clip, Event, Point};
+use crate::screenplay::{
+    AutoCameraConfig, Camera, Magnifier, Overlay, Point, Rect, Spotlight, SpotlightShape,
+    DEFAULT_CAMERA_RESPONSE_MS,
+};
+use serde::Serialize;
 
-/// Cluster pointer clicks/drags in story time and generate smooth `[hold, arrive, dwell, return]`
-/// camera keyframes clamped inside `crop`.
+pub use idle::detect_idle_clips;
+pub use workflow::{direct_recording, DirectorOptions, DirectorReport};
+
+/// Bounds in source pixels. A click starts with zero area, a drag spans both endpoints.
+#[derive(Debug, Clone, Copy)]
+struct Target {
+    start: i64,
+    end: i64,
+    min: Point,
+    max: Point,
+}
+
+impl Target {
+    fn new(start: i64, end: i64, a: Point, b: Point, crop: Crop) -> Option<Self> {
+        let min = Point {
+            x: a.x.min(b.x).max(crop.x as f64),
+            y: a.y.min(b.y).max(crop.y as f64),
+        };
+        let max = Point {
+            x: a.x.max(b.x).min((crop.x + crop.width) as f64),
+            y: a.y.max(b.y).min((crop.y + crop.height) as f64),
+        };
+        (min.x <= max.x
+            && min.y <= max.y
+            && min.x < (crop.x + crop.width) as f64
+            && min.y < (crop.y + crop.height) as f64)
+            .then_some(Self {
+                start,
+                end,
+                min,
+                max,
+            })
+    }
+
+    fn center(&self) -> Point {
+        Point {
+            x: (self.min.x + self.max.x) * 0.5,
+            y: (self.min.y + self.max.y) * 0.5,
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.end = self.end.max(other.end);
+        self.min.x = self.min.x.min(other.min.x);
+        self.min.y = self.min.y.min(other.min.y);
+        self.max.x = self.max.x.max(other.max.x);
+        self.max.y = self.max.y.max(other.max.y);
+    }
+
+    /// Reserve context around the entire gesture, including both ends of a slider.
+    fn pose(&self, crop: Crop, max_zoom: f64) -> Pose {
+        let w = crop.width as f64;
+        let h = crop.height as f64;
+        let zoom = max_zoom
+            .min(0.78 * w / (self.max.x - self.min.x))
+            .min(0.78 * h / (self.max.y - self.min.y))
+            .max(1.0);
+        let half = 0.5 / zoom;
+        let center = self.center();
+        Pose {
+            center: [
+                ((center.x - crop.x as f64) / w).clamp(half, 1.0 - half),
+                ((center.y - crop.y as f64) / h).clamp(half, 1.0 - half),
+            ],
+            zoom,
+        }
+    }
+
+    fn aperture(&self, crop: Crop) -> Rect {
+        // Round the outside edges to whole pixels to avoid overstepping a crop by a ULP.
+        let pad = (crop.width.min(crop.height) as f64 * 0.12).ceil();
+        let x = (self.min.x - pad * 1.35).floor().max(crop.x as f64);
+        let y = (self.min.y - pad * 0.8).floor().max(crop.y as f64);
+        let right = (self.max.x + pad * 1.35)
+            .ceil()
+            .min((crop.x + crop.width) as f64);
+        let bottom = (self.max.y + pad * 0.8)
+            .ceil()
+            .min((crop.y + crop.height) as f64);
+        Rect {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pose {
+    center: [f64; 2],
+    zoom: f64,
+}
+
+impl Pose {
+    const HOME: Self = Self {
+        center: [0.5, 0.5],
+        zoom: 1.0,
+    };
+
+    fn at(self, at_ms: i64) -> CompiledCameraKeyframe {
+        CompiledCameraKeyframe {
+            at_ms,
+            center_norm: self.center,
+            zoom: self.zoom,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            perspective: 1200.0,
+        }
+    }
+}
+
+/// Report the actual story-time holds and visible source region without recording keystrokes.
+#[derive(Debug, Serialize)]
+pub struct Shot {
+    pub arrive_ms: i64,
+    pub hold_until_ms: i64,
+    pub zoom: f64,
+    pub center: Point,
+    pub target: Point,
+    pub focus: Rect,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusSource {
+    #[default]
+    None,
+    Pointer,
+    Highlights,
+    VisualChange,
+    Track,
+}
+
+#[derive(Default)]
+pub(crate) struct CameraPlan {
+    pub source: FocusSource,
+    pub keyframes: Vec<CompiledCameraKeyframe>,
+    pub shots: Vec<Shot>,
+}
+
+impl CameraPlan {
+    fn magnifiers(&self, duration: i64, zoom: f64) -> impl Iterator<Item = Magnifier> + '_ {
+        self.shots.iter().map(move |s| Magnifier {
+            start_ms: (s.arrive_ms - 160).max(0),
+            end_ms: s.hold_until_ms.saturating_add(140).min(duration),
+            center: (self.source != FocusSource::Pointer).then_some(s.target),
+            zoom,
+            radius: 112.0,
+        })
+    }
+
+    fn spotlights(&self, duration: i64) -> impl Iterator<Item = Spotlight> + '_ {
+        self.shots.iter().filter_map(move |s| {
+            let start_ms = (s.arrive_ms - 160).max(0);
+            let end_ms = s.hold_until_ms.saturating_add(140).min(duration);
+            (end_ms > start_ms).then_some(Spotlight {
+                start_ms,
+                end_ms,
+                rect: s.focus,
+                shape: SpotlightShape::RoundedRect,
+                follow_cursor: false,
+                dim: 0.34,
+                blur: 0.0,
+                feather: 56.0,
+                vignette: 0.16,
+            })
+        })
+    }
+}
+
+fn targets(
+    events: &[MappedPointerEvent],
+    highlights: &[Overlay],
+    crop: Crop,
+    duration: i64,
+) -> (Vec<Target>, FocusSource) {
+    let mut targets = Vec::new();
+    for (i, event) in events.iter().enumerate() {
+        let at = (event.at_ms().round() as i64).clamp(0, duration);
+        let target = match event {
+            MappedPointerEvent::Click { position, .. }
+            | MappedPointerEvent::DoubleClick { position, .. } => {
+                Target::new(at, at, *position, *position, crop)
+            }
+            MappedPointerEvent::Drag { from, to, .. } => {
+                // Native capture emits a move at the press and a drag at release.
+                let start = match i.checked_sub(1).map(|n| &events[n]) {
+                    Some(MappedPointerEvent::Move {
+                        at_ms, position, ..
+                    }) if position == from => (*at_ms).round() as i64,
+                    _ => at.saturating_sub(200),
+                };
+                Target::new(start.clamp(0, at), at, *from, *to, crop)
+            }
+            MappedPointerEvent::Move { .. } | MappedPointerEvent::Scroll { .. } => None,
+        };
+        if let Some(t) = target {
+            targets.push(t);
+        }
+    }
+    if !targets.is_empty() {
+        return (targets, FocusSource::Pointer);
+    }
+    // Authored rectangles can direct a recording without inventing pointer events.
+    for h in highlights {
+        let r = h.rect;
+        if let Some(t) = Target::new(
+            h.start_ms,
+            h.end_ms,
+            Point { x: r.x, y: r.y },
+            Point {
+                x: r.x + r.width,
+                y: r.y + r.height,
+            },
+            crop,
+        ) {
+            targets.push(t);
+        }
+    }
+    (targets, FocusSource::Highlights)
+}
+
+fn cluster(targets: Vec<Target>, cfg: &AutoCameraConfig) -> Vec<Target> {
+    let mut groups: Vec<Target> = Vec::new();
+    for t in targets {
+        if let Some(prev) = groups.last_mut() {
+            let gap = t.start - prev.end;
+            let a = t.center();
+            let b = prev.center();
+            // Very short gaps cannot support a useful pan. Widen the shot instead.
+            if gap < 240
+                || (gap <= cfg.cluster_ms && (a.x - b.x).hypot(a.y - b.y) <= 2.2 * cfg.deadzone_px)
+            {
+                prev.merge(t);
+                continue;
+            }
+        }
+        groups.push(t);
+    }
+    groups
+}
+
+pub(crate) fn plan_camera(
+    events: &[MappedPointerEvent],
+    highlights: &[Overlay],
+    crop: Crop,
+    story_duration_ms: f64,
+    cfg: &AutoCameraConfig,
+    response_ms: f64,
+) -> CameraPlan {
+    if !cfg.enabled || story_duration_ms <= 0.0 || crop.width == 0 || crop.height == 0 {
+        return CameraPlan::default();
+    }
+    let duration = story_duration_ms.floor() as i64;
+    let (targets, source) = targets(events, highlights, crop, duration);
+    frame_targets(targets, source, crop, duration, cfg, response_ms)
+}
+
+fn frame_targets(
+    mut targets: Vec<Target>,
+    source: FocusSource,
+    crop: Crop,
+    duration: i64,
+    cfg: &AutoCameraConfig,
+    response_ms: f64,
+) -> CameraPlan {
+    let mut plan = CameraPlan::default();
+    let approach = response_ms.round().clamp(1.0, 5000.0) as i64;
+    targets.sort_by_key(|t| t.start);
+    let groups = cluster(targets, cfg);
+    let Some(first) = groups.first() else {
+        return plan;
+    };
+    plan.source = source;
+    let keys = &mut plan.keyframes;
+    // An early click opens already framed rather than flashing from full frame.
+    if first.start >= 150 {
+        keys.push(Pose::HOME.at(0));
+        if first.start > approach {
+            keys.push(Pose::HOME.at(first.start - approach));
+        }
+    }
+    for (index, group) in groups.iter().enumerate() {
+        let pose = group.pose(crop, cfg.zoom.clamp(1.05, 6.0));
+        let arrive = if index == 0 && group.start < 150 {
+            0
+        } else {
+            group.start
+        };
+        keys.push(pose.at(arrive));
+        let dwell = group.end.saturating_add(cfg.dwell_ms).min(duration);
+        let back = dwell.saturating_add(cfg.return_ms);
+        let next = groups.get(index + 1);
+        // Budget the next approach before emitting this hold. Between nearby actions
+        // retain magnification and pan directly without a return to full frame.
+        let home_until = next.map(|n| n.start - approach);
+        let reset = home_until.map_or(back <= duration, |until| until - back >= 240);
+        let hold = match next {
+            Some(n) if !reset => n.start - approach.min((n.start - group.end) * 2 / 3),
+            _ => dwell,
+        };
+        if hold > arrive {
+            keys.push(pose.at(hold));
+        }
+        if reset {
+            keys.push(Pose::HOME.at(back));
+            if let Some(until) = home_until {
+                keys.push(Pose::HOME.at(until));
+            }
+        }
+        plan.shots.push(Shot {
+            arrive_ms: arrive,
+            hold_until_ms: hold,
+            zoom: pose.zoom,
+            center: Point {
+                x: crop.x as f64 + pose.center[0] * crop.width as f64,
+                y: crop.y as f64 + pose.center[1] * crop.height as f64,
+            },
+            target: group.center(),
+            focus: group.aperture(crop),
+        });
+    }
+    plan
+}
+
+/// Plan a pointer-only track with the default camera response.
 pub fn generate_auto_camera(
     pointer_events: &[MappedPointerEvent],
     crop: Crop,
     story_duration_ms: f64,
     cfg: &AutoCameraConfig,
 ) -> Vec<CompiledCameraKeyframe> {
-    if !cfg.enabled || story_duration_ms <= 0.0 {
-        return Vec::new();
-    }
-
-    let mut anchors: Vec<(f64, Point)> = Vec::new();
-    for ev in pointer_events {
-        match ev {
-            MappedPointerEvent::Click {
-                at_ms, position, ..
-            }
-            | MappedPointerEvent::DoubleClick {
-                at_ms, position, ..
-            } => anchors.push((*at_ms, *position)),
-            MappedPointerEvent::Drag { at_ms, from, to, .. } => {
-                anchors.push((
-                    *at_ms,
-                    Point {
-                        x: (from.x + to.x) * 0.5,
-                        y: (from.y + to.y) * 0.5,
-                    },
-                ));
-            }
-            MappedPointerEvent::Move { .. } | MappedPointerEvent::Scroll { .. } => {}
-        }
-    }
-
-    if anchors.is_empty() {
-        return Vec::new();
-    }
-
-    #[derive(Clone)]
-    struct Cluster {
-        start_ms: f64,
-        end_ms: f64,
-        sum_x: f64,
-        sum_y: f64,
-        count: usize,
-    }
-
-    impl Cluster {
-        fn center(&self) -> Point {
-            Point {
-                x: self.sum_x / self.count as f64,
-                y: self.sum_y / self.count as f64,
-            }
-        }
-    }
-
-    let mut clusters: Vec<Cluster> = Vec::new();
-    for (t, pt) in anchors {
-        if let Some(last) = clusters.last_mut() {
-            let c = last.center();
-            let dist = (pt.x - c.x).hypot(pt.y - c.y);
-            if t - last.end_ms <= cfg.cluster_ms as f64 && dist <= cfg.deadzone_px * 2.2 {
-                last.end_ms = t;
-                last.sum_x += pt.x;
-                last.sum_y += pt.y;
-                last.count += 1;
-                continue;
-            }
-        }
-        clusters.push(Cluster {
-            start_ms: t,
-            end_ms: t,
-            sum_x: pt.x,
-            sum_y: pt.y,
-            count: 1,
-        });
-    }
-
-    let zoom = cfg.zoom.clamp(1.05, 6.0);
-    let min_c = 0.5 / zoom;
-    let max_c = 1.0 - min_c;
-    let home = [0.5, 0.5];
-    let dur_i64 = story_duration_ms.round() as i64;
-    let approach_ms = 420_i64;
-    let dwell_ms = cfg.dwell_ms.max(200);
-    let return_ms = cfg.return_ms.max(150);
-
-    let mut out = vec![CompiledCameraKeyframe {
-        at_ms: 0,
-        center_norm: home,
-        zoom: 1.0,
-        tilt_x: 0.0,
-        tilt_y: 0.0,
-        perspective: 1200.0,
-    }];
-
-    for cl in clusters {
-        let c = cl.center();
-        let cx = ((c.x - crop.x as f64) / crop.width as f64).clamp(min_c, max_c);
-        let cy = ((c.y - crop.y as f64) / crop.height as f64).clamp(min_c, max_c);
-
-        let arrive_t = (cl.start_ms.round() as i64).clamp(0, dur_i64);
-        let hold_start_t = (arrive_t - approach_ms).max(out.last().unwrap().at_ms);
-        let dwell_end_t = (cl.end_ms.round() as i64 + dwell_ms).min(dur_i64);
-        let return_t = (dwell_end_t + return_ms).min(dur_i64);
-
-        if hold_start_t > out.last().unwrap().at_ms {
-            let last_state = out.last().unwrap().clone();
-            out.push(CompiledCameraKeyframe {
-                at_ms: hold_start_t,
-                center_norm: last_state.center_norm,
-                zoom: last_state.zoom,
-                tilt_x: 0.0,
-                tilt_y: 0.0,
-                perspective: 1200.0,
-            });
-        }
-
-        if arrive_t > out.last().unwrap().at_ms {
-            out.push(CompiledCameraKeyframe {
-                at_ms: arrive_t,
-                center_norm: [cx, cy],
-                zoom,
-                tilt_x: 0.0,
-                tilt_y: 0.0,
-                perspective: 1200.0,
-            });
-        } else if let Some(last) = out.last_mut() {
-            last.center_norm = [cx, cy];
-            last.zoom = zoom;
-        }
-
-        if dwell_end_t > out.last().unwrap().at_ms {
-            out.push(CompiledCameraKeyframe {
-                at_ms: dwell_end_t,
-                center_norm: [cx, cy],
-                zoom,
-                tilt_x: 0.0,
-                tilt_y: 0.0,
-                perspective: 1200.0,
-            });
-        }
-
-        if return_t > out.last().unwrap().at_ms {
-            out.push(CompiledCameraKeyframe {
-                at_ms: return_t,
-                center_norm: home,
-                zoom: 1.0,
-                tilt_x: 0.0,
-                tilt_y: 0.0,
-                perspective: 1200.0,
-            });
-        }
-    }
-
-    out
+    plan_camera(
+        pointer_events,
+        &[],
+        crop,
+        story_duration_ms,
+        cfg,
+        DEFAULT_CAMERA_RESPONSE_MS,
+    )
+    .keyframes
 }
 
 /// Convert compiled normalized keyframes back into screenplay `Camera` points inside `crop`.
@@ -184,89 +373,5 @@ pub fn keyframes_to_screenplay_camera(
                 k.zoom,
             )
         })
-        .collect()
-}
-
-/// Detect contiguous low-change + zero-event idle spans in a recording and emit accelerated `Clip`s.
-pub fn detect_idle_clips(
-    video_path: &Path,
-    events: &[Event],
-    min_idle_ms: i64,
-    fast_speed: f64,
-) -> Result<Vec<Clip>> {
-    let info = inspect_video(video_path)?;
-    let total_ms = info.duration_ms.round() as i64;
-    if total_ms <= 0 {
-        return Ok(Vec::new());
-    }
-    let step_ms = 250_i64;
-    let mut reader = VideoReader::open(video_path)?;
-
-    let mut prev_luma: Option<Vec<u8>> = None;
-    let mut active_span_flags: Vec<(i64, i64, bool)> = Vec::new();
-    let mut t = 0_i64;
-    while t < total_ms {
-        let next_t = (t + step_ms).min(total_ms);
-        let frame = reader.frame_at(t as f64)?;
-        let cur = downsample_luma(frame);
-        let mut visual_change = true;
-        if let Some(prev) = &prev_luma {
-            let mut diff_sum = 0_u64;
-            for (a, b) in prev.iter().zip(cur.iter()) {
-                diff_sum += (*a as i32 - *b as i32).unsigned_abs() as u64;
-            }
-            let mean_diff = diff_sum as f64 / cur.len().max(1) as f64;
-            visual_change = mean_diff > 1.8;
-        }
-        let has_event = events.iter().any(|e| {
-            let es = e.source_ms();
-            es >= t - 150 && es <= next_t + 150
-        });
-        active_span_flags.push((t, next_t, visual_change || has_event));
-        prev_luma = Some(cur);
-        t = next_t;
-    }
-
-    // Group into active vs idle runs
-    let mut runs: Vec<(i64, i64, bool)> = Vec::new();
-    for (s, e, active) in active_span_flags {
-        if let Some(last) = runs.last_mut() {
-            if last.2 == active {
-                last.1 = e;
-                continue;
-            }
-        }
-        runs.push((s, e, active));
-    }
-
-    // Merge short idle runs back into active clips; accelerate long idle runs
-    let mut clips: Vec<Clip> = Vec::new();
-    for (s, e, active) in runs {
-        let speed = if !active && (e - s) >= min_idle_ms {
-            fast_speed.clamp(1.5, 12.0)
-        } else {
-            1.0
-        };
-        if let Some(last) = clips.last_mut() {
-            if (last.speed - speed).abs() < 1e-6 && last.end_ms == s {
-                last.end_ms = e;
-                continue;
-            }
-        }
-        clips.push(Clip {
-            start_ms: s,
-            end_ms: e,
-            speed,
-        });
-    }
-
-    Ok(clips)
-}
-
-fn downsample_luma(img: &image::RgbaImage) -> Vec<u8> {
-    let small = image::imageops::thumbnail(img, 64, 36);
-    small
-        .pixels()
-        .map(|p| ((77 * p[0] as u32 + 150 * p[1] as u32 + 29 * p[2] as u32) >> 8) as u8)
         .collect()
 }

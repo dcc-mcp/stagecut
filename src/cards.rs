@@ -1,5 +1,7 @@
 //! Native Rust motion graphics cards: TitleCard, OutroCard, LowerThird, VlogStamp, CodeCard, DiffCard.
 
+pub(crate) mod readout;
+
 use std::path::Path;
 
 use image::{imageops, RgbaImage};
@@ -72,6 +74,9 @@ pub(crate) fn draw_card_overlay(
     let scale = (w.min(h) as f32 / 720.0).clamp(0.5, 2.2);
 
     match card {
+        CardSpec::Readout { title, rows, position } => {
+            readout::draw(img, fonts, title, rows, *position, accent, opacity);
+        }
         CardSpec::TitleCard {
             title,
             subtitle,
