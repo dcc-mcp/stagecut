@@ -371,6 +371,7 @@ impl Compositor {
                 });
             }
         }
+        let mut mapped = Vec::new();
         for mask in opaque {
             let r = mask.rect;
             let [x, y, w, h] = view.map_rect(r.x, r.y, r.width, r.height);
@@ -380,9 +381,13 @@ impl Compositor {
             let bottom = (y + h).min((region.y + region.height) as f64);
             if right > left && bottom > top {
                 let rect = Rect { x: left, y: top, width: right - left, height: bottom - top };
-                apply_redaction(&mut out, rect, mask.style);
+                mapped.push(Mask { rect, ..mask });
             }
         }
+        crate::effects::apply_masks_inside(
+            &mut out, mapped.into_iter(),
+            [region.x, region.y, region.x + region.width, region.y + region.height],
+        );
         for (at, pixel) in corners {
             out[at] = pixel;
         }

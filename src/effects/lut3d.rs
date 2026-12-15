@@ -93,7 +93,11 @@ impl CubeLut3D {
         let mut data = Vec::new();
 
         for line in input.trim_start_matches('\u{feff}').lines() {
-            let trimmed = line.split('#').next().unwrap_or_default().trim();
+            let mut quoted = false;
+            let trimmed = line.split(|ch| {
+                if ch == '"' { quoted = !quoted; }
+                ch == '#' && !quoted
+            }).next().unwrap_or_default().trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }

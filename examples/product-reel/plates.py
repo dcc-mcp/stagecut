@@ -4,6 +4,7 @@ import math
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import cv2
 import moderngl as gl
@@ -171,43 +172,44 @@ def formats(t):
 
 for name, duration, draw in [("layers", 3, stack), ("wall", 2, wall), ("formats", 4, formats)]:
     out = OUT / (name + ".mp4")
-    if out.exists():
-        continue
-    with subprocess.Popen(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-n",
-            "-f",
-            "rawvideo",
-            "-s",
-            f"{W}x{H}",
-            "-r",
-            "60",
-            "-pix_fmt",
-            "rgb24",
-            "-i",
-            "pipe:0",
-            "-vf",
-            "vflip,format=yuv420p",
-            "-c:v",
-            "h264_nvenc",
-            "-preset",
-            "p5",
-            "-cq",
-            "14",
-            "-b:v",
-            "0",
-            "-bf",
-            "0",
-            str(out),
-        ],
-        stdin=subprocess.PIPE,
-    ) as pipe:
-        for frame in range(duration * 60):
-            draw(frame / (duration * 60 - 1))
-            pipe.stdin.write(fb.read(components=3, alignment=1))
-        pipe.stdin.close()
-        if pipe.wait():
-            raise RuntimeError(out)
+    with TemporaryDirectory(dir=OUT) as tmp:
+        staged = Path(tmp) / out.name
+        with subprocess.Popen(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-n",
+                "-f",
+                "rawvideo",
+                "-s",
+                f"{W}x{H}",
+                "-r",
+                "60",
+                "-pix_fmt",
+                "rgb24",
+                "-i",
+                "pipe:0",
+                "-vf",
+                "vflip,format=yuv420p",
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p5",
+                "-cq",
+                "14",
+                "-b:v",
+                "0",
+                "-bf",
+                "0",
+                str(staged),
+            ],
+            stdin=subprocess.PIPE,
+        ) as pipe:
+            for frame in range(duration * 60):
+                draw(frame / (duration * 60 - 1))
+                pipe.stdin.write(fb.read(components=3, alignment=1))
+            pipe.stdin.close()
+            if pipe.wait():
+                raise RuntimeError(out)
+        staged.replace(out)

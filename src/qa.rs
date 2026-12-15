@@ -225,29 +225,13 @@ pub fn lint_screenplay(
         }
 
         // 4d. Warn when single-source-only overlays are attached to a multi-scene screenplay
-        let mut ignored = Vec::new();
         if !screenplay.edit.camera.is_empty() {
-            ignored.push("edit.camera");
-        }
-        if !screenplay.edit.spotlights.is_empty() {
-            ignored.push("edit.spotlights");
-        }
-        if !screenplay.edit.highlights.is_empty() {
-            ignored.push("edit.highlights");
-        }
-        if !screenplay.edit.insets.is_empty() {
-            ignored.push("edit.insets");
-        }
-        if !ignored.is_empty() {
             issues.push(LintIssue {
                 code: "multi_scene_ignored_overlay",
                 severity: LintSeverity::Warning,
                 at_ms: 0,
-                message: format!(
-                    "Multi-scene screenplay defines {} which only bind to single-source recording coordinates and are not applied to edit.scenes",
-                    ignored.join(", ")
-                ),
-                fix: "Use a single-source screenplay for pointer/spotlight/camera/inset walkthroughs, or pre-render the UI clip with overlays and stitch it into edit.sources".into(),
+                message: "Multi-scene timelines ignore edit.camera".into(),
+                fix: "Use per-scene ken_burns or a single recording with camera keyframes".into(),
             });
         }
 

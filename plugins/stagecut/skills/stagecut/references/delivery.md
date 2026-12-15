@@ -51,7 +51,7 @@ Probe first, then perform two-pass loudness normalization, retry AAC with additi
 ## Template intake
 
 ~~~sh
-stagecut template launch-cut.json --json
+stagecut template templates/launch-cut.json --json
 stagecut template "$URL" --json
 stagecut template "$URL" --sha256 "$TRUSTED_SHA256" --input hero=hero.mp4 --input detail=detail.mp4 -o story.json --json
 stagecut validate story.json --json
@@ -92,3 +92,9 @@ stagecut render revised.json --start-ms 0 --end-ms 10000 -o review.mp4
 
 Slice reports exclude the cover. Preview files have their own cover and audio padding.
 Render the complete approved timeline for delivery. Do not concatenate the previews.
+
+## Browser preflight
+
+Use the workspace-authorized project route. DCC-CUA can attach to an approved existing Chrome profile without an extension. Check extension pairing separately. Bind the exact native window and browser tab. On a fresh request use the current task schema and read back each mutation. For prefilled rich text, use the supported replace option and verify the whole value. If Chrome requests remote debugging consent, the user must respond. Never infer success from a process ID, a clicked button or an expired session.
+
+An upload requires a file-input reference that advertises file selection. A visible selector button alone cannot accept a path. Where the existing-profile route explicitly supports the native file-dialog helper, verify the owner HWND, dialog identity, file filter, path readback and destination channel. An isolated browser may prohibit native dialogs. Do not republish a video when completion is unknown. Verify the public video ID, title and channel before linking it.

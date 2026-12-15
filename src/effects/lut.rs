@@ -93,7 +93,8 @@ mod tests {
     const SWAP:&str="TITLE \"RGB to BGR\"\nLUT_3D_SIZE 2\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1";
     #[test]
     fn interpolation_preserves_alpha_and_ungraded_side() {
-        let cube = Cube::parse_str(SWAP).unwrap();
+        let cube = Cube::parse_str(&SWAP.replace("RGB to BGR", "Look #2")).unwrap();
+        assert_eq!(cube.title, "Look #2");
         let mut img = RgbaImage::from_pixel(9, 2, Rgba([20, 100, 220, 70]));
         apply(&cube, &mut img, 0.5, 5, true);
         assert_eq!(img[(1, 0)].0, [120, 100, 120, 70]);

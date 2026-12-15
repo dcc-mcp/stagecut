@@ -13,7 +13,7 @@ Start with [Launch Cut](launch-cut.json) for a small two-input edit. Use the [fu
 
 ## Author a template
 
-The JSON envelope has exactly three keys. Set version to 1, choose a short name and put a normal version 1 screenplay under screenplay. Replace all filesystem fields (path, image, logo, font_path and directory) with slot:NAME. Names allow ASCII letters, digits, hyphens and underscores. Repeat a slot to reuse its asset. The command reports required names in deterministic order. Placeholders cannot substitute arbitrary JSON, expressions or command lines.
+The JSON envelope has exactly three keys. Set version to 1, choose a short name and put a normal version 1 screenplay under screenplay. Replace all filesystem fields (path, image, logo, font_path, lut_path and directory) with slot:NAME. Names allow ASCII letters, digits, hyphens and underscores. Repeat a slot to reuse its asset. The command reports required names in deterministic order. Placeholders cannot substitute arbitrary JSON, expressions or command lines.
 
 ~~~sh
 stagecut template templates/launch-cut.json --json

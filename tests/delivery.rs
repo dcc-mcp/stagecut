@@ -151,3 +151,21 @@ fn preserve_subframe_times_and_project_asset_anchors() {
         assert!(std::path::Path::new(doc.pointer(field).unwrap().as_str().unwrap()).is_absolute());
     }
 }
+
+#[test]
+fn supported_scene_overlays_are_not_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.png"), []).unwrap();
+    let mut data = scene();
+    let rect = json!({"x":10,"y":10,"width":40,"height":30});
+    data["edit"]["spotlights"] = json!([{"start_ms":0,"end_ms":200,"rect":rect}]);
+    data["edit"]["highlights"] = data["edit"]["spotlights"].clone();
+    data["edit"]["insets"] = json!([{"start_ms":0,"end_ms":200,"source_rect":rect}]);
+    let sp = serde_json::from_value(data).unwrap();
+    let story = CompiledStory::compile_auto(&sp, &dir.path().join("story.json")).unwrap();
+    let lint = stagecut::qa::lint_screenplay(&story, &sp, None);
+    assert!(!lint
+        .issues
+        .iter()
+        .any(|issue| issue.code == "multi_scene_ignored_overlay"));
+}

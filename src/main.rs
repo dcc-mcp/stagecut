@@ -1322,13 +1322,16 @@ fn run_project_action(action: ProjectAction, compact: bool) -> Result<()> {
                 );
             }
             let (bundle, tl) = OtiodBundle::open(&project)?;
-            let sp = stagecut::template::resolve_project_assets(&otio_to_screenplay(&tl)?, &bundle.root)?;
+            let mut sp = otio_to_screenplay(&tl)?;
             let out_dir = output
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| std::path::Path::new("."));
             if !out_dir.exists() {
                 std::fs::create_dir_all(out_dir)?;
+            }
+            if out_dir.canonicalize()? != bundle.root.canonicalize()? {
+                sp = stagecut::template::resolve_project_assets(&sp, &bundle.root)?;
             }
             let mut tmp = tempfile::NamedTempFile::new_in(out_dir)?;
             serde_json::to_writer_pretty(&mut tmp, &sp)?;

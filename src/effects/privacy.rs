@@ -4,7 +4,13 @@ use crate::screenplay::Rect;
 use image::{imageops, Rgba, RgbaImage};
 
 pub(crate) fn frost(img: &mut RgbaImage, rect: Rect) {
+    let bounds = [0, 0, img.width(), img.height()];
+    frost_inside(img, rect, bounds);
+}
+
+pub(crate) fn frost_inside(img: &mut RgbaImage, rect: Rect, bounds: [u32; 4]) {
     let (w, h) = img.dimensions();
+    let [left_limit, top_limit, right_limit, bottom_limit] = bounds;
     let x0 = (rect.x.floor() as u32).min(w);
     let y0 = (rect.y.floor() as u32).min(h);
     let x1 = ((rect.x + rect.width).ceil() as u32).min(w);
@@ -31,9 +37,13 @@ pub(crate) fn frost(img: &mut RgbaImage, rect: Rect) {
         }
     }
     let blurred = soft_blur(&patch, 7. * scale);
-    for y in y0.saturating_sub(feather)..y1.saturating_add(feather).min(h) {
+    for y in y0.saturating_sub(feather).max(top_limit)
+        ..y1.saturating_add(feather).min(h).min(bottom_limit)
+    {
         let dy = y.abs_diff(y.clamp(y0, y1 - 1)) as f32;
-        for x in x0.saturating_sub(feather)..x1.saturating_add(feather).min(w) {
+        for x in x0.saturating_sub(feather).max(left_limit)
+            ..x1.saturating_add(feather).min(w).min(right_limit)
+        {
             let dx = x.abs_diff(x.clamp(x0, x1 - 1)) as f32;
             let t = ((dx * dx + dy * dy).sqrt() / feather as f32).min(1.);
             let mix = 1. - t * t * (3. - 2. * t);
@@ -86,5 +96,24 @@ mod tests {
         assert_eq!(a[(8, 7)][3], 255);
         assert!(a[(7, 15)][0] < a[(4, 15)][0]);
         assert!(a[(18, 18)][0].abs_diff(a[(18, 18)][2]) <= 6);
+    }
+    #[test]
+    fn feather_respects_content_bounds() {
+        let mut img = RgbaImage::from_pixel(100, 80, Rgba([220, 220, 220, 255]));
+        let before = img.clone();
+        frost_inside(
+            &mut img,
+            Rect {
+                x: 15.,
+                y: 15.,
+                width: 25.,
+                height: 30.,
+            },
+            [15, 15, 90, 70],
+        );
+        assert_eq!(img[(14, 26)], before[(14, 26)]);
+        assert_eq!(img[(26, 14)], before[(26, 14)]);
+        assert_ne!(img[(15, 15)], before[(15, 15)]);
+        assert_ne!(img[(40, 22)], before[(40, 22)]);
     }
 }

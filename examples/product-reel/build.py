@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from editorial import commands, timeline
 from look import snow_cube
@@ -39,11 +40,19 @@ SOURCES = dict(
     browser="browser-tutorial",
     install="install-offline-skills",
 )
+
+
+def media_path(path):
+    try:
+        return Path(os.path.relpath(path, OUT)).as_posix()
+    except ValueError:
+        return path.resolve().as_posix()
+
+
 sources = {
-    k: dict(path=Path(os.path.relpath(ROOT / "assets/showcase" / f"{v}.mp4")).as_posix())
-    for k, v in SOURCES.items()
+    k: dict(path=media_path(ROOT / "assets/showcase" / f"{v}.mp4")) for k, v in SOURCES.items()
 }
-sources["outdoor"] = {"path": outdoor.as_posix()}
+sources["outdoor"] = {"path": media_path(outdoor)}
 sources.update({key: dict(path=key + ".mp4") for key in ("layers", "wall", "formats", "inset")})
 
 
@@ -351,7 +360,10 @@ def assemble(lang):
     f.write()
 
 
-if not Path("bach.wav").exists():
-    render("bach.wav")
+# This is generated audio. Always replace it atomically after successful synthesis.
+with TemporaryDirectory(dir=OUT) as tmp:
+    score = Path(tmp) / "bach.wav"
+    render(score)
+    score.replace("bach.wav")
 for locale in ("en", "zh"):
     assemble(locale)

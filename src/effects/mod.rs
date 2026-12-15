@@ -135,6 +135,11 @@ impl Mask {
 /// Opaque regions take precedence even if a larger blur is listed first.
 /// Restore them after filtering so insets also see the exact mask.
 pub(crate) fn apply_masks(img: &mut RgbaImage, masks: impl Iterator<Item = Mask> + Clone) {
+    let bounds = [0, 0, img.width(), img.height()];
+    apply_masks_inside(img, masks, bounds);
+}
+
+pub(crate) fn apply_masks_inside(img: &mut RgbaImage, masks: impl Iterator<Item = Mask> + Clone, bounds: [u32; 4]) {
     // Seal *all* secrets before the first neighbouring sample. Otherwise
     // the halo of one rectangle could carry pixels out of an adjacent one.
     let opaque = masks.clone().filter(|m| m.style.opaque());
@@ -145,7 +150,7 @@ pub(crate) fn apply_masks(img: &mut RgbaImage, masks: impl Iterator<Item = Mask>
         mask.apply(img);
     }
     for mask in opaque.clone().filter(|m| m.style == RedactionStyle::Frosted) {
-        mask.apply(img);
+        privacy::frost_inside(img, mask.rect, bounds);
     }
     for mask in opaque.filter(|m| m.style == RedactionStyle::SolidBlack) {
         mask.apply(img);

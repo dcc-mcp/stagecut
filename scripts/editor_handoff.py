@@ -59,9 +59,23 @@ def build(args):
         )
     master_url = master.as_uri()
     records = []
+    originals = {}
+    phase_is_aligned = True
     for i, (cut, scene) in enumerate(zip(plan["scenes"], scenes, strict=True)):
         start = cut["start_frame"]
         frames = cut["end_frame"] - start
+        if scene["kind"] == "clip":
+            duration = Fraction(scene["end_ms"] - scene["start_ms"]) / Fraction(
+                str(scene.get("speed", 1))
+            )
+        else:
+            duration = Fraction(scene.get("duration_ms") or 0)
+        aligned = phase_is_aligned
+        phase_is_aligned &= (
+            bool(duration)
+            and not scene.get("speed_ramp")
+            and (duration * fps / 1000).denominator == 1
+        )
         if frames == 0:
             continue
         url = master_url
@@ -71,16 +85,39 @@ def build(args):
         if (
             args.sources
             and scene["kind"] == "clip"
+            and aligned
+            and scene["start_ms"] * fps % 1000 == 0
             and scene.get("speed", 1) == 1
             and not scene.get("speed_ramp")
         ):
             src = args.screenplay.parent / sources[scene["source"]]["path"]
-            url = src.resolve().as_uri()
-            source_frame = round(scene["start_ms"] * fps / 1000)
-            available = None
-        ref = otio.schema.ExternalReference(
-            target_url=url, available_range=span(0, available, fps) if available else None
-        )
+            if src not in originals:
+                originals[src] = run(
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=avg_frame_rate,r_frame_rate,nb_frames,start_time",
+                    "-of",
+                    "json",
+                    src,
+                )["streams"][0]
+            stream = originals[src]
+            count = stream.get("nb_frames", "")
+            offset = scene["start_ms"] * fps // 1000
+            # Preserve baked samples for mixed cadence, unknown lengths and partial cuts.
+            if (
+                stream.get("avg_frame_rate") == stream.get("r_frame_rate") == f"{fps}/1"
+                and stream.get("start_time", "0") in ("0", "0.000000")
+                and count.isdigit()
+                and offset + frames <= int(count)
+            ):
+                url = src.resolve().as_uri()
+                source_frame = offset
+                available = int(count)
+        ref = otio.schema.ExternalReference(target_url=url, available_range=span(0, available, fps))
         clip = otio.schema.Clip(
             name=f"{i + 1:03} {cut['source'] or cut['kind']}",
             media_reference=ref,

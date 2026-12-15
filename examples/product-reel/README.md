@@ -18,7 +18,7 @@ Swap in a hero shot of at least 5 seconds and a detail of at least 3 seconds. Re
 
 ## Reproduce the full project
 
-Run from the repository root with uv, a compatible StageCut binary on PATH and its shared libraries. The example artwork generator uses Windows fonts (Arial, Microsoft YaHei Bold and Cascadia Mono), a standalone OpenGL 3.3 context, and the FFmpeg CLI. New plates use NVIDIA H.264 encoding. Supply --plates with a folder containing layers.mp4, wall.mp4 and formats.mp4 to reuse those inputs without a GPU. The built-in StageCut renderer works without the external NVIDIA encoder. Choose an empty output directory.
+Run from the repository root with uv, a compatible StageCut binary on PATH and its shared libraries. The example artwork generator uses Windows fonts (Arial, Microsoft YaHei Bold and Cascadia Mono), a standalone OpenGL 3.3 context, and the FFmpeg CLI. New plates use NVIDIA H.264 encoding. Supply --plates with a folder containing layers.mp4 (at least 3 s), wall.mp4 (at least 2 s) and formats.mp4 (at least 4 s) to reuse those inputs without a GPU. The built-in StageCut renderer works without the external NVIDIA encoder. Choose an empty output directory.
 
 ~~~sh
 uv run examples/product-reel/reproduce.py build/new-reel --nvenc
@@ -57,13 +57,15 @@ To publish a reusable remote template, host only the slot-only JSON at a direct 
 
 ## Editor handoff
 
+Install ffprobe on PATH before running the adapter commands.
+
 ~~~sh
 uv run scripts/editor_handoff.py build/new-reel/film-en.json launch.mp4 -o launch.otio
 uv run scripts/editor_handoff.py build/new-reel/film-en.json launch.mp4 -o launch.xml
 uv run scripts/editor_handoff.py build/new-reel/film-en.json launch.mp4 -o launch.fcpxml
 ~~~
 
-Use the StageCut MP4 master with its leading cover frame. The timeline excludes that cover. Each shot references the corresponding section of the rendered movie, with a continuous mix. OTIO carries StageCut metadata. Legacy Final Cut XML and FCPXML provide interchange options for desktop editors. For normal-speed sources --sources substitutes original media, losing baked reframing and annotations on those shots. Retimed and generated shots stay baked. CMX EDL export is video-only and limited to 30 fps or lower. Check results in the target editor before relying on a conform. The script checks cut positions, duration and source starts with the adapter. It does not operate an editor or translate native effect parameters.
+Use the StageCut MP4 master with its leading cover frame. The timeline excludes that cover. Each shot references the corresponding section of the rendered movie, with a continuous mix. OTIO carries StageCut metadata. Legacy Final Cut XML and FCPXML provide interchange options for desktop editors. For frame-aligned, normal-speed sources with matching cadence and known frame count, --sources substitutes original media, losing baked reframing and annotations on those shots. Retimed and generated shots stay baked. CMX EDL export is video-only and limited to 30 fps or lower. Check results in the target editor before relying on a conform. The script checks cut positions, duration and source starts with the adapter. It does not operate an editor or translate native effect parameters.
 
 See the [delivery guide](../../plugins/stagecut/skills/stagecut/references/delivery.md) for the live encoder and file profiles, optional audio mastering and platform-specific checks.
 

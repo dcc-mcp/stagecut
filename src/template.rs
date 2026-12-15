@@ -30,10 +30,16 @@ pub struct Report {
     output: Option<PathBuf>,
 }
 
+fn https(source: &str) -> bool {
+    source
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+}
+
 fn read(source: &str) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    if source.starts_with("https://") {
-        let uri = source
+    if https(source) {
+        let uri = format!("https://{}", &source[8..])
             .parse::<ureq::http::Uri>()
             .context("Invalid template URL")?;
         let authority = uri.authority().context("Missing template host")?;
@@ -109,7 +115,12 @@ pub fn resolve_project_assets(story: &Screenplay, base: &Path) -> Result<Screenp
         if !path.is_empty() && !Path::new(path).is_absolute() && !path.contains("://") {
             let source = base.join(&*path);
             if source.exists() {
-                *path = std::path::absolute(source)?.to_string_lossy().into_owned();
+                *path = std::path::absolute(source)?
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| {
+                        anyhow::anyhow!("Project asset path cannot be represented as UTF-8")
+                    })?;
             }
         }
         Ok(())
@@ -122,6 +133,14 @@ fn substitute(
     bindings: &BTreeMap<String, String>,
     slots: &mut BTreeSet<String>,
 ) -> Result<()> {
+    if value.pointer("/recording/path").and_then(Value::as_str) == Some("")
+        && value
+            .pointer("/edit/scenes")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+    {
+        value["recording"].as_object_mut().unwrap().remove("path");
+    }
     visit_assets(value, &mut |path| {
         let slot = path
             .strip_prefix("slot:")
@@ -149,7 +168,7 @@ pub fn load(
     inputs: &[String],
     output: Option<&Path>,
 ) -> Result<Report> {
-    if source.starts_with("https://") && output.is_some() && digest.is_none() {
+    if https(source) && output.is_some() && digest.is_none() {
         bail!("Remote materialization requires --sha256 from a trusted source");
     }
     if output.is_none() && !inputs.is_empty() {
@@ -232,5 +251,20 @@ mod tests {
         assert!(load(name, None, &[], None).is_err());
         assert!(load("http://example.invalid/demo", None, &[], None).is_err());
         assert!(load("https://example.invalid/demo", None, &[], Some(&dest)).is_err());
+    }
+
+    #[test]
+    fn remote_scheme_and_scene_defaults() {
+        assert!(https("HtTpS://example.invalid/template.json"));
+        assert!(!https("http://example.invalid"));
+        let mut value = serde_json::json!({
+            "recording":{"path":""},
+            "edit":{"scenes":[{"kind":"image","path":"slot:poster","duration_ms":250}]}
+        });
+        let mut slots = BTreeSet::new();
+        substitute(&mut value, &BTreeMap::new(), &mut slots).unwrap();
+        assert_eq!(slots, BTreeSet::from(["poster".to_string()]));
+        let mut invalid = serde_json::json!({"edit":{"color":{"lut_path":"private.cube"}}});
+        assert!(substitute(&mut invalid, &BTreeMap::new(), &mut slots).is_err());
     }
 }
