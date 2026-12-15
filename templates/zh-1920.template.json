@@ -1,0 +1,488 @@
+{
+  "version": 1,
+  "name": "StageCut zh-1920",
+  "screenplay": {
+    "version": 1,
+    "edit": {
+      "sources": {
+        "maya": {
+          "path": "slot:maya"
+        },
+        "blender": {
+          "path": "slot:blender"
+        },
+        "install": {
+          "path": "slot:install"
+        },
+        "outdoor": {
+          "path": "slot:outdoor"
+        },
+        "wall": {
+          "path": "slot:wall"
+        }
+      },
+      "scenes": [
+        {
+          "kind": "image",
+          "path": "slot:asset05",
+          "duration_ms": 1500,
+          "fit_mode": "cover"
+        },
+        {
+          "kind": "clip",
+          "source": "wall",
+          "start_ms": 0,
+          "end_ms": 2000,
+          "audio_gain": 0,
+          "speed": 1.3333333333333333,
+          "fit_mode": "cover",
+          "ken_burns": {
+            "kind": "custom",
+            "start_zoom": 1,
+            "end_zoom": 1.04,
+            "start_center": [
+              0.5,
+              0.5
+            ],
+            "end_center": [
+              0.5,
+              0.5
+            ]
+          }
+        },
+        {
+          "kind": "clip",
+          "source": "blender",
+          "start_ms": 2800,
+          "end_ms": 4680,
+          "audio_gain": 0,
+          "speed": 0.94,
+          "fit_mode": "cover",
+          "ken_burns": {
+            "kind": "custom",
+            "start_zoom": 1.03,
+            "end_zoom": 1.07,
+            "start_center": [
+              0.415,
+              0.53
+            ],
+            "end_center": [
+              0.415,
+              0.53
+            ]
+          }
+        },
+        {
+          "kind": "clip",
+          "source": "blender",
+          "start_ms": 2800,
+          "end_ms": 4680,
+          "audio_gain": 0,
+          "speed": 0.94,
+          "fit_mode": "cover",
+          "ken_burns": {
+            "kind": "custom",
+            "start_zoom": 1.03,
+            "end_zoom": 1.07,
+            "start_center": [
+              0.415,
+              0.53
+            ],
+            "end_center": [
+              0.415,
+              0.53
+            ]
+          }
+        },
+        {
+          "kind": "clip",
+          "source": "install",
+          "start_ms": 1340,
+          "end_ms": 3630,
+          "audio_gain": 0,
+          "speed": 0.7633333333333333,
+          "fit_mode": "cover",
+          "ken_burns": {
+            "kind": "custom",
+            "start_zoom": 1.04,
+            "end_zoom": 1.08,
+            "start_center": [
+              0.715,
+              0.51
+            ],
+            "end_center": [
+              0.715,
+              0.51
+            ]
+          },
+          "transition_in": {
+            "kind": "wipe_up",
+            "duration_ms": 330
+          }
+        },
+        {
+          "kind": "image",
+          "path": "slot:asset06",
+          "duration_ms": 1000,
+          "fit_mode": "cover"
+        },
+        {
+          "kind": "clip",
+          "source": "outdoor",
+          "start_ms": 750,
+          "end_ms": 6250,
+          "audio_gain": 0,
+          "speed": 1.0,
+          "fit_mode": "cover",
+          "ken_burns": {
+            "kind": "custom",
+            "start_zoom": 1.01,
+            "end_zoom": 1.05,
+            "start_center": [
+              0.68,
+              0.51
+            ],
+            "end_center": [
+              0.68,
+              0.51
+            ]
+          }
+        },
+        {
+          "kind": "clip",
+          "source": "outdoor",
+          "start_ms": 2450,
+          "end_ms": 3450,
+          "audio_gain": 0,
+          "speed": 1.0,
+          "fit_mode": "cover",
+          "ken_burns": {
+            "kind": "custom",
+            "start_zoom": 1.03,
+            "end_zoom": 1.07,
+            "start_center": [
+              0.69,
+              0.52
+            ],
+            "end_center": [
+              0.69,
+              0.52
+            ]
+          },
+          "color": {
+            "preset": "bw_film"
+          }
+        },
+        {
+          "kind": "clip",
+          "source": "outdoor",
+          "start_ms": 2450,
+          "end_ms": 3450,
+          "audio_gain": 0,
+          "speed": 1.0,
+          "fit_mode": "cover",
+          "ken_burns": {
+            "kind": "custom",
+            "start_zoom": 1.03,
+            "end_zoom": 1.07,
+            "start_center": [
+              0.69,
+              0.52
+            ],
+            "end_center": [
+              0.69,
+              0.52
+            ]
+          },
+          "color": {
+            "preset": "warm_sunset"
+          }
+        },
+        {
+          "kind": "clip",
+          "source": "outdoor",
+          "start_ms": 2450,
+          "end_ms": 3450,
+          "audio_gain": 0,
+          "speed": 1.0,
+          "fit_mode": "cover",
+          "ken_burns": {
+            "kind": "custom",
+            "start_zoom": 1.03,
+            "end_zoom": 1.07,
+            "start_center": [
+              0.69,
+              0.52
+            ],
+            "end_center": [
+              0.69,
+              0.52
+            ]
+          },
+          "color": {
+            "preset": "cinematic_teal_orange"
+          }
+        },
+        {
+          "kind": "clip",
+          "source": "maya",
+          "start_ms": 2440,
+          "end_ms": 3710,
+          "audio_gain": 0,
+          "speed": 1.27,
+          "fit_mode": "cover",
+          "ken_burns": {
+            "kind": "custom",
+            "start_zoom": 1.02,
+            "end_zoom": 1.06,
+            "start_center": [
+              0.5,
+              0.59
+            ],
+            "end_center": [
+              0.5,
+              0.59
+            ]
+          },
+          "transition_in": {
+            "kind": "iris_open",
+            "duration_ms": 330
+          }
+        },
+        {
+          "kind": "clip",
+          "source": "blender",
+          "start_ms": 3260,
+          "end_ms": 4580,
+          "audio_gain": 0,
+          "speed": 1.32,
+          "fit_mode": "cover",
+          "ken_burns": {
+            "kind": "custom",
+            "start_zoom": 1.04,
+            "end_zoom": 1.08,
+            "start_center": [
+              0.42,
+              0.53
+            ],
+            "end_center": [
+              0.42,
+              0.53
+            ]
+          },
+          "transition_in": {
+            "kind": "diagonal_wipe",
+            "duration_ms": 330
+          }
+        },
+        {
+          "kind": "image",
+          "path": "slot:asset07",
+          "duration_ms": 2500,
+          "fit_mode": "cover"
+        }
+      ],
+      "graphics": [
+        {
+          "start_ms": 3000,
+          "end_ms": 5000,
+          "rect": {
+            "x": 0,
+            "y": 1450,
+            "width": 1080,
+            "height": 470
+          },
+          "source": {
+            "kind": "image",
+            "path": "slot:asset08"
+          }
+        },
+        {
+          "start_ms": 5000,
+          "end_ms": 7000,
+          "rect": {
+            "x": 0,
+            "y": 1450,
+            "width": 1080,
+            "height": 470
+          },
+          "source": {
+            "kind": "image",
+            "path": "slot:asset09"
+          }
+        },
+        {
+          "start_ms": 7000,
+          "end_ms": 10000,
+          "rect": {
+            "x": 0,
+            "y": 1450,
+            "width": 1080,
+            "height": 470
+          },
+          "source": {
+            "kind": "image",
+            "path": "slot:asset10"
+          }
+        },
+        {
+          "start_ms": 11000,
+          "end_ms": 16500,
+          "rect": {
+            "x": 0,
+            "y": 1450,
+            "width": 1080,
+            "height": 470
+          },
+          "source": {
+            "kind": "image",
+            "path": "slot:asset11"
+          }
+        },
+        {
+          "start_ms": 16500,
+          "end_ms": 17500,
+          "rect": {
+            "x": 0,
+            "y": 1450,
+            "width": 1080,
+            "height": 470
+          },
+          "source": {
+            "kind": "image",
+            "path": "slot:asset12"
+          }
+        },
+        {
+          "start_ms": 17500,
+          "end_ms": 18500,
+          "rect": {
+            "x": 0,
+            "y": 1450,
+            "width": 1080,
+            "height": 470
+          },
+          "source": {
+            "kind": "image",
+            "path": "slot:asset13"
+          }
+        },
+        {
+          "start_ms": 18500,
+          "end_ms": 19500,
+          "rect": {
+            "x": 0,
+            "y": 1450,
+            "width": 1080,
+            "height": 470
+          },
+          "source": {
+            "kind": "image",
+            "path": "slot:asset14"
+          }
+        },
+        {
+          "start_ms": 19500,
+          "end_ms": 20500,
+          "rect": {
+            "x": 0,
+            "y": 1450,
+            "width": 1080,
+            "height": 470
+          },
+          "source": {
+            "kind": "image",
+            "path": "slot:asset15"
+          }
+        },
+        {
+          "start_ms": 20500,
+          "end_ms": 21500,
+          "rect": {
+            "x": 0,
+            "y": 1450,
+            "width": 1080,
+            "height": 470
+          },
+          "source": {
+            "kind": "image",
+            "path": "slot:asset16"
+          }
+        }
+      ],
+      "highlights": [
+        {
+          "start_ms": 7620,
+          "end_ms": 9950,
+          "rect": {
+            "x": 443,
+            "y": 903,
+            "width": 189,
+            "height": 102
+          },
+          "step": 1,
+          "arrow": "top_left",
+          "label": "Codex"
+        }
+      ],
+      "redactions": [
+        {
+          "start_ms": 7000,
+          "end_ms": 10000,
+          "rect": {
+            "x": 0,
+            "y": 1075,
+            "width": 1080,
+            "height": 106
+          },
+          "style": "frosted"
+        }
+      ],
+      "style": {
+        "accent": "#16B9E6"
+      },
+      "spotlights": [
+        {
+          "start_ms": 5000,
+          "end_ms": 7000,
+          "shape": "ellipse",
+          "dim": 0.77,
+          "feather": 48,
+          "rect": {
+            "x": 104,
+            "y": 524,
+            "width": 872,
+            "height": 872
+          }
+        }
+      ],
+      "luts": [
+        {
+          "path": "slot:asset17",
+          "start_ms": 11800,
+          "end_ms": 16500,
+          "mix": 0.92,
+          "wipe_ms": 2700
+        }
+      ],
+      "sound": {
+        "bgm": {
+          "path": "slot:asset18",
+          "loop_audio": false,
+          "gain": 0.78,
+          "fade_out_ms": 750
+        },
+        "sfx": {
+          "gain": 0.24
+        }
+      },
+      "fade_out_ms": 350
+    },
+    "render": {
+      "width": 1080,
+      "height": 1920,
+      "fps": 60,
+      "fit": true
+    }
+  }
+}

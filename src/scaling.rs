@@ -108,6 +108,9 @@ pub fn catmull_rom(x: f64) -> f64 {
 /// Resample `src` according to `view` into `(out_w, out_h)` using a 4x4 Catmull-Rom
 /// bicubic filter.
 pub fn resample_bicubic(src: &RgbaImage, view: View, out_w: u32, out_h: u32) -> RgbaImage {
+    if out_w == 0 || out_h == 0 {
+        return RgbaImage::new(out_w, out_h);
+    }
     let sw = src.width() as usize;
     let raw_src = src.as_raw();
 
@@ -158,7 +161,7 @@ pub fn resample_bicubic(src: &RgbaImage, view: View, out_w: u32, out_h: u32) -> 
     let row_bytes = (out_w as usize) * 4;
     dst.par_chunks_exact_mut(row_bytes)
         .enumerate()
-        .for_each(|(oy, row_slice)| {
+        .for_each_init(|| vec![[0.0_f64; 4]; sw], |vertical, (oy, row_slice)| {
             let fy = view.top + (oy as f64 + 0.5) * view.step_y - 0.5;
             let iy = fy.floor() as i32;
             let mut sy = [0usize; 4];
@@ -177,18 +180,25 @@ pub fn resample_bicubic(src: &RgbaImage, view: View, out_w: u32, out_h: u32) -> 
                 }
             }
 
+            // Separable Catmull-Rom. Share vertical taps between adjacent
+            // output pixels without allocating a full floating-point image.
+            let first = x_taps[0].0[0].min(x_taps[out_w as usize - 1].0[0]);
+            let last = x_taps[out_w as usize - 1].0[3].max(x_taps[0].0[3]);
+            for (x, result) in vertical.iter_mut().enumerate().take(last + 1).skip(first) {
+                let mut sum = [0.0; 4];
+                for k in 0..4 {
+                    let off = (sy[k] * sw + x) * 4;
+                    for c in 0..4 {
+                        sum[c] += raw_src[off + c] as f64 * wy[k];
+                    }
+                }
+                *result = sum;
+            }
             for (ox, (sx, wx)) in x_taps.iter().enumerate() {
                 let mut acc = [0.0_f64; 4];
-                for ky in 0..4 {
-                    let row_in = sy[ky] * sw * 4;
-                    let w_y = wy[ky];
-                    for kx in 0..4 {
-                        let w = w_y * wx[kx];
-                        let off = row_in + sx[kx] * 4;
-                        acc[0] += raw_src[off] as f64 * w;
-                        acc[1] += raw_src[off + 1] as f64 * w;
-                        acc[2] += raw_src[off + 2] as f64 * w;
-                        acc[3] += raw_src[off + 3] as f64 * w;
+                for k in 0..4 {
+                    for (dst, channel) in acc.iter_mut().zip(vertical[sx[k]]) {
+                        *dst += channel * wx[k];
                     }
                 }
                 let doff = ox * 4;

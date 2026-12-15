@@ -218,6 +218,9 @@ pub enum TypingDisplay {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Edit {
+    /// Timed RGB .cube grades on the canvas before annotations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub luts: Vec<LutCue>,
     /// Optional crop rectangle in full recording pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop: Option<Crop>,
@@ -246,7 +249,8 @@ pub struct Edit {
     /// Keep selected recording regions sharp while dimming or defocusing the surroundings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spotlights: Vec<Spotlight>,
-    /// Applied to the source before any filtering or camera moves. Use opaque masks for secrets.
+    /// Single recording: source pixels before camera moves. Scenes: output canvas
+    /// pixels after transitions and overlays. Use opaque masks for secrets.
     #[serde(default)]
     pub redactions: Vec<Redaction>,
     /// Story-time image layers in output canvas pixels, drawn in list order.
@@ -480,6 +484,20 @@ pub struct Watermark {
     #[serde(default = "default_watermark_margin")]
     #[schemars(range(min = 0, max = 200))]
     pub margin: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LutCue {
+    pub path: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    #[serde(default = "default_one_f32")]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub mix: f32,
+    /// Reveal graded pixels from the left. Zero applies the look immediately.
+    #[serde(default)]
+    pub wipe_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -739,7 +757,7 @@ pub struct Redaction {
     /// Override edit.style.redaction_style for this region.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<RedactionStyle>,
-    /// Source pixels. Blur sigma (default 12) or mosaic block size (default 16).
+    /// Source pixels. Blur sigma (default 14) or mosaic block size (default 16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 4, max = 128))]
     pub strength: Option<u32>,
@@ -752,7 +770,7 @@ pub struct Redaction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RedactionStyle {
-    /// Opaque, source-independent frosted panel.
+    /// Opaque gray privacy core with a feathered, defocused surround.
     #[default]
     Frosted,
     /// Solid opaque black rectangle.
@@ -1175,6 +1193,16 @@ pub enum TransitionKind {
     RgbGlitch,
     /// Sharp 22-degree diagonal slash wipe with bright accent edge.
     DiagonalSlash,
+    WipeLeft,
+    WipeRight,
+    WipeUp,
+    WipeDown,
+    DiagonalWipe,
+    IrisOpen,
+    IrisClose,
+    BarnDoors,
+    Blinds,
+    DipToWhite,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

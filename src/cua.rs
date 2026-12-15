@@ -145,3 +145,50 @@ pub fn ensure(status_only: bool, install: bool) -> Result<Value> {
         .or_else(|| component["version"].as_str());
     Ok(json!({"provider": "dcc-cua", "runtime": runtime, "component": component, "host": host}))
 }
+
+/// These probes disclose neither tab titles nor URLs, and grant no input scope.
+pub fn browser_status() -> Result<Value> {
+    let manifest = response(run(&["cua", "--", "manifest"])?, "dccmcp cua manifest")?;
+    let registry = response(run(&["--output", "json", "list"])?, "dccmcp list")?;
+    Ok(browser_capabilities(&manifest, &registry))
+}
+
+fn browser_capabilities(manifest: &Value, registry: &Value) -> Value {
+    let supports = |key: &str| {
+        manifest["host"]["capabilities"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|value| value.as_str() == Some(key)))
+    };
+    let instances = registry["total"].as_u64();
+    json!({
+        "providers": {
+            "cdp": supports("browser_provider:cdp.v1"),
+            "extension": supports("browser_provider:extension.v1")
+        },
+        "exact_binding": supports("browser_exact_binding"),
+        "file_upload": supports("browser_file_upload"),
+        "registered_instances": instances,
+        "ui_control": match instances {
+            Some(0) => "no_registered_instance",
+            Some(_) => "verify_exact_instance",
+            None => "unknown"
+        },
+        "binding": "unbound",
+        "next": "Check the required project route and bind an authorized exact browser target before observation or input"
+    })
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+    #[test]
+    fn runtime_support_does_not_imply_a_bound_session() {
+        let manifest =
+            json!({"host":{"capabilities":["browser_provider:cdp.v1","browser_file_upload"]}});
+        let report = browser_capabilities(&manifest, &json!({"total":0}));
+        assert_eq!(report["providers"]["cdp"], true);
+        assert_eq!(report["providers"]["extension"], false);
+        assert_eq!(report["ui_control"], "no_registered_instance");
+        assert_eq!(report["binding"], "unbound");
+    }
+}

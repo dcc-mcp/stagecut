@@ -75,8 +75,9 @@ impl Compositor {
         source_frame: &RgbaImage,
         story_ms: f64,
     ) -> RgbaImage {
-        let (out, view, src_work) = self.compose_base(story, source_frame, story_ms, None);
-        self.compose_annotations(out, view, &src_work, story, story_ms)
+        let (mut out, view, src_work) = self.compose_base(story, source_frame, story_ms, None);
+        story.luts.apply(&mut out, story_ms);
+        self.compose_annotations(out, view, Some(&src_work), story, story_ms)
     }
 
     pub(crate) fn compose_with_graphics(
@@ -88,8 +89,9 @@ impl Compositor {
         cache: Option<&mut Option<CachedBase>>,
     ) -> Result<RgbaImage> {
         let (mut out, view, src_work) = self.compose_base(story, source_frame, story_ms, cache);
+        story.luts.apply(&mut out, story_ms);
         graphics.draw(&mut out, story_ms)?;
-        Ok(self.compose_annotations(out, view, &src_work, story, story_ms))
+        Ok(self.compose_annotations(out, view, Some(&src_work), story, story_ms))
     }
 
     /// Apply story-level HUD overlays (captions, timed cards, chapters, watermark, global fades)
@@ -101,31 +103,20 @@ impl Compositor {
         story_ms: f64,
         graphics: &mut Graphics<'_>,
     ) -> Result<RgbaImage> {
-        // Graphics and timed HUD layers are composited first, then opaque privacy masks are
-        // restored in output-canvas coordinates. This keeps sensitive text drawn by an
-        // `edit.graphics` image (or a card) from reappearing over an opaque redaction, and
-        // mirrors the single-source path which re-applies opaque masks after annotations.
+        let view = View {
+            crop_x0: 0, crop_y0: 0, crop_x1: out.width(), crop_y1: out.height(),
+            left: 0.0, top: 0.0, step_x: 1.0, step_y: 1.0,
+        };
+        story.luts.apply(&mut out, story_ms);
+        // Protect the source before copying a PiP or sampling a soft focus.
+        apply_masks(&mut out, active_masks(story, story_ms));
+        let inset = story.insets.iter()
+            .any(|i| is_interval_active(story_ms, i.start_ms, i.end_ms))
+            .then(|| out.clone());
+        SpotlightPass::at(out.dimensions(), view, &story.spotlights, &self.cursor_track,
+            story_ms, story.reduced_motion).apply(&mut out);
         graphics.draw(&mut out, story_ms)?;
-        let scale_ui = (story.output_height as f32 / 540.0).clamp(0.6, 2.0);
-        out = self.compose_hud_layers(out, None, story, story_ms, scale_ui, None);
-        let (cw, ch) = out.dimensions();
-        for mask in active_masks(story, story_ms) {
-            let x0 = mask.rect.x.clamp(0.0, cw as f64);
-            let y0 = mask.rect.y.clamp(0.0, ch as f64);
-            let x1 = (mask.rect.x + mask.rect.width).clamp(0.0, cw as f64);
-            let y1 = (mask.rect.y + mask.rect.height).clamp(0.0, ch as f64);
-            if x1 > x0 && y1 > y0 {
-                let rect = Rect {
-                    x: x0,
-                    y: y0,
-                    width: x1 - x0,
-                    height: y1 - y0,
-                };
-                apply_redaction(&mut out, rect, mask.style);
-            }
-        }
-        apply_story_fades(&mut out, story, story_ms);
-        Ok(out)
+        Ok(self.compose_annotations(out, view, inset.as_ref(), story, story_ms))
     }
 
     fn compose_base<'a>(
@@ -241,7 +232,7 @@ impl Compositor {
         &self,
         mut out: RgbaImage,
         view: View,
-        src_work: &RgbaImage,
+        src_work: Option<&RgbaImage>,
         story: &CompiledStory,
         story_ms: f64,
     ) -> RgbaImage {
@@ -360,7 +351,13 @@ impl Compositor {
             );
         }
 
-        out = self.compose_hud_layers(out, Some(view), story, story_ms, scale_ui, Some(src_work));
+        out = self.compose_hud_layers(out, Some(view), story, story_ms, scale_ui, src_work);
+
+        if !story.compiled_scenes.is_empty() {
+            apply_masks(&mut out, active_masks(story, story_ms).filter(|m| m.style.opaque()));
+            apply_story_fades(&mut out, story, story_ms);
+            return out;
+        }
 
         // 6. Restore opaque masks over annotations, without drawing outside the camera view.
         let region = story.output_region;
@@ -374,6 +371,7 @@ impl Compositor {
                 });
             }
         }
+        let mut mapped = Vec::new();
         for mask in opaque {
             let r = mask.rect;
             let [x, y, w, h] = view.map_rect(r.x, r.y, r.width, r.height);
@@ -383,9 +381,13 @@ impl Compositor {
             let bottom = (y + h).min((region.y + region.height) as f64);
             if right > left && bottom > top {
                 let rect = Rect { x: left, y: top, width: right - left, height: bottom - top };
-                apply_redaction(&mut out, rect, mask.style);
+                mapped.push(Mask { rect, ..mask });
             }
         }
+        crate::effects::apply_masks_inside(
+            &mut out, mapped.into_iter(),
+            [region.x, region.y, region.x + region.width, region.y + region.height],
+        );
         for (at, pixel) in corners {
             out[at] = pixel;
         }
@@ -790,55 +792,10 @@ pub fn apply_redaction(img: &mut RgbaImage, rect: Rect, style: RedactionStyle) {
     Mask { rect, style, strength: None }.apply(img);
 }
 
-/// Apply a source-independent frosted-glass privacy mask.
-///
-/// The region is filled with a subtle source-independent diagonal frosted gradient
-/// and a translucent rim so no source pixel inside the region leaks into the output.
+/// Opaque privacy core with a defocused neutral surround. Never sample the
+/// original pixels in the protected rectangle, even along a fractional edge.
 pub fn apply_frosted_redaction(img: &mut RgbaImage, rect: Rect) {
-    let iw = img.width() as i32;
-    let ih = img.height() as i32;
-    let x0 = (rect.x.floor() as i32).clamp(0, iw);
-    let y0 = (rect.y.floor() as i32).clamp(0, ih);
-    let x1 = ((rect.x + rect.width).ceil() as i32).clamp(0, iw);
-    let y1 = ((rect.y + rect.height).ceil() as i32).clamp(0, ih);
-    let rw = (x1 - x0) as usize;
-    let rh = (y1 - y0) as usize;
-    if rw == 0 || rh == 0 {
-        return;
-    }
-
-    // Subtle diagonal frosted-glass gradient + rim over the source-independent base
-    // so the panel reads as intentional frosted glass without leaking source pixels.
-    let veil_rgb = [245.0_f32, 248.0_f32, 255.0_f32];
-    let veil_a = 0.05_f32;
-    let inv_a = 1.0 - veil_a;
-    let inv_w = 1.0 / (rw.saturating_sub(1).max(1) as f32);
-    let inv_h = 1.0 / (rh.saturating_sub(1).max(1) as f32);
-    for y in 0..rh {
-        let fy = y as f32 * inv_h;
-        for x in 0..rw {
-            let t = (x as f32 * inv_w + fy) * 0.5;
-            let g0 = 164.0 + (180.0 - 164.0) * t;
-            let g1 = 173.0 + (188.0 - 173.0) * t;
-            let g2 = 190.0 + (204.0 - 190.0) * t;
-            let r = (g0 * inv_a + veil_rgb[0] * veil_a).round().clamp(0.0, 255.0) as u8;
-            let g = (g1 * inv_a + veil_rgb[1] * veil_a).round().clamp(0.0, 255.0) as u8;
-            let b = (g2 * inv_a + veil_rgb[2] * veil_a).round().clamp(0.0, 255.0) as u8;
-            img.put_pixel((x0 + x as i32) as u32, (y0 + y as i32) as u32, Rgba([r, g, b, 255]));
-        }
-    }
-
-    // Crisp translucent glass rim around the redacted panel
-    if let Some(path) = rounded_rect_path(x0 as f32 + 0.5, y0 as f32 + 0.5, (rw as f32 - 1.0).max(1.0), (rh as f32 - 1.0).max(1.0), 5.0) {
-        let mut border = Paint::default();
-        border.anti_alias = true;
-        border.set_color_rgba8(255, 255, 255, 38);
-        let mut stroke = Stroke::default();
-        stroke.width = 1.0;
-        paint_region(img, [x0 as f32, y0 as f32, rw as f32, rh as f32], |pm, offset| {
-            pm.stroke_path(&path, &border, &stroke, offset, None);
-        });
-    }
+    crate::effects::privacy::frost(img, rect);
 }
 
 pub fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<Path> {

@@ -448,6 +448,37 @@ fn installed_skill_roots() -> BTreeSet<PathBuf> {
     )
 }
 
+fn stale_skills_in(
+    roots: &BTreeSet<PathBuf>,
+    version: &str,
+) -> Result<BTreeMap<PathBuf, &'static str>> {
+    let target = stable(version)?;
+    let mut stale = BTreeMap::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        for skill in SKILLS {
+            let dir = root.join(skill);
+            // Local discovery is best-effort. A foreign or unreadable
+            // manifest cannot establish ownership and must never be replaced.
+            let Ok(Some(old)) = skill_version(&dir, skill) else {
+                continue;
+            };
+            if stable(&old)? < target {
+                if let Ok(path) = dir.canonicalize() {
+                    stale.insert(path, skill);
+                }
+            }
+        }
+    }
+    Ok(stale)
+}
+
+pub(super) fn stale_skills(version: &str) -> Result<usize> {
+    Ok(stale_skills_in(&installed_skill_roots(), version)?.len())
+}
+
 fn skills_install_in(
     src: &Path,
     dest: &Path,
@@ -455,23 +486,14 @@ fn skills_install_in(
     roots: &BTreeSet<PathBuf>,
     txn: &mut Transaction,
 ) -> Result<usize> {
-    let mut refreshed = 0;
-    let mut physical = BTreeSet::new();
+    let stale = stale_skills_in(roots, version)?;
     for skill in SKILLS {
-        let initial = src.join(skill);
-        copy_files(&initial, &dest.join(skill), txn)?;
-        for root in roots {
-            let installed = root.join(skill);
-            if let Some(old) = skill_version(&installed, skill)? {
-                let installed = installed.canonicalize()?;
-                if stable(&old)? < stable(version)? && physical.insert(installed.clone()) {
-                    copy_files(&initial, &installed, txn)?;
-                    refreshed += 1;
-                }
-            }
-        }
+        copy_files(&src.join(skill), &dest.join(skill), txn)?;
     }
-    Ok(refreshed)
+    for (installed, name) in &stale {
+        copy_files(&src.join(name), installed, txn)?;
+    }
+    Ok(stale.len())
 }
 
 fn skills_install(src: &Path, dest: &Path, version: &str, txn: &mut Transaction) -> Result<usize> {
@@ -524,7 +546,9 @@ pub(super) fn apply(status: Status) -> Result<Report> {
         reload_required: false,
         bundled_skills: None,
     };
-    if !status.update_available {
+    let skills_only =
+        !status.update_available && status.latest_version == CURRENT && status.outdated_skills > 0;
+    if !status.update_available && !skills_only {
         return Ok(report);
     }
 
@@ -565,6 +589,36 @@ pub(super) fn apply(status: Status) -> Result<Report> {
         )?;
         Ok(path)
     };
+
+    if skills_only {
+        // Recheck ownership and versions after taking the installation lock.
+        // Stage and verify only the required archives. Leave the CLI/DLLs alone.
+        let stale = stale_skills_in(&installed_skill_roots(), CURRENT)?;
+        let mut txn = Transaction {
+            rollback: tempfile::tempdir_in(dir)?,
+            files: Vec::new(),
+        };
+        let names = stale.values().copied().collect::<BTreeSet<_>>();
+        for name in names {
+            let package = get_package(&format!("{name}-{CURRENT}.zip"))?;
+            let source = temp.path().join(name);
+            unpack_zip(&package, &source)?;
+            if skill_version(&source, name)?.as_deref() != Some(CURRENT) {
+                bail!("Official {name} package version does not match the runtime");
+            }
+        }
+        for (installed, name) in stale {
+            if let Err(err) = copy_files(&temp.path().join(name), &installed, &mut txn) {
+                txn.restore()
+                    .with_context(|| format!("Skill refresh failed: {err}"))?;
+                return Err(err);
+            }
+            report.skills_refreshed += 1;
+        }
+        report.reload_required = report.skills_refreshed > 0;
+        report.update_command = None;
+        return Ok(report);
+    }
 
     let runtime = get_package(&archive)?;
     let unpacked = temp.path().join("runtime");
@@ -774,8 +828,16 @@ mod tests {
             rollback: tempfile::tempdir().unwrap(),
             files: Vec::new(),
         };
+        assert_eq!(stale_skills_in(&roots, "0.6.0").unwrap().len(), 2);
+        let damaged = openclaw_skills.join("pr-demo-video");
+        fs::create_dir_all(&damaged).unwrap();
+        fs::write(damaged.join("SKILL.md"), [0xff, 0xfe]).unwrap();
+        assert!(skill_version(&damaged, "pr-demo-video").is_err());
+        assert_eq!(stale_skills_in(&roots, "0.6.0").unwrap().len(), 2);
         let refreshed = skills_install_in(&src, &dest, "0.6.0", &roots, &mut txn).unwrap();
+        assert!(stale_skills_in(&roots, "0.6.0").unwrap().is_empty());
         assert_eq!(refreshed, 2);
+        assert_eq!(fs::read(damaged.join("SKILL.md")).unwrap(), [0xff, 0xfe]);
         assert!(fs::read_to_string(old_stagecut.join("SKILL.md"))
             .unwrap()
             .contains("0.6.0"));

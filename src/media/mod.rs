@@ -6,8 +6,9 @@ pub mod beats;
 pub mod gif;
 pub(crate) mod narration;
 pub mod sfx;
+mod sink;
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::fs;
 use std::io::Write;
 use std::os::raw::{c_int, c_void};
@@ -623,10 +624,10 @@ impl VideoFormat {
         ff.dict_set(opts, "threads", &threads.to_string())?;
         match self {
             Self::Mp4 => {
-                // High-clarity offline bitrate (~4.6 Mbps at 720p/30, ~10.4 Mbps at 1080p/30, 16 Mbps at 4K/30)
+                // High-clarity offline bitrate (~4.6 Mbps at 720p/30, ~10.4 Mbps at 1080p/30, 41 Mbps at 4K/30)
                 // while keeping realtime capture responsive.
                 let bitrate = match profile {
-                    EncodeProfile::Offline => (pixels_per_second / 6).clamp(240_000, 16_000_000),
+                    EncodeProfile::Offline => (pixels_per_second / 6).clamp(240_000, 60_000_000),
                     EncodeProfile::Realtime => (pixels_per_second / 14).clamp(180_000, 8_000_000),
                 };
                 unsafe { codec_ctx_set_bit_rate(video_ctx, bitrate) };
@@ -688,6 +689,10 @@ pub fn available_video_formats() -> Result<Vec<&'static str>> {
         }
     }
     Ok(formats)
+}
+
+fn macroblocks_per_second(width: u32, height: u32, fps: u32) -> u64 {
+    (u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16))).saturating_mul(fps.into())
 }
 
 fn encoded_pixel_rate(format: VideoFormat, width: u32, height: u32, fps: u32) -> Result<i64> {
@@ -1107,8 +1112,9 @@ pub(crate) fn verify_timeline(
     };
     let meta = fs::metadata(path).context("Stat rendered video")?;
     let bytes = meta.len();
-    if bytes == 0 || bytes > MAX_RENDER_BYTES {
-        bail!("Rendered video must be between zero and 100 MiB");
+    // Keep the sharing budget for PR WebM. Local MP4 masters are streamed.
+    if bytes == 0 || (format == VideoFormat::Webm && bytes > MAX_RENDER_BYTES) {
+        bail!("Video must be nonempty and WebM must not exceed 100 MiB");
     }
 
     let info = inspect_video(path)?;
@@ -1185,10 +1191,12 @@ pub(crate) fn verify_timeline(
             (ff.avcodec_parameters_to_context)(codec_ctx, par),
             "Copy verify decoder params",
         )?;
-        ff.check(
-            (ff.avcodec_open2)(codec_ctx, decoder, std::ptr::null_mut()),
-            "Open verify decoder",
-        )?;
+        let mut options = std::ptr::null_mut();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        ff.dict_set(&mut options, "threads", &threads.to_string())?;
+        let status = (ff.avcodec_open2)(codec_ctx, decoder, &mut options);
+        (ff.av_dict_free)(&mut options);
+        ff.check(status, "Open verify decoder")?;
 
         let mut frame = (ff.av_frame_alloc)();
         let _frame_guard = FrameGuard(&mut frame);
@@ -1334,6 +1342,20 @@ pub fn render_screenplay_range(
     narration: Option<&Path>,
     range_ms: Option<(i64, i64)>,
 ) -> Result<RenderReport> {
+    render_with_encoder(story, output_path, narration, range_ms, None)
+}
+
+/// An explicit executable opts into an external FFmpeg NVENC sink.
+pub fn render_with_encoder(
+    story: &CompiledStory,
+    output_path: &Path,
+    narration: Option<&Path>,
+    range_ms: Option<(i64, i64)>,
+    nvenc_ffmpeg: Option<&Path>,
+) -> Result<RenderReport> {
+    if nvenc_ffmpeg.is_some() && !output_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
+        bail!("NVENC requires an MP4 destination");
+    }
     let (start_frame, end_frame, is_slice) = if let Some((s_ms, e_ms)) = range_ms {
         if s_ms < 0 || e_ms <= s_ms {
             bail!("Invalid render range: --start-ms ({s_ms}) must be >= 0 and < --end-ms ({e_ms})");
@@ -1357,6 +1379,11 @@ pub fn render_screenplay_range(
     }
 
     let format = VideoFormat::from_output(output_path)?;
+    if format == VideoFormat::Mp4 && nvenc_ffmpeg.is_none()
+        && macroblocks_per_second(story.output_width, story.output_height, story.fps) > 2_073_600
+    {
+        bail!("Output exceeds OpenH264 Level 5.2 throughput. Use --nvenc-ffmpeg for compatible hardware, lower fps or export WebM");
+    }
     if output_path.exists() {
         bail!("Output file already exists: {}", output_path.display());
     }
@@ -1516,18 +1543,12 @@ pub fn render_screenplay_range(
         compositor.compose_with_graphics(story, src_frame, cover_story_ms, &mut graphics, None)?
     };
 
-    // 2. Encode cover frame + all story frames in `[start_frame..end_frame)` sequentially.
-    let mut encoder = VideoEncoder::for_format(
-        &tmp_path,
-        story.output_width,
-        story.output_height,
-        story.fps,
-        EncodeProfile::Offline,
-        audio_channels,
-        format,
+    // 2. Encode cover frame + all story frames sequentially.
+    let mut encoder = sink::Sink::open(
+        story, &tmp_path, format, nvenc_ffmpeg, prepared_audio, cover_silence_samples as usize,
     )?;
-
     encoder.encode_rgba(&cover_img, 0)?;
+    drop(cover_img);
 
     if !story.compiled_scenes.is_empty() {
         let mut ctx = SceneRenderContext::default();
@@ -1580,11 +1601,6 @@ pub fn render_screenplay_range(
 
             encoder.encode_rgba(&composed, (out_idx + 1) as i64)?;
         }
-    }
-
-    if let Some((pcm, _)) = prepared_audio {
-        encoder.push_audio_silence(cover_silence_samples as usize)?;
-        encoder.push_audio_samples(&pcm)?;
     }
 
     encoder.finish()?;
@@ -1776,44 +1792,70 @@ pub fn render_single_frame(story: &CompiledStory, at_ms: i64, output_path: &Path
 
 /// Compose a single output frame at `at_ms` in memory (used by `frame` and `review-sheet`).
 pub fn compose_frame_at_ms(story: &CompiledStory, at_ms: i64) -> Result<RgbaImage> {
-    if at_ms < 0 || (at_ms as f64) > story.story_duration_ms {
-        bail!("Frame timestamp is outside story");
-    }
-    let compositor = Compositor::new(story);
-    let mut graphics = Graphics::new(&story.graphics);
-    if !story.compiled_scenes.is_empty() {
-        let mut ctx = SceneRenderContext::default();
-        return render_multi_scene_frame(story, &compositor, &mut graphics, &mut ctx, at_ms as f64);
-    }
-    let source_ms = story.story_to_source_ms(at_ms as f64);
-    let mut reader = VideoReader::open(&story.source_path)?;
-    let src_frame = reader.frame_at(source_ms)?;
-    let composed =
-        compositor.compose_with_graphics(story, src_frame, at_ms as f64, &mut graphics, None)?;
-    if !story.clip_transitions.is_empty() {
-        let mut t_reader = VideoReader::open(&story.source_path)?;
-        return apply_clip_transition_if_active(
+    PreviewSession::new(story).frame(at_ms)
+}
+
+/// Shared bounded decode state for a sequence of review frames. Backward
+/// seeks reopen only the affected video. Never retain a sheet of full canvases.
+pub(crate) struct PreviewSession<'a> {
+    story: &'a CompiledStory,
+    compositor: Compositor,
+    graphics: Graphics<'a>,
+    context: SceneRenderContext,
+}
+
+impl<'a> PreviewSession<'a> {
+    pub fn new(story: &'a CompiledStory) -> Self {
+        Self {
             story,
-            &compositor,
-            &mut graphics,
-            &mut t_reader,
-            at_ms as f64,
-            composed,
-        );
+            compositor: Compositor::new(story),
+            graphics: Graphics::new(&story.graphics),
+            context: SceneRenderContext::default(),
+        }
     }
-    Ok(composed)
+
+    pub fn frame(&mut self, at_ms: i64) -> Result<RgbaImage> {
+        let story = self.story;
+        if at_ms < 0 || at_ms as f64 > story.story_duration_ms {
+            bail!("Frame timestamp is outside story");
+        }
+        let ms = at_ms as f64;
+        if !story.compiled_scenes.is_empty() {
+            return render_multi_scene_frame(
+                story, &self.compositor, &mut self.graphics, &mut self.context, ms,
+            );
+        }
+        let source = self.context.inputs.video_frame_at(&story.source_path, story.story_to_source_ms(ms))?;
+        let composed = self.compositor.compose_with_graphics(
+            story, source, ms, &mut self.graphics, None,
+        )?;
+        if !story.clip_transitions.is_empty() {
+            let mut tail = VideoReader::open(&story.source_path)?;
+            return apply_clip_transition_if_active(
+                story, &self.compositor, &mut self.graphics, &mut tail, ms, composed,
+            );
+        }
+        Ok(composed)
+    }
 }
 
 #[derive(Default)]
 struct SceneRenderContext {
-    readers: HashMap<PathBuf, (f64, VideoReader)>,
-    images: HashMap<PathBuf, RgbaImage>,
-    prepared_backdrops: HashMap<(u32, u32, u32, u32), Option<RgbaImage>>,
+    // The outgoing sample is frozen for the entire incoming transition.
+    outgoing: Option<(usize, RgbaImage)>,
+    prepared_backdrops: std::collections::HashMap<(u32, u32, u32, u32), Option<RgbaImage>>,
+    inputs: SceneInputs,
+}
+
+#[derive(Default)]
+struct SceneInputs {
+    readers: VecDeque<(PathBuf, f64, VideoReader)>,
+    images: VecDeque<(PathBuf, RgbaImage)>,
 }
 
 impl SceneRenderContext {
     fn frame_in_backdrop(
-        &mut self,
+        prepared: &mut std::collections::HashMap<(u32, u32, u32, u32), Option<RgbaImage>>,
         bg: &crate::backdrop::CompiledBackdrop,
         src: &RgbaImage,
         w: u32,
@@ -1844,37 +1886,47 @@ impl SceneRenderContext {
         };
         let content = reframe_to_canvas(src, region.width, region.height, fit_mode, ken_burns, progress);
         let key = (region.x, region.y, region.width, region.height);
-        let cached = self
-            .prepared_backdrops
+        let cached = prepared
             .entry(key)
             .or_insert_with(|| bg.prepare(region));
         bg.composite(cached.as_ref(), region, content)
     }
-    fn video_frame_at(&mut self, path: &Path, source_ms: f64) -> Result<RgbaImage> {
-        let key = path.to_path_buf();
-        let needs_reopen = match self.readers.get(&key) {
-            Some((last_ms, _)) => source_ms + 1.0 < *last_ms,
-            None => true,
+}
+
+impl SceneInputs {
+    // Most edits use one active source, two for a compare. Keep the most
+    // recent inputs hot without retaining every 4K title and decoder.
+    fn video_frame_at(&mut self, path: &Path, source_ms: f64) -> Result<&RgbaImage> {
+        // A comparison can sample two positions from one path repeatedly.
+        // Preserve the later decoder when seeking backwards on the other side.
+        let hit = self.readers.iter().enumerate()
+            .filter(|(_, (key, last, _))| key == path && *last <= source_ms)
+            .max_by(|(_, a), (_, b)| a.1.total_cmp(&b.1))
+            .map(|(index, _)| index);
+        let mut entry = match hit.and_then(|i| self.readers.remove(i)) {
+            Some(entry) => entry,
+            None => (path.to_owned(), 0.0, VideoReader::open(path)?),
         };
-        if needs_reopen {
-            let reader = VideoReader::open(path)?;
-            self.readers.insert(key.clone(), (-1.0, reader));
-        }
-        let entry = self.readers.get_mut(&key).unwrap();
-        let img = entry.1.frame_at(source_ms)?.clone();
-        entry.0 = source_ms;
-        Ok(img)
+        entry.1 = source_ms;
+        self.readers.push_front(entry);
+        self.readers.truncate(3);
+        self.readers[0].2.frame_at(source_ms)
     }
 
     fn load_image(&mut self, path: &Path) -> Result<&RgbaImage> {
-        let key = path.to_path_buf();
-        if !self.images.contains_key(&key) {
-            let img = image::open(path)
-                .with_context(|| format!("Decode image {}", path.display()))?
-                .into_rgba8();
-            self.images.insert(key.clone(), img);
-        }
-        Ok(&self.images[&key])
+        let hit = self.images.iter().position(|(key, _)| key == path);
+        let entry = match hit.and_then(|i| self.images.remove(i)) {
+            Some(entry) => entry,
+            None => {
+                let img = image::open(path)
+                    .with_context(|| format!("Decode image {}", path.display()))?
+                    .into_rgba8();
+                (path.to_owned(), img)
+            }
+        };
+        self.images.push_front(entry);
+        self.images.truncate(2);
+        Ok(&self.images[0].1)
     }
 }
 
@@ -1944,11 +1996,11 @@ fn render_single_scene_canvas(
                 local_ms,
                 scene_dur,
             );
-            let src = ctx.video_frame_at(source_path, src_ms)?;
+            let src = ctx.inputs.video_frame_at(source_path, src_ms)?;
             let mut canvas = if let Some(bg) = story.backdrop.as_ref() {
-                ctx.frame_in_backdrop(bg, &src, w, h, *fit_mode, ken_burns.as_ref(), progress)
+                SceneRenderContext::frame_in_backdrop(&mut ctx.prepared_backdrops, bg, src, w, h, *fit_mode, ken_burns.as_ref(), progress)
             } else {
-                reframe_to_canvas(&src, w, h, *fit_mode, ken_burns.as_ref(), progress)
+                reframe_to_canvas(src, w, h, *fit_mode, ken_burns.as_ref(), progress)
             };
             if let Some(grade) = color.as_ref().or(story.color.as_ref()) {
                 let seed = ((scene.story_start_ms + local_ms) * story.fps as f64 / 1000.0).round() as u64;
@@ -1978,11 +2030,11 @@ fn render_single_scene_canvas(
             stylize,
             vibe,
         } => {
-            let src = ctx.load_image(path)?.clone();
+            let src = ctx.inputs.load_image(path)?;
             let mut canvas = if let Some(bg) = story.backdrop.as_ref() {
-                ctx.frame_in_backdrop(bg, &src, w, h, *fit_mode, ken_burns.as_ref(), progress)
+                SceneRenderContext::frame_in_backdrop(&mut ctx.prepared_backdrops, bg, src, w, h, *fit_mode, ken_burns.as_ref(), progress)
             } else {
-                reframe_to_canvas(&src, w, h, *fit_mode, ken_burns.as_ref(), progress)
+                reframe_to_canvas(src, w, h, *fit_mode, ken_burns.as_ref(), progress)
             };
             if let Some(grade) = color.as_ref().or(story.color.as_ref()) {
                 let seed = ((scene.story_start_ms + local_ms) * story.fps as f64 / 1000.0).round() as u64;
@@ -2055,8 +2107,8 @@ fn render_single_scene_canvas(
             let render_side = |side: &CompiledCompareSide, ctx: &mut SceneRenderContext| -> Result<(RgbaImage, String)> {
                 match side {
                     CompiledCompareSide::Image { path, label } => {
-                        let img = ctx.load_image(path)?.clone();
-                        Ok((reframe_to_canvas(&img, w, h, FitMode::Contain, None, 0.0), label.clone()))
+                        let img = ctx.inputs.load_image(path)?;
+                        Ok((reframe_to_canvas(img, w, h, FitMode::Contain, None, 0.0), label.clone()))
                     }
                     CompiledCompareSide::Source {
                         source_path,
@@ -2065,7 +2117,7 @@ fn render_single_scene_canvas(
                         backdrop,
                         color,
                     } => {
-                        let raw = ctx.video_frame_at(source_path, *at_ms as f64)?;
+                        let raw = ctx.inputs.video_frame_at(source_path, *at_ms as f64)?;
                         let mut framed = if let Some(bg) = backdrop {
                             let region = crate::scaling::fitted_region(
                                 crate::scaling::Crop { x: 0, y: 0, width: raw.width(), height: raw.height() },
@@ -2078,11 +2130,11 @@ fn render_single_scene_canvas(
                                 width: region.width,
                                 height: region.height,
                             };
-                            let fitted = reframe_to_canvas(&raw, region.width, region.height, FitMode::Contain, None, 0.0);
+                            let fitted = reframe_to_canvas(raw, region.width, region.height, FitMode::Contain, None, 0.0);
                             let prepared = bg.prepare(region);
                             bg.composite(prepared.as_ref(), region, fitted)
                         } else {
-                            reframe_to_canvas(&raw, w, h, FitMode::Contain, None, 0.0)
+                            reframe_to_canvas(raw, w, h, FitMode::Contain, None, 0.0)
                         };
                         if let Some(grade) = color {
                             crate::effects::color::apply_color_grade(&mut framed, grade, 1);
@@ -2119,9 +2171,11 @@ fn render_multi_scene_frame(
     let t = story_ms.clamp(0.0, story.story_duration_ms);
     let idx = story
         .compiled_scenes
-        .iter()
-        .position(|s| t < s.story_end_ms)
-        .unwrap_or_else(|| story.compiled_scenes.len() - 1);
+        .partition_point(|s| s.story_end_ms <= t)
+        .min(story.compiled_scenes.len() - 1);
+    if ctx.outgoing.as_ref().is_some_and(|(i, _)| *i != idx) {
+        ctx.outgoing = None;
+    }
     let scene = &story.compiled_scenes[idx];
     let local_ms = (t - scene.story_start_ms).max(0.0);
     let mut canvas = render_single_scene_canvas(story, compositor, ctx, scene, local_ms)?;
@@ -2132,9 +2186,15 @@ fn render_multi_scene_frame(
             if local_ms < tr_dur && tr_dur > 1.0 {
                 let prev = &story.compiled_scenes[idx - 1];
                 let prev_local = (prev.story_end_ms - prev.story_start_ms - 1.0).max(0.0);
-                let prev_canvas = render_single_scene_canvas(story, compositor, ctx, prev, prev_local)?;
-                let alpha = (local_ms / tr_dur).clamp(0.0, 1.0);
-                canvas = blend_transition(&prev_canvas, &canvas, tr.kind, alpha);
+                if ctx.outgoing.is_none() {
+                    let frame = render_single_scene_canvas(story, compositor, ctx, prev, prev_local)?;
+                    ctx.outgoing = Some((idx, frame));
+                }
+                if let Some((_, frame)) = &ctx.outgoing {
+                    canvas = blend_transition(frame, &canvas, tr.kind, local_ms / tr_dur);
+                }
+            } else {
+                ctx.outgoing = None;
             }
         }
     }

@@ -31,6 +31,9 @@ Use StageCut (`stagecut`) to turn live desktop/browser/DCC workflows, CLI instal
 
 ## 0. Context Grounding, Guided Intake & Intent Router (Always Run First)
 
+For product films, ask only for missing choices that change the cut. Start with destination, feature to demonstrate, style and language. Offer examples such as a 4K YouTube launch, a vertical Channels tutorial or a live encoder handoff. Use [delivery and templates](references/delivery.md) to select a cadence, mix, scene treatment, reusable template and verification steps. Run `stagecut delivery --json` and `stagecut delivery <target> --source-fps <rate> --style launch --json` when supported. Keep original preferences and avoid repeated questions. Use separate localized cuts if requested. Show actual effects on the same shot before and after, then provide replayable project files and the install command for the selected agent.
+
+
 1. **Read standing preferences & registry**: run `stagecut profile show --json` to inherit the user's preferred backdrop preset, accent color, language, caption theme/position, and SFX defaults. Use `stagecut registry --json` to discover built-in 3D LUTs, stylized shaders, transitions, and parameter ranges.
 2. **Ground in project or media context**:
    - **Code / Repo / PR task**: inspect `README.md`, `Cargo.toml` / `pyproject.toml` / `package.json`, `git diff`, and any `icon.svg` / brand assets to extract real install commands, changed behavior, and brand accent colors.
@@ -98,6 +101,7 @@ python scripts/stagecut.py doctor --json
 - `stagecut doctor --json` verifies replaceable LGPL 2.1 FFmpeg 8.1 shared libraries
   (`libavutil 60`, `libavcodec 62`, `libavformat 62`, `libavfilter 11`, `libswscale 9`). MP4 needs the current StageCut FFmpeg bundle with OpenH264 and AAC.
 - `stagecut annotate` works standalone without FFmpeg.
+- On an explicit update request, run `stagecut update check --json`. A current CLI can still have `outdated_skills > 0`. Apply the same approval policy to Skill-only repairs, check `skills_refreshed` even when `updated` is false, and reload when `reload_required` is true. Do not infer that a registry or browser extension is missing from an older Skill's instructions.
 - Use `stagecut --version` to identify the runtime. StageCut follows `dcc-mcp-update-policy/v1` (`ask` default): a cached `stagecut_update` notice may appear on stderr while `--json` stdout stays unchanged. Run `stagecut update check --json` for a fresh check; when `auto_eligible` is `true` (`policy` is `auto` and `same_major` is `true`), run `stagecut update apply --auto` (which revalidates `auto` + same-major before installing); otherwise ask the user before invoking `stagecut update apply`. Users can opt into automatic same-major updates via `stagecut update policy set auto --yes` (or disable checks with `off` / `STAGECUT_NO_UPDATE_CHECK=1` / `DCC_MCP_DISABLE_UPDATE_CHECK=1`). Updates refresh matching StageCut Skills alongside the runtime; when `reload_required` is true, advise the user/agent to reload the StageCut Skill.
 - If `python scripts/stagecut.py --ensure-runtime --json` reports `"status": "missing"`, ask user consent before bootstrapping the verified StageCut CLI + FFmpeg 8.1 runtime automatically:
 
@@ -118,8 +122,8 @@ python scripts/stagecut.py --install-archive /abs/path/stagecut-<version>-<platf
 
 Use the project-owned DCC-CUA route. Start with `stagecut ensure-cua --status --json`
 and run `stagecut ensure-cua` to start the existing shared host. Use `--yes` when authorized to install or repair its component.
-For application UI use scoped project dcc-cua through the DCC-MCP
-`ui-control` route. Report `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`
+Use the project-owned `dccmcp cua --` runtime for external browsers. For registered
+DCC hosts use scoped `dccmcp ui-control` where advertised. Respect stricter workspace routes. Report `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`
 for the authorized target before the first observation or input. If the route
 or any binding is missing, stop UI work and report the gap. Never switch to a
 generic browser or desktop controller. Record real demonstrations with
@@ -155,8 +159,13 @@ stagecut screenshot --window WINDOW_ID -o /abs/path/raw.png --json
 
 ### Browser recordings and existing capture manifests
 
-For DCC-MCP web, AuroraView and embedded browser demonstrations, bind the
-authorized window with project dcc-cua through DCC-MCP `ui-control` first.
+For external Chrome and Edge, run `stagecut ensure-cua --status --browser --json`.
+The registry lists DCC hosts. An empty registry says nothing about browser attachment.
+Use `dccmcp cua -- list --on-screen` for metadata, then keep one scoped browser task
+through attachment, exact tab binding, action and readback. Report the verified binding
+before observation. Prefer the authorized existing-profile browser_prepare route for a
+signed-in session. Extension availability and pairing are separate. Stop on interruption.
+For an embedded DCC panel, bind the owning application and its advertised UI route.
 Keep observation and input on that route. If the binding fails, stop and
 report the missing prerequisite.
 
@@ -198,7 +207,7 @@ stagecut annotate /abs/path/raw.png /abs/path/annotations.json -o /abs/path/anno
    - **Soft-Blur vs Frosted Privacy Masks (`edit.redactions`)**: use opaque `"style": "frosted"` or `"solid_black"` for personal information, secrets, API keys, tokens, emails, usernames, private chat groups, and account avatars (blur retains source information); reserve `"style": "blur"` (`strength: 12–18`) strictly for non-sensitive cosmetic softening. When masking application sidebars, extend the opaque mask rect all the way to the window bottom edge so neither trailing list rows nor the bottom-left account badge leak, and verify in review PNGs.
    - **Smooth Continuous Pointer & Drag Rhythm**: for interactive Windows window demos, pass `--show-pointer` to `stagecut record --window <HWND>` (or align verified `dcc-cua` click timestamps and coordinates into `recording.events`) so `edit.style.cursor_style: "auto"` renders the animated cursor, pointing hand, expanding click ripples, and drag trails automatically. When recording horizontal/vertical drags (e.g. splitters, sliders, canvas nodes), capture dense `pointermove` events (~25–35 ms spacing) — StageCut tracks consecutive dense moves with 1:1 Catmull-Rom spline continuity rather than resetting spring animations mid-drag. Pair `edit.style.cursor_style: "auto"` and `edit.style.shortcut_style: "keycaps"`.
    - When zooming into a UI panel or parameter editor that drives a visible change elsewhere (such as a 3D Viewport in Maya, Blender, or Houdini), add a live Picture-in-Picture inset (`edit.insets`: `start_ms`, `end_ms`, `source_rect`, `position`, `width_ratio`, `label`) so viewers see both the focused interaction and the real-time result simultaneously.
-   - Default to **30 fps** (`render.fps = 30`, `record --fps 30`, `encode-capture --fps 30`) for smooth real-time playback unless the user explicitly requests a different frame rate or slowdown.
+   - When no delivery target or source rate is known, default to **30 fps** (`render.fps = 30`, `record --fps 30`, `encode-capture --fps 30`) for smooth real-time playback unless the user explicitly requests a different frame rate or slowdown.
    - Keep burned-in segmented chapter bars **opt-in by default** (omit `edit.chapters` unless the user explicitly requests a chaptered progress bar). When requested, `edit.chapters` renders along the **top edge by default** (`edit.style.chapter_bar_position: "top"` so player bottom controls never cover it).
    - Hold on the outcome before fading out. Use `edit.cover.at_ms = 0` for an opening fade, and export a separate thumbnail from the clearest outcome.
 3. Run the **mandatory pre-encode + post-render QA loop**:
