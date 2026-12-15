@@ -1262,7 +1262,11 @@ fn run_project_action(action: ProjectAction, compact: bool) -> Result<()> {
             }
             let tl = if let Some(sp_path) = from_screenplay {
                 let sp = load_screenplay(&sp_path)?;
-                otio_from_screenplay(&sp, name.as_deref())
+                let timeline = otio_from_screenplay(&sp, name.as_deref());
+                for warning in validate_otio(&timeline, None)?.warnings {
+                    eprintln!("Warning: {warning}");
+                }
+                timeline
             } else {
                 create_empty_project_timeline(
                     name.as_deref().unwrap_or("StageCut Project"),

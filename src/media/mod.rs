@@ -1545,7 +1545,7 @@ pub fn render_with_encoder(
 
     // 2. Encode cover frame + all story frames sequentially.
     let mut encoder = sink::Sink::open(
-        story, &tmp_path, format, nvenc_ffmpeg, prepared_audio.as_ref(), cover_silence_samples as usize,
+        story, &tmp_path, format, nvenc_ffmpeg, prepared_audio, cover_silence_samples as usize,
     )?;
     encoder.encode_rgba(&cover_img, 0)?;
     drop(cover_img);
@@ -1603,7 +1603,7 @@ pub fn render_with_encoder(
         }
     }
 
-    encoder.finish(prepared_audio, cover_silence_samples as usize)?;
+    encoder.finish()?;
 
     // 3. Verify the rendered video before publishing to the final output path.
     let verified = verify_video(
@@ -1897,10 +1897,15 @@ impl SceneInputs {
     // Most edits use one active source, two for a compare. Keep the most
     // recent inputs hot without retaining every 4K title and decoder.
     fn video_frame_at(&mut self, path: &Path, source_ms: f64) -> Result<&RgbaImage> {
-        let hit = self.readers.iter().position(|(key, _, _)| key == path);
+        // A comparison can sample two positions from one path repeatedly.
+        // Preserve the later decoder when seeking backwards on the other side.
+        let hit = self.readers.iter().enumerate()
+            .filter(|(_, (key, last, _))| key == path && *last <= source_ms)
+            .max_by(|(_, a), (_, b)| a.1.total_cmp(&b.1))
+            .map(|(index, _)| index);
         let mut entry = match hit.and_then(|i| self.readers.remove(i)) {
-            Some(entry) if source_ms >= entry.1 => entry,
-            _ => (path.to_owned(), 0.0, VideoReader::open(path)?),
+            Some(entry) => entry,
+            None => (path.to_owned(), 0.0, VideoReader::open(path)?),
         };
         entry.1 = source_ms;
         self.readers.push_front(entry);

@@ -9,7 +9,11 @@ use std::process::{Child, Command, Stdio};
 use tempfile::NamedTempFile;
 
 pub(super) enum Sink {
-    Native(VideoEncoder),
+    Native {
+        encoder: VideoEncoder,
+        audio: Option<(Vec<f32>, i32)>,
+        silence: usize,
+    },
     Nvenc(Hardware),
 }
 
@@ -33,20 +37,25 @@ impl Sink {
         output: &Path,
         format: VideoFormat,
         ffmpeg: Option<&Path>,
-        audio: Option<&(Vec<f32>, i32)>,
+        audio: Option<(Vec<f32>, i32)>,
         silence: usize,
     ) -> Result<Self> {
         let (w, h, fps) = (story.output_width, story.output_height, story.fps);
         let Some(executable) = ffmpeg else {
-            return Ok(Self::Native(VideoEncoder::for_format(
+            let encoder = VideoEncoder::for_format(
                 output,
                 w,
                 h,
                 fps,
                 EncodeProfile::Offline,
-                audio.map(|(_, ch)| *ch),
+                audio.as_ref().map(|(_, ch)| *ch),
                 format,
-            )?));
+            )?;
+            return Ok(Self::Native {
+                encoder,
+                audio,
+                silence,
+            });
         };
         if format != VideoFormat::Mp4 {
             bail!("NVENC requires an MP4 destination");
@@ -69,7 +78,7 @@ impl Sink {
             "-i",
             "pipe:0",
         ]);
-        let staged = if let Some((pcm, ch)) = audio {
+        let staged = if let Some((pcm, ch)) = audio.as_ref() {
             let file = NamedTempFile::new().context("Stage NVENC audio")?;
             let mut writer = BufWriter::new(file.as_file());
             for sample in
@@ -141,7 +150,7 @@ impl Sink {
 
     pub fn encode_rgba(&mut self, image: &RgbaImage, pts: i64) -> Result<()> {
         match self {
-            Self::Native(encoder) => encoder.encode_rgba(image, pts),
+            Self::Native { encoder, .. } => encoder.encode_rgba(image, pts),
             Self::Nvenc(hw) => hw
                 .child
                 .stdin
@@ -152,9 +161,13 @@ impl Sink {
         }
     }
 
-    pub fn finish(self, audio: Option<(Vec<f32>, i32)>, silence: usize) -> Result<()> {
+    pub fn finish(self) -> Result<()> {
         match self {
-            Self::Native(mut encoder) => {
+            Self::Native {
+                mut encoder,
+                audio,
+                silence,
+            } => {
                 if let Some((pcm, _)) = audio {
                     encoder.push_audio_silence(silence)?;
                     encoder.push_audio_samples(&pcm)?;

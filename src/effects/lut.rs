@@ -13,13 +13,7 @@ use super::lut3d::CubeLut3D as Cube;
 fn apply(cube: &Cube, image: &mut RgbaImage, mix: f32, cut: u32, divider: bool) {
     let stride = image.width() as usize * 4;
     image.as_mut().par_chunks_exact_mut(stride).for_each(|row| {
-        for (x, pixel) in row
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .take(cut as usize)
-            .enumerate()
-        {
+        for (x, pixel) in row.chunks_exact_mut(4).take(cut as usize).enumerate() {
             if divider && x + 2 >= cut as usize {
                 pixel[..3].fill(255);
                 continue;

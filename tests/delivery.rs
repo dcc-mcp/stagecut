@@ -118,3 +118,21 @@ fn project_roundtrip_keeps_scene_masks_and_luts() {
         json!("broken");
     assert!(stagecut::otio::otio_to_screenplay(&timeline).is_err());
 }
+
+#[test]
+fn recording_privacy_must_not_be_dropped_on_project_creation() {
+    use stagecut::otio::{otio_from_screenplay, validate_otio, OtiodBundle};
+    let mut data = scene();
+    data["recording"] = json!({"path":"movie.mp4"});
+    data["edit"]["scenes"] = json!([]);
+    data["edit"]["clips"] = json!([{"start_ms":0,"end_ms":500}]);
+    let sp = serde_json::from_value(data).unwrap();
+    let tl = otio_from_screenplay(&sp, None);
+    let report = validate_otio(&tl, None).unwrap();
+    assert!(report.errors.iter().any(|msg| msg.contains("redactions")));
+    assert!(report.warnings.iter().any(|msg| msg.contains("graphics")));
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("unsafe.otiod");
+    assert!(OtiodBundle::create(&dest, &tl).is_err());
+    assert!(!dest.exists());
+}

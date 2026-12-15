@@ -17,7 +17,7 @@ pub(super) fn draw(
         .enumerate()
         .for_each(|(row, line)| {
             let y = (row as f32 + 0.5) / height as f32;
-            for (col, pixel) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            for (col, pixel) in line.chunks_exact_mut(4).enumerate() {
                 let x = (col as f32 + 0.5) / width as f32;
                 let distance = match kind {
                     TransitionKind::WipeRight => x,

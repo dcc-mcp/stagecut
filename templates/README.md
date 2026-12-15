@@ -34,3 +34,11 @@ stagecut validate remote-cut.json --json
 ~~~
 
 Inspection does not publish, cache or execute the template. Materialization fetches again, verifies the digest, rejects missing or extra bindings and saves only JSON. Local bindings are interpreted relative to the new screenplay. Rendering opens the bound inputs, so review those paths and any visible text before proceeding. Keep local binding manifests out of public template distribution. Rebinding is a local operation that does not install or run code from the remote template.
+
+## Library projects
+
+The original library command remains available. It writes an editable OTIO project instead of a bound screenplay.
+
+~~~sh
+stagecut template instantiate tpl_product_launch_3beat --var hook_media=hook.mp4 --var hero_demo=hero.mp4 --var result_clip=result.mp4 -o edit.otiod
+~~~

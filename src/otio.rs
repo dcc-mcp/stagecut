@@ -660,6 +660,9 @@ impl OtiodBundle {
     }
 
     pub fn create(root: impl AsRef<Path>, timeline: &Timeline) -> Result<Self> {
+        if timeline.metadata.get("stagecut").and_then(|meta| meta.get("unsupported_recording_overlays")).is_some() {
+            ensure_valid(timeline, None)?;
+        }
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(root.join("media"))?;
         fs::create_dir_all(root.join("luts"))?;
@@ -720,6 +723,15 @@ pub fn validate_otio(
 ) -> Result<OtioValidationReport> {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
+    if let Some(skipped) = timeline.metadata.get("stagecut")
+        .and_then(|meta| meta.get("unsupported_recording_overlays"))
+        .and_then(Value::as_array)
+    {
+        for field in skipped.iter().filter_map(Value::as_str) {
+            let issue = format!("Cannot map recording-space edit.{field} to a scene timeline. Bake the recording before project export.");
+            if field == "redactions" { errors.push(issue); } else { warnings.push(issue); }
+        }
+    }
     let mut seen_ids = HashSet::new();
 
     if timeline.otio_schema != "Timeline.1" {
@@ -911,6 +923,19 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
                 "graphics": edit.graphics,
                 "luts": edit.luts
             }));
+        } else {
+            let edit = &screenplay.edit;
+            let unsupported: Vec<_> = [
+                ("redactions", !edit.redactions.is_empty()),
+                ("spotlights", !edit.spotlights.is_empty()),
+                ("highlights", !edit.highlights.is_empty()),
+                ("insets", !edit.insets.is_empty()),
+                ("graphics", !edit.graphics.is_empty()),
+                ("luts", !edit.luts.is_empty()),
+            ].into_iter().filter_map(|(key, present)| present.then_some(key)).collect();
+            if !unsupported.is_empty() {
+                sc.insert("unsupported_recording_overlays".into(), json!(unsupported));
+            }
         }
         if let Some(fi) = screenplay.edit.fade_in_ms {
             sc.insert("fade_in_ms".to_string(), json!(fi));
