@@ -4,6 +4,26 @@
 
 StageCut turns marked screenshots and keywords into timed spotlights, camera moves and highlights. The walkthrough shows desktop framing, double-click feedback and shortcut keys using edited Chrome capture frames.
 
+## [0.9.0](https://github.com/dcc-mcp/stagecut/compare/v0.8.0...v0.9.0) (2026-12-15)
+
+
+### Features
+
+* direct screen recordings and compare live motion ([02b15fd](https://github.com/dcc-mcp/stagecut/commit/02b15fd88879a5bcb64ad802d5c97feaf8a10caf))
+
+
+### Bug Fixes
+
+* preserve capture framing and respect timed effects ([c8d6276](https://github.com/dcc-mcp/stagecut/commit/c8d6276d55faf835d316136eb9587e1c1ccd60a6))
+* preserve gesture timing and validate recording inputs ([5a24e7a](https://github.com/dcc-mcp/stagecut/commit/5a24e7a779b520294cc75925d81f92cc3914ba08))
+* prevent duplicate releases and handle existing demo assets ([#37](https://github.com/dcc-mcp/stagecut/issues/37)) ([75cb7d0](https://github.com/dcc-mcp/stagecut/commit/75cb7d03a3d22e0138ec989536256840ff772dce))
+* sample review sheets at exact output frame times ([4931174](https://github.com/dcc-mcp/stagecut/commit/493117444283401d8ed721c1555825077f4d178c))
+
+
+### Documentation
+
+* show auto camera and magnification in a replayable wind demo ([e0e0873](https://github.com/dcc-mcp/stagecut/commit/e0e08738848d6b9d4469c2ac5af04eff5515350e))
+
 ## [0.8.0](https://github.com/dcc-mcp/stagecut/compare/v0.7.1...v0.8.0) (2026-12-15)
 
 
