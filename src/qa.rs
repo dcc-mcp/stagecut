@@ -437,13 +437,13 @@ pub fn render_review_sheet(
     blind: bool,
 ) -> Result<ReviewSheetReport> {
     validate_png_output_path(output_path)?;
-    let timestamps = select_salient_timestamps(story);
+    let timestamps = sheet_sample_times(select_salient_timestamps(story), story.fps, story.story_frames);
     if timestamps.is_empty() {
         bail!("No frames available for review sheet");
     }
     let mut preview = PreviewSession::new(story);
     let frames = timestamps.into_iter()
-        .map(|ts| Ok((ts, preview.frame(ts)?)));
+        .map(|ts| Ok((ts.round() as i64, preview.frame(ts)?)));
     compose_contact_sheet(
         frames,
         story.output_width,
@@ -504,7 +504,7 @@ pub fn render_review_strip_from_story(
     let start = at_ms.clamp(0, dur);
     let mut preview = PreviewSession::new(story);
     let frames = (0..n).map(|i| start.saturating_add((i as i64).saturating_mul(step)).min(dur))
-        .map(|ts| Ok((ts, preview.frame(ts)?)));
+        .map(|ts| Ok((ts, preview.frame(ts as f64)?)));
     let cols = if n <= 4 { n as u32 } else { 3 };
     compose_contact_sheet(
         frames,
@@ -710,6 +710,21 @@ fn compose_contact_sheet(
     })
 }
 
+/// Sample the same fractional timestamps as the renderer. Rounding to whole
+/// milliseconds before decoding can put two comparison panes one frame apart.
+fn sheet_sample_times(requests: Vec<i64>, fps: u32, frame_count: usize) -> Vec<f64> {
+    let last = frame_count.saturating_sub(1);
+    let mut indices: Vec<_> = requests
+        .into_iter()
+        .map(|ms| ((ms as f64 * fps as f64 / 1000.0).round() as usize).min(last))
+        .collect();
+    indices.dedup();
+    indices
+        .into_iter()
+        .map(|idx| idx as f64 * 1000.0 / fps as f64)
+        .collect()
+}
+
 fn select_salient_timestamps(story: &CompiledStory) -> Vec<i64> {
     let dur = story.story_duration_ms.floor() as i64;
     if dur <= 0 {
@@ -788,6 +803,22 @@ fn composite_pm(img: &mut RgbaImage, pm: &Pixmap) {
                 d[2] = (s[2] as u32 + (d[2] as u32 * inv + 127) / 255).min(255) as u8;
                 d[3] = 255;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sheet_sample_times;
+
+    #[test]
+    fn review_samples_use_exact_output_frames_and_clamp_to_the_last_frame() {
+        let times = sheet_sample_times(vec![0, 3333, 3334, 15000], 24, 360);
+        assert_eq!(times, [0.0, 80000.0 / 24.0, 359000.0 / 24.0]);
+        // One 24 fps cover frame in the edited pane, skipped with a 42 ms offset.
+        let frame = |ms: f64| (ms * 24.0 / 1000.0).floor() as i64;
+        for ms in times {
+            assert_eq!(frame(ms), frame(ms + 42.0) - 1);
         }
     }
 }
