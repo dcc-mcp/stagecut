@@ -422,16 +422,17 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
         handle: Option<std::thread::JoinHandle<()>>,
     }
     impl CaptureWorkerGuard {
-        fn stop_and_join(&mut self) {
+        fn stop_and_join(&mut self) -> Result<()> {
             self.stop.store(true, Ordering::SeqCst);
             if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
+                handle.join().map_err(|_| anyhow!("Capture worker stopped unexpectedly"))?;
             }
+            Ok(())
         }
     }
     impl Drop for CaptureWorkerGuard {
         fn drop(&mut self) {
-            self.stop_and_join();
+            let _ = self.stop_and_join();
         }
     }
     let mut worker_guard = CaptureWorkerGuard {
@@ -507,6 +508,14 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
 
         let (fresh_frame, source_ended, cap_err) = {
             let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            // A failed worker must not turn an open-ended take into an
+            // endless stream of duplicate frames.
+            if !st.source_ended && st.error.is_none()
+                && worker_guard.handle.as_ref().is_some_and(|h| h.is_finished())
+                && !interrupted.load(Ordering::SeqCst)
+            {
+                bail!("Capture worker stopped unexpectedly");
+            }
             let err = st.error.take();
             let frame = if st.seq > last_seq {
                 last_seq = st.seq;
@@ -557,7 +566,29 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
         next_frame_idx = target_tick + 1;
     };
 
-    worker_guard.stop_and_join();
+    // Freeze the event cutoff and CFR endpoint before backend teardown.
+    // Joining a pending capture can otherwise add a frozen tail and late clicks.
+    let elapsed = rec_start.elapsed().min(max_duration.unwrap_or(Duration::MAX));
+    stop_capture.store(true, Ordering::SeqCst);
+    #[cfg(windows)]
+    let events = {
+        // Stop sampling before joining the capture backend. A late release
+        // could otherwise upgrade an earlier click to a double click.
+        let mut combined = pointer
+            .map(|p| p.finish(elapsed))
+            .transpose()?
+            .unwrap_or_default();
+        if let Some(k) = keys {
+            let mut shortcuts = k.finish(elapsed)?;
+            shortcuts.append(&mut combined);
+            combined = shortcuts;
+        }
+        combined.sort_by_key(|e| e["source_ms"].as_u64().unwrap_or(0));
+        combined
+    };
+    #[cfg(not(windows))]
+    let events = Vec::new();
+    worker_guard.stop_and_join()?;
 
     if fatal_capture_error.is_none() {
         fatal_capture_error = shared.lock().unwrap_or_else(|e| e.into_inner()).error.take();
@@ -571,24 +602,6 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
         .unwrap_or_else(|e| e.into_inner())
         .observed_frames
         .max(1);
-
-    let elapsed = rec_start
-        .elapsed()
-        .min(max_duration.unwrap_or(Duration::MAX));
-    #[cfg(windows)]
-    let events = {
-        let mut combined = keys
-            .map(|k| k.finish(elapsed))
-            .transpose()?
-            .unwrap_or_default();
-        if let Some(p) = pointer {
-            combined.extend(p.finish(elapsed)?);
-        }
-        combined.sort_by_key(|e| e["source_ms"].as_u64().unwrap_or(0));
-        combined
-    };
-    #[cfg(not(windows))]
-    let events = Vec::new();
 
     // Fill any remaining ticks up to the exact wall-clock stop time so the
     // verified duration matches elapsed wall-clock time at constant fps.

@@ -6,6 +6,7 @@
 //! `yuv420p`), and writes normalized recording metadata to stdout and adjacent
 //! `<stem>.json` without overwriting existing files.
 
+mod legacy;
 mod showcase;
 pub use showcase::{import_showcase, ImportReport};
 
@@ -121,8 +122,13 @@ pub fn encode_capture(
     let raw = fs::read_to_string(manifest_path).context("Read capture manifest")?;
     let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     let mut de = serde_json::Deserializer::from_str(trimmed);
-    let manifest: Manifest =
-        serde_path_to_error::deserialize(&mut de).context("Parse capture manifest")?;
+    let manifest: Manifest = match serde_path_to_error::deserialize(&mut de) {
+        Ok(manifest) => {
+            de.end().context("Trailing data after capture manifest")?;
+            manifest
+        }
+        Err(error) => legacy::parse(trimmed, fps).context(error).context("Parse capture manifest")?,
+    };
 
     if manifest.frames.is_empty() {
         bail!("Capture requires frames and fps in 1..240");

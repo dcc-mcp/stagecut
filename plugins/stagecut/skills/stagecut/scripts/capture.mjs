@@ -4,92 +4,136 @@
 import fs from "node:fs";
 import path from "node:path";
 
+const bindings = new WeakMap();
+const buttons = ["left", "middle", "right", "back", "forward"];
+
+function installPointerListeners() {
+  if (window.__stagecutCaptureCleanup) return;
+  const controller = new AbortController();
+  window.__stagecutCaptureCleanup = () => {
+    controller.abort();
+    delete window.__stagecutCaptureCleanup;
+  };
+  const emit = (event) => {
+    if (event.type !== "pointermove" && event.detail === 0) return;
+    window.__stagecutPointer({
+      type: event.type === "pointermove" ? "pointermove" : "click",
+      x: event.clientX,
+      y: event.clientY,
+      button: event.button,
+    });
+  };
+  for (const type of ["pointermove", "click", "auxclick"]) {
+    window.addEventListener(type, emit, { capture: true, passive: true, signal: controller.signal });
+  }
+}
+
 /**
  * Attach CDP screencast and pointer tracking to a Playwright Page.
  * Writes PNG frames and `manifest.json` into `outputDir`.
  */
 export async function startCapture(page, outputDir, options = {}) {
   const { maxFrames = 600, everyNthFrame = 1 } = options;
+  if (![maxFrames, everyNthFrame].every((n) => Number.isInteger(n) && n > 0)) {
+    throw new Error("maxFrames and everyNthFrame must be positive integers");
+  }
   fs.mkdirSync(outputDir, { recursive: true });
-
+  const manifestPath = path.join(outputDir, "manifest.json");
+  if (fs.existsSync(manifestPath)) throw new Error("Capture manifest already exists");
+  if (bindings.get(page)?.active) throw new Error("Capture already active on this page");
+  if (!bindings.has(page)) {
+    const binding = {};
+    await page.exposeFunction("__stagecutPointer", (ev) => binding.active?.(ev));
+    bindings.set(page, binding);
+  }
+  const binding = bindings.get(page);
+  const viewport = await page.evaluate(() => ({
+    width: window.innerWidth,
+    height: window.innerHeight,
+    dpr: window.devicePixelRatio || 1,
+  }));
   const cdp = await page.context().newCDPSession(page);
+  const origin = Date.now() / 1000;
   const startHr = process.hrtime.bigint();
-  const elapsedMs = () => Number((process.hrtime.bigint() - startHr) / 1_000_000n);
+  const now = () => origin + Number(process.hrtime.bigint() - startHr) / 1e9;
 
   const frames = [];
-  const pointer = [];
-  let frameIndex = 0;
+  const events = [];
+  let stopped = false;
+  let failure;
+  let limitTime;
+  const record = ({ type, x, y, button }) => {
+    if (stopped || failure || limitTime !== undefined) return;
+    if (!Number.isFinite(x) || !Number.isFinite(y) ||
+        x < 0 || x >= viewport.width || y < 0 || y >= viewport.height) return;
+    if (type !== "pointermove" && type !== "click") return;
+    if (type === "click" && (!Number.isInteger(button) || !buttons[button])) return;
+    events.push({ epochSeconds: now(), type, x, y, ...(type === "click" ? { button } : {}) });
+  };
+  binding.active = record;
 
-  await page.exposeFunction("__stagecutPointer", (ev) => {
-    pointer.push({
-      timeMs: elapsedMs(),
-      x: Number(ev.x) || 0,
-      y: Number(ev.y) || 0,
-      kind: ev.kind === "click" ? "click" : "move",
-      ...(ev.kind === "click" ? { button: ev.button || "left" } : {}),
-    });
-  });
-
-  await page.evaluate(() => {
-    if (window.__stagecutCaptureInstalled) return;
-    window.__stagecutCaptureInstalled = true;
-    const emit = (kind, e) => {
-      if (typeof window.__stagecutPointer === "function") {
-        window.__stagecutPointer({
-          kind,
-          x: e.clientX,
-          y: e.clientY,
-          button: e.button === 2 ? "right" : e.button === 1 ? "middle" : "left",
-        });
-      }
-    };
-    window.addEventListener("pointermove", (e) => emit("move", e), { capture: true, passive: true });
-    window.addEventListener("pointerdown", (e) => emit("click", e), { capture: true, passive: true });
-  });
-
-  cdp.on("Page.screencastFrame", async (event) => {
-    const timeMs = elapsedMs();
-    try {
-      await cdp.send("Page.screencastFrameAck", { sessionId: event.sessionId });
-    } catch {
-      // Ignore ack errors if the page is closing.
+  // Reserve order before sending the ACK. ACKs may complete out of order
+  // or after stop() has returned.
+  const onFrame = (event) => {
+    const epochSeconds = now();
+    cdp.send("Page.screencastFrameAck", { sessionId: event.sessionId }).catch(() => {});
+    if (stopped || failure) return;
+    if (frames.length >= maxFrames) {
+      limitTime ??= epochSeconds;
+      return;
     }
-    if (frameIndex >= maxFrames) return;
-    frameIndex += 1;
-    const file = `frame-${String(frameIndex).padStart(5, "0")}.png`;
-    fs.writeFileSync(path.join(outputDir, file), Buffer.from(event.data, "base64"));
-    frames.push({ timeMs, file });
-  });
-
-  await cdp.send("Page.startScreencast", {
-    format: "png",
-    everyNthFrame,
-  });
+    const file = `frame-${String(frames.length + 1).padStart(5, "0")}.png`;
+    try {
+      fs.writeFileSync(path.join(outputDir, file), Buffer.from(event.data, "base64"), { flag: "wx" });
+      frames.push({ epochSeconds, file, metadata: event.metadata });
+    } catch (error) {
+      failure = error;
+    }
+  };
+  const onNavigation = () => {
+    if (!stopped) page.evaluate(installPointerListeners).catch(() => {});
+  };
+  const release = async () => {
+    stopped = true;
+    page.off("domcontentloaded", onNavigation);
+    cdp.off("Page.screencastFrame", onFrame);
+    await page.evaluate(() => window.__stagecutCaptureCleanup?.()).catch(() => {});
+    await cdp.detach().catch(() => {});
+    binding.active = undefined;
+  };
+  cdp.on("Page.screencastFrame", onFrame);
+  page.on("domcontentloaded", onNavigation);
+  try {
+    await page.evaluate(installPointerListeners);
+    await cdp.send("Page.startScreencast", { format: "png", everyNthFrame });
+  } catch (error) {
+    await release();
+    throw error;
+  }
 
   return {
     recordMarker(kind, x, y, button = "left") {
-      pointer.push({ timeMs: elapsedMs(), x, y, kind, ...(kind === "click" ? { button } : {}) });
+      record({ type: kind === "move" ? "pointermove" : kind, x, y,
+        button: typeof button === "string" ? buttons.indexOf(button) : button });
     },
     async stop() {
-      try {
-        await cdp.send("Page.stopScreencast");
-      } catch {
-        // Ignore stop errors if the page already closed.
-      }
-      const metrics = await page.evaluate(() => ({
-        width: window.innerWidth,
-        height: window.innerHeight,
-        deviceScaleFactor: window.devicePixelRatio || 1,
-      }));
+      if (stopped) throw new Error("Capture already stopped");
+      stopped = true;
+      const stopTime = limitTime ?? now();
+      await cdp.send("Page.stopScreencast").catch(() => {});
+      await release();
+      if (failure) throw failure;
+      if (!frames.length) throw new Error("Capture ended before its first frame");
       const manifest = {
         version: 1,
-        viewport: metrics,
+        source: "cdp",
+        viewport,
+        stopEpochSeconds: Math.max(stopTime, frames.at(-1).epochSeconds + 0.000001),
         frames,
-        pointer,
+        events,
       };
-      const manifestPath = path.join(outputDir, "manifest.json");
-      fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
-      return { manifestPath, frameCount: frames.length, pointerCount: pointer.length };
+      fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", { flag: "wx" });
+      return { manifestPath, frameCount: frames.length, pointerCount: events.length, truncated: limitTime !== undefined };
     },
   };
 }

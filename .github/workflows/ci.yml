@@ -67,6 +67,9 @@ jobs:
       - name: Test optional Python helpers
         run: python -m unittest discover -s tests -p "test_*.py"
 
+      - name: Check the capture manifest contract
+        run: node --test tests/capture.test.mjs
+
       - name: Verify StageCut settings MCP and CLI
         run: python tests/check_settings_mcp.py
 

@@ -11,8 +11,8 @@ Native recording decouples capture and encoding onto separate threads and emits 
 ## Browser CDP capture (`scripts/capture.mjs` + `stagecut encode-capture`)
 
 1. Keep viewport width, height, and `deviceScaleFactor` constant throughout the capture.
-2. `capture.mjs` records monotonic `timeMs` relative to capture start and client-space pointer `(x, y)` coordinates.
+2. `capture.mjs` records `epochSeconds` on frames and events using one monotonic clock, plus `stopEpochSeconds` and client-space pointer coordinates. If `stop()` returns `truncated: true`, raise `maxFrames` for a longer take. Older relative-time manifests have no stop timestamp. The encoder holds their last observation for one output tick.
 3. `stagecut encode-capture manifest.json -o recording.mp4 --fps 30 --json` samples timestamped PNGs onto a fixed FPS cadence (holding the last observed frame) and emits normalized event coordinates in adjacent `recording.json`:
-   - `pixel_x = client_x * deviceScaleFactor`
-   - `pixel_y = client_y * deviceScaleFactor`
+   - `pixel_x = client_x * frame_width / viewport_width`
+   - `pixel_y = client_y * frame_height / viewport_height`
 4. Reference `recording.mp4` and normalized `events` directly inside `screenplay.json`.
