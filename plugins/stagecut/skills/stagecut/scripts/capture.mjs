@@ -40,13 +40,28 @@ export async function startCapture(page, outputDir, options = {}) {
   fs.mkdirSync(outputDir, { recursive: true });
   const manifestPath = path.join(outputDir, "manifest.json");
   if (fs.existsSync(manifestPath)) throw new Error("Capture manifest already exists");
-  if (bindings.get(page)?.active) throw new Error("Capture already active on this page");
-  if (!bindings.has(page)) {
-    const binding = {};
-    await page.exposeFunction("__stagecutPointer", (ev) => binding.active?.(ev));
-    bindings.set(page, binding);
+  const binding = bindings.get(page) ?? {};
+  if (binding.active) throw new Error("Capture already active on this page");
+  // Reserve synchronously, including the very first exposeFunction call.
+  const take = {};
+  binding.active = take;
+  bindings.set(page, binding);
+  const unlock = () => {
+    if (binding.active === take) binding.active = undefined;
+  };
+  try {
+    if (!binding.exposed) {
+      await page.exposeFunction("__stagecutPointer", (ev) => binding.active?.record?.(ev));
+      binding.exposed = true;
+    }
+    return await openCapture(page, outputDir, manifestPath, maxFrames, everyNthFrame, take, unlock);
+  } catch (error) {
+    unlock();
+    throw error;
   }
-  const binding = bindings.get(page);
+}
+
+async function openCapture(page, outputDir, manifestPath, maxFrames, everyNthFrame, take, unlock) {
   const viewport = await page.evaluate(() => ({
     width: window.innerWidth,
     height: window.innerHeight,
@@ -70,7 +85,7 @@ export async function startCapture(page, outputDir, options = {}) {
     if (type === "click" && (!Number.isInteger(button) || !buttons[button])) return;
     events.push({ epochSeconds: now(), type, x, y, ...(type === "click" ? { button } : {}) });
   };
-  binding.active = record;
+  take.record = record;
 
   // Reserve order before sending the ACK. ACKs may complete out of order
   // or after stop() has returned.
@@ -99,7 +114,7 @@ export async function startCapture(page, outputDir, options = {}) {
     cdp.off("Page.screencastFrame", onFrame);
     await page.evaluate(() => window.__stagecutCaptureCleanup?.()).catch(() => {});
     await cdp.detach().catch(() => {});
-    binding.active = undefined;
+    unlock();
   };
   cdp.on("Page.screencastFrame", onFrame);
   page.on("domcontentloaded", onNavigation);

@@ -63,6 +63,29 @@ test("frame order, pointer mapping and a second capture on the same page", async
   assert.equal(result.frameCount, 1);
 });
 
+test("only one caller can acquire a page, including during setup and after reuse", async (t) => {
+  const { root, page } = fixture(t);
+  for (const pass of ["first", "again"]) {
+    const first = startCapture(page, path.join(root, pass));
+    await assert.rejects(startCapture(page, path.join(root, pass + "-race")), /already active/);
+    const handle = await first;
+    page.frame(1);
+    page.__stagecutPointer({type: "click", x: 12, y: 21, button: 0});
+    assert.equal((await handle.stop()).pointerCount, 1);
+  }
+});
+
+test("failed setup releases the page without exposing the binding twice", async (t) => {
+  const { root, page } = fixture(t);
+  const evaluate = page.evaluate;
+  page.evaluate = async () => { throw new Error("Navigation interrupted"); };
+  await assert.rejects(startCapture(page, root), /Navigation interrupted/);
+  page.evaluate = evaluate;
+  const take = await startCapture(page, root);
+  page.frame(1);
+  assert.equal((await take.stop()).frameCount, 1);
+});
+
 test("empty or conflicting captures cannot publish a broken manifest", async (t) => {
   const { root, page } = fixture(t);
   const take = await startCapture(page, root);
