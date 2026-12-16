@@ -79,6 +79,7 @@ pub fn annotate_screenshot(
     let mut de = serde_json::Deserializer::from_str(trimmed);
     let ann: Annotations =
         serde_path_to_error::deserialize(&mut de).context("Read screenshot annotations")?;
+    de.end().context("Trailing data after screenshot annotations")?;
 
     if let Some(ref accent) = ann.accent {
         let _ = parse_hex_color(accent)?;

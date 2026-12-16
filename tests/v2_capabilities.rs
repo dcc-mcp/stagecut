@@ -524,6 +524,9 @@ fn preset_catalog_and_system_tts_narrate_auto_pace_work() {
         "version": 1,
         "edit": {
             "cover": { "at_ms": 200 },
+            "redactions": [
+                {"start_ms":600,"end_ms":1200,"rect":{"x":10,"y":10,"width":12,"height":10}}
+            ],
             "scenes": [
                 {
                     "kind": "card",
@@ -573,6 +576,8 @@ fn preset_catalog_and_system_tts_narrate_auto_pace_work() {
 
     let paced_sp = stagecut::screenplay::load_screenplay(&paced_path).unwrap();
     assert_eq!(paced_sp.edit.captions.len(), 2);
+    assert_eq!(paced_sp.edit.redactions[0].start_ms, report.items[1].start_ms - 150);
+    assert_eq!(paced_sp.edit.redactions[0].end_ms, report.total_duration_ms);
     let story = CompiledStory::compile_auto(&paced_sp, &paced_path).unwrap();
     let lint = lint_screenplay(&story, &paced_sp, None);
     assert!(lint.ok, "paced voiced screenplay must pass lint: {:?}", lint.issues);

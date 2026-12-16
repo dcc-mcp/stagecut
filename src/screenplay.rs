@@ -327,6 +327,29 @@ pub struct Edit {
 }
 
 impl Edit {
+    /// Remap story cues together. Masks must cover the full source interval
+    /// even when an edit places its boundaries between whole milliseconds.
+    pub(crate) fn retime_story(&mut self, map: impl Fn(i64) -> f64) {
+        let floor = |ms| map(ms).floor() as i64;
+        self.cover.at_ms = floor(self.cover.at_ms);
+        for key in &mut self.camera {
+            key.at_ms = floor(key.at_ms);
+        }
+        for mask in &mut self.redactions {
+            mask.start_ms = floor(mask.start_ms);
+            mask.end_ms = map(mask.end_ms).ceil() as i64;
+        }
+        macro_rules! shift {
+            ($($name:ident),*) => {$(
+                for cue in &mut self.$name {
+                    cue.start_ms = floor(cue.start_ms);
+                    cue.end_ms = floor(cue.end_ms);
+                }
+            )*};
+        }
+        shift!(captions, chapters, cards, highlights, spotlights, magnifiers, insets, graphics, luts);
+    }
+
     /// Story-time intervals that need their original reading or movement time.
     /// A persistent redaction alone is not evidence of activity.
     pub(crate) fn activity_intervals(&self) -> Vec<(i64, i64)> {
@@ -1257,6 +1280,12 @@ pub struct SpeedRamp {
     pub end_speed: f64,
 }
 
+impl SpeedRamp {
+    pub(crate) fn mean_speed(&self) -> f64 {
+        (self.start_speed + 2.0 * self.mid_speed + self.end_speed) * 0.25
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TransitionKind {
@@ -1522,6 +1551,9 @@ pub struct TerminalSpec {
     pub chrome: bool,
     #[serde(default = "default_true")]
     pub cursor_blink: bool,
+    /// Mask common tokens, email addresses and user home paths during rendering.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_redact: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redact_patterns: Vec<String>,
 }
@@ -2049,6 +2081,7 @@ pub fn load_screenplay(path: &Path) -> Result<Screenplay> {
     let mut de = serde_json::Deserializer::from_str(trimmed);
     let screenplay: Screenplay =
         serde_path_to_error::deserialize(&mut de).map_err(|e| anyhow!("{e}"))?;
+    de.end()?;
     Ok(screenplay)
 }
 

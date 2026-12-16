@@ -15,7 +15,7 @@ use crate::fonts::FontChain;
 use crate::media::{PreviewSession, inspect_video, VideoReader};
 use crate::model::CompiledStory;
 use crate::screenplay::{
-    CaptionPosition, CardSpec, RenderPreset, Scene, Screenplay, TerminalInput, TerminalStep,
+    CaptionPosition, CardSpec, RenderPreset, Scene, Screenplay,
     WatermarkPosition,
 };
 
@@ -329,19 +329,13 @@ pub fn lint_screenplay(
             _ => {}
         }
     }
-    for sc in &screenplay.edit.scenes {
-        if let Scene::Terminal { terminal, .. } = sc {
-            if let TerminalInput::Script { steps, .. } = &terminal.input {
-                for st in steps {
-                    if let TerminalStep::Type { text, .. } | TerminalStep::Output { text, .. } = st {
-                        texts_to_scan.push((0, text.clone()));
-                    }
-                }
-            }
+    for scene in &story.compiled_scenes {
+        if let crate::model::CompiledSceneKind::Terminal { renderer } = &scene.kind {
+            texts_to_scan.push((scene.story_start_ms.round() as i64, renderer.review_text()));
         }
     }
     for (at_ms, txt) in texts_to_scan {
-        if let Some(reason) = detect_sensitive_text(&txt) {
+        if let Some(reason) = crate::privacy_text::detect_sensitive_text(&txt) {
             issues.push(LintIssue {
                 code: "potential_secret_or_local_path",
                 severity: LintSeverity::Warning,
@@ -394,28 +388,6 @@ pub fn lint_screenplay(
         dimensions: [story.output_width, story.output_height],
         issues,
     }
-}
-
-fn detect_sensitive_text(text: &str) -> Option<&'static str> {
-    if text.split_whitespace().any(|word| {
-        word.split_once('@').is_some_and(|(local, host)| {
-            !local.is_empty() && host.split_once('.').is_some_and(|(domain, suffix)| {
-                !domain.is_empty() && suffix.chars().take_while(char::is_ascii_alphabetic).count() >= 2
-            })
-        })
-    }) {
-        return Some("an email address");
-    }
-    if text.contains("ghp_") || text.contains("gho_") || text.contains("github_pat_") {
-        return Some("a GitHub token");
-    }
-    if text.contains("sk-proj-") || text.contains("AKIA") {
-        return Some("an API/cloud key");
-    }
-    if text.contains("C:\\Users\\") || text.contains("/Users/") {
-        return Some("a local user home path");
-    }
-    None
 }
 
 #[derive(Debug, Clone, Serialize)]

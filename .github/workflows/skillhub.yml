@@ -21,19 +21,15 @@ on:
       - "plugins/stagecut/skills/**"
       - ".github/clawhub-skills.json"
       - "scripts/stage_skillhub.py"
+      - "scripts/package_skills.py"
       - "scripts/publish_skillhub.py"
       - ".github/workflows/skillhub.yml"
   workflow_dispatch:
     inputs:
       slug:
         description: Single slug to publish (or all)
-        type: choice
+        type: string
         default: all
-        options:
-          - all
-          - stagecut
-          - pr-demo-video
-          - dcc-demo-video
       publish:
         description: Publish instead of dry-running
         type: boolean
@@ -101,7 +97,7 @@ jobs:
 
       - name: Stage and dry-run SkillHub skills
         env:
-          SELECTED_SLUG: ${{ inputs.slug == 'all' && '' || inputs.slug }}
+          SELECTED_SLUG: ${{ inputs.slug || 'all' }}
         run: |
           staged=$(python scripts/stage_skillhub.py)
           echo "SKILLHUB_STAGED=$staged" >> "$GITHUB_ENV"
@@ -115,11 +111,11 @@ jobs:
         if: ${{ inputs.publish && github.event_name != 'pull_request' }}
         env:
           SKILLHUB_TOKEN: ${{ secrets.SKILLHUB_KEY }}
-          SELECTED_SLUG: ${{ inputs.slug == 'all' && '' || inputs.slug }}
+          SELECTED_SLUG: ${{ inputs.slug || 'all' }}
         run: |
           if [ -z "${SKILLHUB_TOKEN:-}" ]; then
-            echo "::notice::SKILLHUB_KEY secret is not configured; skipped SkillHub publish."
-            exit 0
+            echo "::error::Publishing requested but SKILLHUB_KEY is not configured."
+            exit 1
           fi
           python scripts/publish_skillhub.py \
             --cli "$RUNNER_TEMP/cli/skills_store_cli.py" \

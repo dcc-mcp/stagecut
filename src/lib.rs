@@ -19,6 +19,7 @@ pub mod motion;
 pub mod narrate;
 pub mod otio;
 pub mod presets;
+mod privacy_text;
 pub mod profile;
 pub mod project;
 pub mod qa;

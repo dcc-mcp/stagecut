@@ -13,15 +13,53 @@ use serde::Serialize;
 use serde_json::Value;
 use tempfile::NamedTempFile;
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use unicode_width::UnicodeWidthChar;
 
 use crate::compositor::rounded_rect_path;
 use crate::fonts::FontChain;
 use crate::screenplay::{TerminalInput, TerminalSpec, TerminalStep, TerminalTheme};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Debug)]
 struct TimedOutput {
     at_ms: f64,
-    bytes: Vec<u8>,
+    text: String,
+    typed: bool,
+}
+
+impl TimedOutput {
+    fn output(at_ms: f64, text: impl Into<String>) -> Self {
+        Self { at_ms, text: text.into(), typed: false }
+    }
+}
+
+// Prefer a soft break at the separator before a command argument. Only the
+// rendered stream changes; the typed text and event clock stay intact.
+fn play_event(parser: &mut vt100::Parser, remaining: &[TimedOutput]) {
+    let event = &remaining[0];
+    if event.typed && event.text == " " {
+        let screen = parser.screen();
+        let col = usize::from(screen.cursor_position().1);
+        let cols = usize::from(screen.size().1);
+        let mut width = 0;
+        let upcoming = remaining[1..].iter().take_while(|e| e.typed);
+        for ch in upcoming.flat_map(|e| e.text.chars()) {
+            if ch.is_whitespace() || ch.is_control() {
+                break;
+            }
+            width += ch.width().unwrap_or(0);
+            if width > cols {
+                break;
+            }
+        }
+        if col > 0 && width > 0 && width <= cols && col + 1 + width > cols {
+            parser.process(b"\r\n");
+            return;
+        }
+    }
+    parser.process(event.text.as_bytes());
 }
 
 struct CachedParser {
@@ -30,10 +68,26 @@ struct CachedParser {
     parser: vt100::Parser,
 }
 
+impl CachedParser {
+    fn seek(&mut self, events: &[TimedOutput], time: f64, rows: u16, cols: u16) -> &vt100::Screen {
+        if time + 0.001 < self.last_ms || self.parser.screen().size() != (rows, cols) {
+            self.parser = vt100::Parser::new(rows, cols, 0);
+            self.next_event_idx = 0;
+        }
+        while self.next_event_idx < events.len() && events[self.next_event_idx].at_ms <= time {
+            play_event(&mut self.parser, &events[self.next_event_idx..]);
+            self.next_event_idx += 1;
+        }
+        self.last_ms = time;
+        self.parser.screen()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct TerminalRenderer {
     cols: u16,
     rows: u16,
+    scripted: bool,
     events: Vec<TimedOutput>,
     cache: Arc<Mutex<CachedParser>>,
     pub duration_ms: f64,
@@ -55,26 +109,49 @@ impl std::fmt::Debug for TerminalRenderer {
     }
 }
 
+// Script typing emits one event per character. Cast writers can also split a
+// literal anywhere. Match before playback so even the first frame is safe.
+fn redact_events(events: &mut [TimedOutput], patterns: &[String], automatic: bool) {
+    if !automatic && patterns.iter().all(String::is_empty) {
+        return;
+    }
+    let text: String = events.iter().map(|e| e.text.as_str()).collect();
+    let masked = crate::privacy_text::mask(&text, patterns, automatic);
+    let mut offset = 0;
+    for event in events {
+        let end = offset + event.text.len();
+        if masked[offset..end].contains(&true) {
+            event.text = text[offset..end]
+                .char_indices()
+                .map(|(i, ch)| if masked[offset + i] && !ch.is_control() { '•' } else { ch })
+                .collect();
+        }
+        offset = end;
+    }
+}
+
 impl TerminalRenderer {
+    pub(crate) fn review_text(&self) -> String {
+        let mut text = self.title.clone().unwrap_or_default();
+        text.push('\n');
+        for event in &self.events {
+            text.push_str(&event.text);
+        }
+        text
+    }
+
     pub fn compile(spec: &TerminalSpec, root: &Path) -> Result<Self> {
-        let (cols, rows, raw_events, natural_dur) = match &spec.input {
+        let (cols, rows, mut events, natural_dur) = match &spec.input {
             TerminalInput::Cast { path } => load_asciinema_v2(&root.join(path))?,
             TerminalInput::Script { cols, rows, steps } => compile_script(*cols, *rows, steps)?,
         };
 
-        let mut events = Vec::with_capacity(raw_events.len());
-        for ev in raw_events {
-            let mut text = String::from_utf8_lossy(&ev.bytes).into_owned();
-            for pat in &spec.redact_patterns {
-                if !pat.is_empty() && text.contains(pat) {
-                    text = text.replace(pat, "••••••");
-                }
-            }
-            events.push(TimedOutput {
-                at_ms: ev.at_ms,
-                bytes: text.into_bytes(),
-            });
-        }
+        redact_events(&mut events, &spec.redact_patterns, spec.auto_redact);
+        let title = spec.title.as_ref().map(|title| {
+            let mut event = TimedOutput::output(0., title);
+            redact_events(std::slice::from_mut(&mut event), &spec.redact_patterns, spec.auto_redact);
+            event.text
+        });
 
         let cache = Arc::new(Mutex::new(CachedParser {
             last_ms: -1.0,
@@ -85,11 +162,12 @@ impl TerminalRenderer {
         Ok(Self {
             cols,
             rows,
+            scripted: matches!(spec.input, TerminalInput::Script { .. }),
             events,
             cache,
             duration_ms: natural_dur.max(500.0),
             theme: spec.theme,
-            title: spec.title.clone(),
+            title,
             font_size: spec.font_size.clamp(10.0, 40.0),
             chrome: spec.chrome,
             cursor_blink: spec.cursor_blink,
@@ -98,20 +176,6 @@ impl TerminalRenderer {
 
     pub fn render_at(&self, local_ms: f64, width: u32, height: u32) -> RgbaImage {
         let t = local_ms.max(0.0);
-        let mut guard = self.cache.lock().unwrap();
-        if t + 0.001 < guard.last_ms {
-            guard.parser = vt100::Parser::new(self.rows, self.cols, 0);
-            guard.next_event_idx = 0;
-        }
-        let mut idx = guard.next_event_idx;
-        while idx < self.events.len() && self.events[idx].at_ms <= t {
-            let bytes = &self.events[idx].bytes;
-            guard.parser.process(bytes);
-            idx += 1;
-        }
-        guard.next_event_idx = idx;
-        guard.last_ms = t;
-        let screen = guard.parser.screen();
         let pal = theme_palette(self.theme);
         let mut img = crate::backdrop::desktop_backdrop(
             crate::screenplay::DesktopPreset::Dusk,
@@ -187,28 +251,39 @@ impl TerminalRenderer {
         let inner_w = (win_w - pad_x * 2.0).max(40.0);
         let inner_h = (win_h - header_h - pad_y * 2.0).max(30.0);
 
-        let cell_w_fit = inner_w / self.cols.max(1) as f32;
-        let cell_h_fit = inner_h / self.rows.max(1) as f32;
-        let fs = (self.font_size * scale)
-            .min(cell_h_fit / 1.32)
-            .min(cell_w_fit / 0.60)
-            .clamp(9.0, 36.0);
-        let cell_w = mono.measure_text_width("M", fs).max(fs * 0.56);
-        let cell_h = (fs * 1.34).ceil();
+        // Reflow scripts at the readable minimum instead of clipping columns
+        // after VT100 has wrapped. Casts keep their recorded cursor coordinates.
+        const MIN_FONT: f32 = 9.0;
+        const LINE_HEIGHT: f32 = 1.34;
+        let advance = (mono.measure_text_width("M", 16.) / 16.).max(0.56);
+        let (cols, rows) = if self.scripted {
+            let fit_cols = (inner_w / (MIN_FONT * advance)).floor() as u16;
+            let fit_rows = (inner_h / (MIN_FONT * LINE_HEIGHT)).floor() as u16;
+            (self.cols.min(fit_cols.max(1)), self.rows.min(fit_rows.max(1)))
+        } else {
+            (self.cols, self.rows)
+        };
+        let fs = (self.font_size * scale).clamp(MIN_FONT, 36.0)
+            .min(inner_w / (cols as f32 * advance))
+            .min(inner_h / (rows as f32 * LINE_HEIGHT));
+        let cell_w = fs * advance;
+        let cell_h = (fs * LINE_HEIGHT).ceil().min(inner_h / rows as f32);
         let origin_x = win_x + pad_x;
         let origin_y = win_y + header_h + pad_y;
 
+        let mut guard = self.cache.lock().unwrap();
+        let screen = guard.seek(&self.events, t, rows, cols);
         let cursor_pos = screen.cursor_position();
         let show_cursor = !screen.hide_cursor()
             && (!self.cursor_blink || ((local_ms / 520.0).floor() as i64 % 2 == 0));
 
-        for r in 0..self.rows {
+        for r in 0..rows {
             let cy = origin_y + r as f32 * cell_h;
             if cy + cell_h > win_y + win_h - 4.0 {
                 break;
             }
             let mut col = 0_u16;
-            while col < self.cols {
+            while col < cols {
                 let Some(cell) = screen.cell(r, col) else {
                     col += 1;
                     continue;
@@ -407,10 +482,7 @@ fn load_asciinema_v2(path: &Path) -> Result<(u16, u16, Vec<TimedOutput>, f64)> {
             let at_ms = arr[0].as_f64().unwrap_or(0.0).max(0.0) * 1000.0;
             if let Some(data) = arr[2].as_str() {
                 max_ms = max_ms.max(at_ms);
-                events.push(TimedOutput {
-                    at_ms,
-                    bytes: data.as_bytes().to_vec(),
-                });
+                events.push(TimedOutput::output(at_ms, data));
             }
         }
     }
@@ -428,12 +500,13 @@ fn compile_script(
         match step {
             TerminalStep::Type { text, cps } => {
                 let char_ms = 1000.0 / cps.unwrap_or(22).clamp(2, 120) as f64;
-                for ch in text.chars() {
-                    let mut buf = [0u8; 4];
-                    let s = ch.encode_utf8(&mut buf);
+                // VT100 LF alone retains the cursor column. An Enter is one
+                // timed event, even when the script uses Windows line endings.
+                for ch in text.replace("\r\n", "\n").chars() {
                     events.push(TimedOutput {
                         at_ms: cursor_ms,
-                        bytes: s.as_bytes().to_vec(),
+                        text: if ch == '\n' { "\r\n".into() } else { ch.to_string() },
+                        typed: true,
                     });
                     cursor_ms += char_ms;
                 }
@@ -441,19 +514,13 @@ fn compile_script(
             TerminalStep::Output { text, delay_ms } => {
                 cursor_ms += *delay_ms as f64;
                 let normalized = text.replace("\r\n", "\n").replace('\n', "\r\n");
-                events.push(TimedOutput {
-                    at_ms: cursor_ms,
-                    bytes: normalized.into_bytes(),
-                });
+                events.push(TimedOutput::output(cursor_ms, normalized));
             }
             TerminalStep::Wait { ms } => {
                 cursor_ms += *ms as f64;
             }
             TerminalStep::Clear => {
-                events.push(TimedOutput {
-                    at_ms: cursor_ms,
-                    bytes: b"\x1b[2J\x1b[H".to_vec(),
-                });
+                events.push(TimedOutput::output(cursor_ms, "\x1b[2J\x1b[H"));
             }
         }
     }
@@ -493,6 +560,52 @@ pub struct RecordCliReport {
     pub events: usize,
     pub cols: u16,
     pub rows: u16,
+}
+
+// Pipes have arbitrary read boundaries. Decode each stream independently so
+// a split CRLF or multi-byte character is identical to a single read.
+fn read_pipe(mut stream: impl Read, mut emit: impl FnMut(String)) -> std::io::Result<()> {
+    let mut buf = [0u8; 4096];
+    let mut pending = 0;
+    let mut after_cr = false;
+    loop {
+        let n = match stream.read(&mut buf[pending..]) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        let len = pending + n;
+        if len == 0 {
+            break;
+        }
+        let mut end = len;
+        if n > 0 {
+            // A valid UTF-8 scalar spans at most four bytes. Keep only a
+            // trailing incomplete scalar, replacing invalid bytes normally.
+            let start = buf[..len].iter().rposition(|b| b & 0xc0 != 0x80);
+            if let Some(i) = start {
+                if std::str::from_utf8(&buf[i..len]).is_err_and(|e| e.error_len().is_none()) {
+                    end = i;
+                }
+            }
+        }
+        if end > 0 {
+            let mut text = String::with_capacity(end);
+            for ch in String::from_utf8_lossy(&buf[..end]).chars() {
+                if ch == '\n' && !after_cr {
+                    text.push('\r');
+                }
+                text.push(ch);
+                after_cr = ch == '\r';
+            }
+            emit(text);
+        }
+        buf.copy_within(end..len, 0);
+        pending = len - end;
+        if n == 0 {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Execute a real CLI command, capture stdout+stderr with exact elapsed timestamps,
@@ -539,49 +652,25 @@ pub fn record_cli_to_cast(
     {
         let mut guard = captured.lock().unwrap();
         // Type prompt banner nicely at t=0..0.35s so viewer sees the command being invoked
-        guard.push((0.02, format!("\x1b[1;36m$\x1b[0m {cmd_line}\r\n")));
+        let display = cmd_line.replace("\r\n", "\n").replace('\n', "\r\n");
+        guard.push((0.02, format!("\x1b[1;36m$\x1b[0m {display}\r\n")));
     }
 
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-
-    let cap_out = Arc::clone(&captured);
-    let h_out = std::thread::spawn(move || {
-        if let Some(mut s) = stdout {
-            let mut buf = [0u8; 1024];
-            while let Ok(n) = s.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
+    let capture = |pipe: Box<dyn Read + Send>| {
+        let sink = Arc::clone(&captured);
+        std::thread::spawn(move || {
+            read_pipe(pipe, |text| {
                 let t = start.elapsed().as_secs_f64() + 0.18;
-                let text = String::from_utf8_lossy(&buf[..n])
-                    .replace("\r\n", "\n")
-                    .replace('\n', "\r\n");
-                cap_out.lock().unwrap().push((t, text));
-            }
-        }
-    });
-
-    let cap_err = Arc::clone(&captured);
-    let h_err = std::thread::spawn(move || {
-        if let Some(mut s) = stderr {
-            let mut buf = [0u8; 1024];
-            while let Ok(n) = s.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                let t = start.elapsed().as_secs_f64() + 0.18;
-                let text = String::from_utf8_lossy(&buf[..n])
-                    .replace("\r\n", "\n")
-                    .replace('\n', "\r\n");
-                cap_err.lock().unwrap().push((t, text));
-            }
-        }
-    });
-
+                sink.lock().unwrap().push((t, text));
+            })
+        })
+    };
+    let h_out = capture(Box::new(child.stdout.take().context("Missing piped stdout")?));
+    let h_err = capture(Box::new(child.stderr.take().context("Missing piped stderr")?));
     let status = child.wait()?;
-    let _ = h_out.join();
-    let _ = h_err.join();
+    for worker in [h_out, h_err] {
+        worker.join().map_err(|_| anyhow::anyhow!("CLI output reader stopped unexpectedly"))??;
+    }
 
     let exit_code = status.code().unwrap_or(1);
     let mut rows_out = captured.lock().unwrap().clone();

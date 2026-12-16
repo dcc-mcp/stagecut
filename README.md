@@ -181,6 +181,28 @@ stagecut import-cua take/showcase.manifest.json -o take/base.json --json
 stagecut template templates/wind-comparison.json --json
 ~~~
 
+Automatic framing skips clicks, double-clicks and drag endpoints inside an
+active recording redaction. The original pointer track remains editable. Nearby repeat actions
+share a hold when the camera has no time to pull back. During a fast pan the
+generated spotlights and magnifiers hand off without overlapping each other.
+When narration extends a scene, masks and focus cues move with its timeline.
+Terminal events keep their original typing speed.
+
+In a scripted terminal, end a `type` step with `\n` to press Enter. Both
+`\n` and `\r\n` take one keystroke and put the next output at column one.
+Long commands wrap at spaces when an argument fits on the next line.
+Narrow previews reflow scripts while asciinema casts retain the recorded
+grid. Use a bare `\r` for in-place progress updates.
+
+For a scripted terminal or an asciinema cast, set `"auto_redact": true` on
+the scene's `terminal` object to mask common email addresses, GitHub tokens,
+API key formats and user home directories. Add `"redact_patterns": ["SAMPLE-482"]`
+for exact literals. Matching spans typed characters, output chunks and ANSI
+color changes. It covers the title and playback, leaving source files untouched.
+Automatic matching is off by default and can miss unusual formats, terminal
+cursor rewrites or names containing spaces. Review the render before sharing.
+For recorded video pixels, use timed `edit.redactions` rectangles.
+
 See the [SpeedTree to Unreal walkthrough](examples/wind-study/README.md) for
 per-clip framing, verified parameter labels and a matched two-video motion test.
 

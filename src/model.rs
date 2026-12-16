@@ -800,7 +800,7 @@ impl CompiledStory {
         let camera = screenplay.edit.camera_auto.as_ref()
             .filter(|cfg| cfg.enabled && screenplay.edit.camera.is_empty())
             .map(|cfg| crate::auto_camera::plan_camera(
-                &pointer_events, &screenplay.edit.highlights, crop,
+                &pointer_events, &screenplay.edit.highlights, &screenplay.edit.redactions, crop,
                 story_duration_ms, cfg, camera_response_ms,
             ).keyframes)
             .filter(|track| !track.is_empty())
@@ -991,7 +991,7 @@ impl CompiledStory {
                         {
                             bail!("edit.scenes[{i}]: invalid speed_ramp speeds");
                         }
-                        (sr.start_speed + 2.0 * sr.mid_speed + sr.end_speed) * 0.25
+                        sr.mean_speed()
                     } else {
                         *speed
                     };
@@ -1603,8 +1603,8 @@ fn validate_overlays(
     src_h: u32,
     story_duration_ms: f64,
 ) -> Result<()> {
-    let validate_region = |start: i64, end: i64, rect: Rect, label: Option<&str>| {
-        if start < 0 || end <= start || end as f64 > story_duration_ms {
+    let validate_region = |start: i64, end: i64, rect: Rect, label: Option<&str>, limit: f64| {
+        if start < 0 || end <= start || end as f64 > limit {
             bail!("Invalid overlay range or region");
         }
         if label.is_some_and(|s| s.trim().is_empty()) {
@@ -1613,17 +1613,18 @@ fn validate_overlays(
         validate_rect(rect, src_w, src_h)
     };
     for hl in &screenplay.edit.highlights {
-        validate_region(hl.start_ms, hl.end_ms, hl.rect, hl.label.as_deref())?;
+        validate_region(hl.start_ms, hl.end_ms, hl.rect, hl.label.as_deref(), story_duration_ms)?;
     }
     for (i, red) in screenplay.edit.redactions.iter().enumerate() {
-        validate_region(red.start_ms, red.end_ms, red.rect, red.label.as_deref())
+        // An exclusive mask endpoint must include the last fractional millisecond.
+        validate_region(red.start_ms, red.end_ms, red.rect, red.label.as_deref(), story_duration_ms.ceil())
             .with_context(|| format!("edit.redactions[{i}]"))?;
         red.style.unwrap_or(screenplay.edit.style.redaction_style)
             .validate_strength(red.strength)
             .with_context(|| format!("edit.redactions[{i}]"))?;
     }
     for (i, spot) in screenplay.edit.spotlights.iter().enumerate() {
-        validate_region(spot.start_ms, spot.end_ms, spot.rect, None)
+        validate_region(spot.start_ms, spot.end_ms, spot.rect, None, story_duration_ms)
             .with_context(|| format!("edit.spotlights[{i}]"))?;
         if !(0.0..=1.0).contains(&spot.dim)
             || !(0.0..=64.0).contains(&spot.blur)

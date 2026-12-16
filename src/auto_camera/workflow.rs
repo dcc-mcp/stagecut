@@ -141,6 +141,7 @@ fn choose_plan(
         let plan = plan_camera(
             &story.pointer_events,
             &story.highlights,
+            &story.redactions,
             story.crop,
             story.story_duration_ms,
             cfg,

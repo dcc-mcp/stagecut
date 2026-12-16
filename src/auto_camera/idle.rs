@@ -157,47 +157,14 @@ impl Gap {
 /// Full gaps save integral milliseconds because STEP is divisible by SPEED.
 /// Round privacy boundaries outwards, including masks that last for a single ms.
 fn retime(sp: &mut Screenplay, gaps: &[Gap]) {
-    let map = |ms: i64, ceil: bool| {
+    sp.edit.retime_story(|ms| {
         let index = gaps.partition_point(|gap| gap.end <= ms as f64);
         if let Some(gap) = gaps.get(index).filter(|g| g.start < ms as f64) {
-            let time = gap.start - gap.saved_before as f64 + (ms as f64 - gap.start) / SPEED as f64;
-            if ceil {
-                time.ceil() as i64
-            } else {
-                time.floor() as i64
-            }
+            gap.start - gap.saved_before as f64 + (ms as f64 - gap.start) / SPEED as f64
         } else {
-            ms - index.checked_sub(1).map_or(0, |i| gaps[i].saved())
+            (ms - index.checked_sub(1).map_or(0, |i| gaps[i].saved())) as f64
         }
-    };
-    let edit = &mut sp.edit;
-    edit.cover.at_ms = map(edit.cover.at_ms, false);
-    for key in &mut edit.camera {
-        key.at_ms = map(key.at_ms, false);
-    }
-    for mask in &mut edit.redactions {
-        mask.start_ms = map(mask.start_ms, false);
-        mask.end_ms = map(mask.end_ms, true);
-    }
-    macro_rules! shift {
-        ($($list:expr),*) => {$(
-            for cue in &mut $list {
-                cue.start_ms = map(cue.start_ms, false);
-                cue.end_ms = map(cue.end_ms, false);
-            }
-        )*};
-    }
-    shift!(
-        edit.captions,
-        edit.chapters,
-        edit.cards,
-        edit.highlights,
-        edit.spotlights,
-        edit.magnifiers,
-        edit.insets,
-        edit.graphics,
-        edit.luts
-    );
+    });
 }
 
 /// Split normal-speed clips only. Never restore trimmed footage, retime pre-existing

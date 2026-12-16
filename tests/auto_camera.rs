@@ -421,6 +421,37 @@ fn click(ms: i64, x: u32, y: u32) -> Value {
     json!({"type":"click","source_ms":ms,"position":{"x":x,"y":y}})
 }
 
+#[test]
+fn masked_clicks_do_not_direct_camera_but_remain_in_pointer_track() {
+    let mut data = recording(json!([click(500, 120, 120), click(700, 120, 120)]));
+    data["edit"]["redactions"] = json!([{
+        "start_ms":500,"end_ms":700,"rect":{"x":120,"y":120,"width":40,"height":40}
+    }]);
+    let story = compile(data).unwrap();
+    assert_eq!(story.pointer_events.len(), 2);
+    assert!(!story.camera.iter().any(|k| k.at_ms == 500 && k.zoom > 1.));
+    assert!(story.camera.iter().any(|k| k.at_ms == 700 && k.zoom > 1.));
+}
+
+#[test]
+fn masked_drag_endpoints_do_not_direct_the_camera() {
+    let mut data = recording(json!([
+        {"type":"move","source_ms":800,"position":{"x":100,"y":120}},
+        {"type":"drag","source_ms":1800,"from":{"x":100,"y":120},"to":{"x":820,"y":420}}
+    ]));
+    data["edit"]["redactions"] = json!([
+        {"start_ms":800,"end_ms":900,"rect":{"x":80,"y":100,"width":50,"height":50}},
+        {"start_ms":1750,"end_ms":1801,"rect":{"x":800,"y":400,"width":50,"height":50}}
+    ]);
+    let hidden = compile(data.clone()).unwrap();
+    assert_eq!(hidden.pointer_events.len(), 2);
+    assert!(hidden.camera.iter().all(|k| k.zoom == 1.0));
+    data["edit"]["redactions"][1]["end_ms"] = json!(1800);
+    let visible = compile(data).unwrap();
+    assert!(visible.camera.iter().any(|k| k.at_ms == 1800 && k.zoom > 2.0));
+    assert_visible(&visible, 1800., 820., 420.);
+}
+
 fn assert_visible(story: &CompiledStory, ms: f64, x: f64, y: f64) {
     let cam = evaluate_camera(&story.camera, ms, false);
     let view = View::from_camera(story.crop, cam, 1000, 600);
@@ -496,6 +527,26 @@ fn authored_highlights_can_frame_a_recording_without_telemetry() {
         assert_visible(&s, ms, 120.0, 210.0);
         assert_visible(&s, ms, 670.0, 410.0);
     }
+}
+
+#[test]
+fn only_privacy_masks_may_round_up_to_cover_a_fractional_tail() {
+    let mut data = recording(json!([]));
+    data["edit"]["clips"] = json!([
+        {"start_ms":0,"end_ms":2001},
+        {"start_ms":2001,"end_ms":4002,"speed":2.0}
+    ]);
+    let cue = json!({"start_ms":3001,"end_ms":3002,
+                     "rect":{"x":10,"y":10,"width":20,"height":10}});
+    data["edit"]["redactions"] = json!([cue.clone()]);
+    let story = compile(data.clone()).unwrap();
+    assert_eq!(story.story_duration_ms, 3001.5);
+    assert_eq!(story.redactions[0].end_ms, 3002);
+    data["edit"]["redactions"][0]["end_ms"] = json!(3003);
+    assert!(compile(data.clone()).is_err());
+    data["edit"]["redactions"] = json!([]);
+    data["edit"]["highlights"] = json!([cue]);
+    assert!(compile(data).is_err());
 }
 
 #[test]

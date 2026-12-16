@@ -63,7 +63,7 @@ def main() -> int:
     args = parser.parse_args()
 
     paths = sorted(p for p in args.staged.iterdir() if p.is_dir())
-    if args.slug:
+    if args.slug and args.slug != "all":
         paths = [p for p in paths if p.name == args.slug]
     if not paths:
         raise SystemExit("No staged skill matches selection")
