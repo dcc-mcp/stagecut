@@ -7,8 +7,8 @@ mod workflow;
 use crate::model::{CompiledCameraKeyframe, MappedPointerEvent};
 use crate::scaling::Crop;
 use crate::screenplay::{
-    AutoCameraConfig, Camera, Magnifier, Overlay, Point, Rect, Spotlight, SpotlightShape,
-    DEFAULT_CAMERA_RESPONSE_MS,
+    AutoCameraConfig, Camera, Magnifier, Overlay, Point, Rect, Redaction, Spotlight,
+    SpotlightShape, DEFAULT_CAMERA_RESPONSE_MS,
 };
 use serde::Serialize;
 
@@ -154,21 +154,37 @@ pub(crate) struct CameraPlan {
 }
 
 impl CameraPlan {
-    fn magnifiers(&self, duration: i64, zoom: f64) -> impl Iterator<Item = Magnifier> + '_ {
-        self.shots.iter().map(move |s| Magnifier {
-            start_ms: (s.arrive_ms - 160).max(0),
-            end_ms: s.hold_until_ms.saturating_add(140).min(duration),
-            center: (self.source != FocusSource::Pointer).then_some(s.target),
-            zoom,
-            radius: 112.0,
+    // Split a short pan halfway between holds. Both effects use half-open
+    // intervals so the two apertures never stack on the same frame.
+    fn effect_windows(&self, duration: i64) -> impl Iterator<Item = (&Shot, i64, i64)> {
+        let mut previous_end = 0;
+        self.shots.iter().enumerate().filter_map(move |(i, shot)| {
+            let start = (shot.arrive_ms - 160).max(previous_end);
+            let mut end = shot.hold_until_ms.saturating_add(140).min(duration);
+            if let Some(next) = self.shots.get(i + 1) {
+                if next.arrive_ms - 160 < end {
+                    end = shot.hold_until_ms + (next.arrive_ms - shot.hold_until_ms) / 2;
+                }
+            }
+            previous_end = end;
+            (end > start).then_some((shot, start, end))
         })
     }
 
+    fn magnifiers(&self, duration: i64, zoom: f64) -> impl Iterator<Item = Magnifier> + '_ {
+        self.effect_windows(duration)
+            .map(move |(s, start_ms, end_ms)| Magnifier {
+                start_ms,
+                end_ms,
+                center: (self.source != FocusSource::Pointer).then_some(s.target),
+                zoom,
+                radius: 112.0,
+            })
+    }
+
     fn spotlights(&self, duration: i64) -> impl Iterator<Item = Spotlight> + '_ {
-        self.shots.iter().filter_map(move |s| {
-            let start_ms = (s.arrive_ms - 160).max(0);
-            let end_ms = s.hold_until_ms.saturating_add(140).min(duration);
-            (end_ms > start_ms).then_some(Spotlight {
+        self.effect_windows(duration)
+            .map(|(s, start_ms, end_ms)| Spotlight {
                 start_ms,
                 end_ms,
                 rect: s.focus,
@@ -179,29 +195,46 @@ impl CameraPlan {
                 feather: 56.0,
                 vignette: 0.16,
             })
-        })
     }
 }
 
 fn targets(
     events: &[MappedPointerEvent],
     highlights: &[Overlay],
+    masks: &[Redaction],
     crop: Crop,
     duration: i64,
 ) -> (Vec<Target>, FocusSource) {
+    let masked = |point: Point, time: f64| {
+        masks.iter().any(|mask| {
+            let r = mask.rect;
+            (mask.start_ms as f64..mask.end_ms as f64).contains(&time)
+                && (r.x..r.x + r.width).contains(&point.x)
+                && (r.y..r.y + r.height).contains(&point.y)
+        })
+    };
     let mut targets = Vec::new();
     for event in events {
         let at = (event.at_ms().round() as i64).clamp(0, duration);
         let target = match event {
             MappedPointerEvent::Click { position, .. }
             | MappedPointerEvent::DoubleClick { position, .. } => {
+                if masked(*position, event.at_ms()) {
+                    continue;
+                }
                 Target::new(at, at, *position, *position, crop)
             }
             MappedPointerEvent::Drag {
                 from, to, press_ms, ..
             } => {
-                let start = press_ms.map_or_else(|| at.saturating_sub(200), |ms| ms.round() as i64);
-                Target::new(start.clamp(0, at), at, *from, *to, crop)
+                let press = press_ms.unwrap_or(event.at_ms() - 200.).max(0.);
+                let start = (press.round() as i64).min(at);
+                match (masked(*from, press), masked(*to, event.at_ms())) {
+                    (true, true) => None,
+                    (true, false) => Target::new(at, at, *to, *to, crop),
+                    (false, true) => Target::new(start, start, *from, *from, crop),
+                    (false, false) => Target::new(start, at, *from, *to, crop),
+                }
             }
             MappedPointerEvent::Move { .. } | MappedPointerEvent::Scroll { .. } => None,
         };
@@ -231,16 +264,20 @@ fn targets(
     (targets, FocusSource::Highlights)
 }
 
-fn cluster(targets: Vec<Target>, cfg: &AutoCameraConfig) -> Vec<Target> {
+fn cluster(targets: Vec<Target>, cfg: &AutoCameraConfig, approach: i64) -> Vec<Target> {
+    let reset_gap = cfg.dwell_ms + cfg.return_ms + approach + 240;
     let mut groups: Vec<Target> = Vec::new();
     for t in targets {
         if let Some(prev) = groups.last_mut() {
             let gap = t.start - prev.end;
             let a = t.center();
             let b = prev.center();
+            let distance = (a.x - b.x).hypot(a.y - b.y);
             // Very short gaps cannot support a useful pan. Widen the shot instead.
             if gap < 240
-                || (gap <= cfg.cluster_ms && (a.x - b.x).hypot(a.y - b.y) <= 2.2 * cfg.deadzone_px)
+                || (gap <= cfg.cluster_ms && distance <= 2.2 * cfg.deadzone_px)
+                // Avoid a small corrective pan when there is no time to reset.
+                || (gap < reset_gap && distance <= cfg.deadzone_px)
             {
                 prev.merge(t);
                 continue;
@@ -254,6 +291,7 @@ fn cluster(targets: Vec<Target>, cfg: &AutoCameraConfig) -> Vec<Target> {
 pub(crate) fn plan_camera(
     events: &[MappedPointerEvent],
     highlights: &[Overlay],
+    masks: &[Redaction],
     crop: Crop,
     story_duration_ms: f64,
     cfg: &AutoCameraConfig,
@@ -263,7 +301,7 @@ pub(crate) fn plan_camera(
         return CameraPlan::default();
     }
     let duration = story_duration_ms.floor() as i64;
-    let (targets, source) = targets(events, highlights, crop, duration);
+    let (targets, source) = targets(events, highlights, masks, crop, duration);
     frame_targets(targets, source, crop, duration, cfg, response_ms)
 }
 
@@ -278,7 +316,7 @@ fn frame_targets(
     let mut plan = CameraPlan::default();
     let approach = response_ms.round().clamp(1.0, 5000.0) as i64;
     targets.sort_by_key(|t| t.start);
-    let groups = cluster(targets, cfg);
+    let groups = cluster(targets, cfg, approach);
     let Some(first) = groups.first() else {
         return plan;
     };
@@ -345,6 +383,7 @@ pub fn generate_auto_camera(
     plan_camera(
         pointer_events,
         &[],
+        &[],
         crop,
         story_duration_ms,
         cfg,
@@ -376,6 +415,35 @@ pub fn keyframes_to_screenplay_camera(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_pans_share_one_effect_boundary_and_nearby_repeats_hold() {
+        let crop = Crop {
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 600,
+        };
+        let click = |at, x| {
+            let p = Point { x, y: 200. };
+            Target::new(at, at, p, p, crop).unwrap()
+        };
+        let plan = frame_targets(
+            vec![click(500, 100.), click(750, 800.), click(2350, 810.)],
+            FocusSource::Pointer,
+            crop,
+            5000,
+            &AutoCameraConfig::default(),
+            500.,
+        );
+        let spots: Vec<_> = plan.spotlights(5000).collect();
+        assert_eq!(spots.len(), 2);
+        assert_eq!(spots[0].end_ms, spots[1].start_ms);
+        assert!((501..750).contains(&spots[0].end_ms));
+        assert!(spots[1].end_ms > 2350);
+        let lenses: Vec<_> = plan.magnifiers(5000, 2.).collect();
+        assert_eq!(lenses[0].end_ms, lenses[1].start_ms);
+    }
 
     #[test]
     fn last_shot_reports_the_end_of_the_edit_if_the_return_wont_fit() {

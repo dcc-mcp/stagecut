@@ -204,30 +204,95 @@ pub fn split_caption_chunks(
     out
 }
 
-fn existing_scene_duration_ms(sc: &Scene, root: &Path) -> i64 {
-    match sc {
+fn existing_scene_duration_ms(sc: &Scene, root: &Path) -> Result<f64> {
+    let duration = match sc {
         Scene::Clip {
             start_ms,
             end_ms,
             speed,
+            speed_ramp,
             ..
-        } => ((*end_ms - *start_ms) as f64 / speed.max(0.1)).round() as i64,
+        } => (*end_ms as f64 - *start_ms as f64)
+            / speed_ramp.as_ref().map_or(*speed, |ramp| ramp.mean_speed()),
         Scene::Image { duration_ms, .. }
         | Scene::Card { duration_ms, .. }
         | Scene::Compare { duration_ms, .. }
-        | Scene::Diagram { duration_ms, .. } => *duration_ms,
+        | Scene::Diagram { duration_ms, .. } => *duration_ms as f64,
         Scene::Terminal {
             duration_ms,
             terminal,
             ..
         } => {
             if let Some(d) = duration_ms {
-                *d
-            } else if let Ok(r) = crate::terminal::TerminalRenderer::compile(terminal, root) {
-                r.duration_ms.round() as i64
+                (*d).max(200) as f64
             } else {
-                3000
+                crate::terminal::TerminalRenderer::compile(terminal, root)?.duration_ms
             }
+        }
+    };
+    if !duration.is_finite() || duration <= 0.0 {
+        bail!("Invalid scene duration for narration");
+    }
+    Ok(duration)
+}
+
+/// Preserve the shape of a speed ramp and the source position of camera keys.
+fn extend_scene(scene: &mut Scene, duration: f64, target: i64) -> f64 {
+    if target as f64 <= duration {
+        return duration;
+    }
+    if let Scene::Clip { speed, speed_ramp, camera, .. } = scene {
+        let ratio = duration / target as f64;
+        if let Some(ramp) = speed_ramp {
+            ramp.start_speed *= ratio;
+            ramp.mid_speed *= ratio;
+            ramp.end_speed *= ratio;
+        } else {
+            *speed *= ratio;
+        }
+        for key in camera {
+            key.at_ms = (key.at_ms as f64 / ratio).round() as i64;
+        }
+    } else {
+        scene.set_duration_ms(target);
+    }
+    target as f64
+}
+
+struct PacedScene {
+    start: f64,
+    end: f64,
+    paced_start: f64,
+    scale: f64,
+}
+
+#[derive(Default)]
+struct Pacing {
+    spans: Vec<PacedScene>,
+    before: f64,
+    after: f64,
+}
+
+impl Pacing {
+    fn append(&mut self, scene: &Scene, before: f64, after: f64) {
+        // Terminal events and live comparisons play in local milliseconds.
+        let realtime = matches!(scene, Scene::Terminal { .. } | Scene::Compare { .. });
+        self.spans.push(PacedScene {
+            start: self.before,
+            end: self.before + before,
+            paced_start: self.after,
+            scale: if realtime { 1.0 } else { after / before },
+        });
+        self.before += before;
+        self.after += after;
+    }
+
+    fn map(&self, ms: i64) -> f64 {
+        let ms = ms as f64;
+        let i = self.spans.partition_point(|span| span.end <= ms);
+        match self.spans.get(i) {
+            Some(span) => span.paced_start + (ms - span.start) * span.scale,
+            None => self.after + (ms - self.before),
         }
     }
 }
@@ -361,9 +426,10 @@ pub fn synthesize_and_pace(opts: &NarrateOptions) -> Result<NarrateReport> {
         && sp.edit.scenes.iter().any(|s| s.voiceover().is_some());
 
     if has_scene_vo && !opts.from_captions {
-        let mut cursor_ms = 0_i64;
+        let mut pacing = Pacing::default();
         for (idx, sc) in sp.edit.scenes.iter_mut().enumerate() {
-            let base_dur = existing_scene_duration_ms(sc, &sp_root).max(400);
+            let base_dur = existing_scene_duration_ms(sc, &sp_root)?;
+            let cursor_ms = pacing.after.round() as i64;
             if let Some(vo_text) = sc.voiceover().map(str::to_string) {
                 let (audio_path, eng_used) = synthesize_clip(
                     opts.engine,
@@ -376,12 +442,12 @@ pub fn synthesize_and_pace(opts: &NarrateOptions) -> Result<NarrateReport> {
                 .with_context(|| format!("Synthesize scene[{idx}] voiceover"))?;
                 engines_seen.push(eng_used.clone());
                 let speech_ms = audio_duration_ms(&audio_path)?.ceil() as i64;
-                let target_dur = base_dur.max(speech_ms + opts.lead_ms + opts.pad_ms);
-                sc.set_duration_ms(target_dur);
-                let final_dur = existing_scene_duration_ms(sc, &sp_root).max(target_dur);
+                let target_dur = (speech_ms + opts.lead_ms + opts.pad_ms).max(400);
+                let final_dur = extend_scene(sc, base_dur, target_dur);
+                pacing.append(sc, base_dur, final_dur);
 
                 let start_ms = cursor_ms + opts.lead_ms;
-                let end_ms = (start_ms + speech_ms + 80).min(cursor_ms + final_dur);
+                let end_ms = (start_ms + speech_ms + 80).min(pacing.after.round() as i64);
                 let file_name = audio_path
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -417,13 +483,13 @@ pub fn synthesize_and_pace(opts: &NarrateOptions) -> Result<NarrateReport> {
                     engine: eng_used,
                     text: vo_text,
                 });
-                cursor_ms += final_dur;
             } else {
-                cursor_ms += base_dur;
+                pacing.append(sc, base_dur, base_dur);
             }
         }
+        sp.edit.retime_story(|ms| pacing.map(ms));
         sp.edit.captions = synced_captions;
-        total_duration_ms = cursor_ms.max(400);
+        total_duration_ms = pacing.after.round() as i64;
         if sp.edit.cover.at_ms > total_duration_ms - 100 {
             sp.edit.cover.at_ms = (total_duration_ms / 4).max(0);
         }
@@ -496,6 +562,9 @@ pub fn synthesize_and_pace(opts: &NarrateOptions) -> Result<NarrateReport> {
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
         fs::create_dir_all(&out_sp_dir)?;
+        if out_sp_dir.canonicalize()? != sp_root.canonicalize()? {
+            sp = crate::template::resolve_project_assets(&sp, &sp_root)?;
+        }
         let mut tmp_sp = tempfile::NamedTempFile::new_in(&out_sp_dir)?;
         serde_json::to_writer_pretty(&mut tmp_sp, &sp)?;
         tmp_sp.persist_noclobber(out_sp)?;
@@ -523,4 +592,48 @@ pub fn synthesize_and_pace(opts: &NarrateOptions) -> Result<NarrateReport> {
         audio_dir: audio_dir.to_string_lossy().into_owned(),
         items,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pacing_keeps_masks_and_camera_aligned_with_a_ramp_and_a_terminal() {
+        let mut edit: crate::screenplay::Edit = serde_json::from_value(json!({
+            "scenes":[
+                {"kind":"clip","source":"demo","start_ms":0,"end_ms":2000,
+                    "speed_ramp":{"start_speed":1.0,"mid_speed":2.0,"end_speed":3.0},
+                    "camera":[{"at_ms":500,"zoom":1.5,"center":{"x":100,"y":100}}]},
+                {"kind":"terminal","duration_ms":800,
+                    "terminal":{"input":{"mode":"script","steps":[]}}}
+            ],
+            "redactions":[
+                {"start_ms":101,"end_ms":102,"rect":{"x":0,"y":0,"width":10,"height":10}},
+                {"start_ms":1100,"end_ms":1800,"rect":{"x":0,"y":0,"width":10,"height":10}}
+            ],
+            "spotlights":[{"start_ms":1000,"end_ms":1300,
+                "rect":{"x":0,"y":0,"width":80,"height":80}}]
+        })).unwrap();
+        let mut pacing = Pacing::default();
+        for (scene, target) in edit.scenes.iter_mut().zip([1500, 1200]) {
+            let original = existing_scene_duration_ms(scene, Path::new(".")).unwrap();
+            let final_duration = extend_scene(scene, original, target);
+            pacing.append(scene, original, final_duration);
+        }
+        edit.retime_story(|ms| pacing.map(ms));
+        assert_eq!(pacing.before, 1800.);
+        assert_eq!(pacing.after, 2700.);
+        assert_eq!(edit.redactions[0].start_ms, 151);
+        assert_eq!(edit.redactions[0].end_ms, 153);
+        assert_eq!(edit.redactions[1].start_ms, 1600);
+        assert_eq!(edit.redactions[1].end_ms, 2700);
+        assert_eq!(edit.spotlights[0].start_ms, 1500);
+        assert_eq!(edit.spotlights[0].end_ms, 1800);
+        let Scene::Clip { speed_ramp, camera, .. } = &edit.scenes[0] else { unreachable!() };
+        assert!(speed_ramp.is_some());
+        assert_eq!(camera[0].at_ms, 750);
+        assert!((existing_scene_duration_ms(&edit.scenes[0], Path::new(".")).unwrap() - 1500.).abs() < 1e-6);
+    }
 }

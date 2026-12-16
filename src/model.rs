@@ -800,7 +800,7 @@ impl CompiledStory {
         let camera = screenplay.edit.camera_auto.as_ref()
             .filter(|cfg| cfg.enabled && screenplay.edit.camera.is_empty())
             .map(|cfg| crate::auto_camera::plan_camera(
-                &pointer_events, &screenplay.edit.highlights, crop,
+                &pointer_events, &screenplay.edit.highlights, &screenplay.edit.redactions, crop,
                 story_duration_ms, cfg, camera_response_ms,
             ).keyframes)
             .filter(|track| !track.is_empty())
@@ -991,7 +991,7 @@ impl CompiledStory {
                         {
                             bail!("edit.scenes[{i}]: invalid speed_ramp speeds");
                         }
-                        (sr.start_speed + 2.0 * sr.mid_speed + sr.end_speed) * 0.25
+                        sr.mean_speed()
                     } else {
                         *speed
                     };
