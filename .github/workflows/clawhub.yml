@@ -44,6 +44,7 @@ permissions:
 concurrency:
   group: clawhub-skills-${{ inputs.publish && 'publish' || github.ref }}
   cancel-in-progress: false
+  queue: max
 
 env:
   CLAWHUB_CLI_PACKAGE: clawhub@0.24.1
