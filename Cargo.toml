@@ -29,6 +29,7 @@ gif = "0.13"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
 libloading = "0.8"
 rayon = "1.10"
+regex-lite = "0.1"
 schemars = "1.0"
 self-replace = "1"
 semver = "1"
@@ -39,6 +40,7 @@ sha2 = "0.10"
 tar = "0.4"
 tempfile = "3.19"
 tiny-skia = "0.11"
+unicode-width = "0.1"
 ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
 vt100 = "0.15"
 zip = { version = "8", default-features = false, features = ["deflate"] }
