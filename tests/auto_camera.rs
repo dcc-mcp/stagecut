@@ -530,6 +530,26 @@ fn authored_highlights_can_frame_a_recording_without_telemetry() {
 }
 
 #[test]
+fn only_privacy_masks_may_round_up_to_cover_a_fractional_tail() {
+    let mut data = recording(json!([]));
+    data["edit"]["clips"] = json!([
+        {"start_ms":0,"end_ms":2001},
+        {"start_ms":2001,"end_ms":4002,"speed":2.0}
+    ]);
+    let cue = json!({"start_ms":3001,"end_ms":3002,
+                     "rect":{"x":10,"y":10,"width":20,"height":10}});
+    data["edit"]["redactions"] = json!([cue.clone()]);
+    let story = compile(data.clone()).unwrap();
+    assert_eq!(story.story_duration_ms, 3001.5);
+    assert_eq!(story.redactions[0].end_ms, 3002);
+    data["edit"]["redactions"][0]["end_ms"] = json!(3003);
+    assert!(compile(data.clone()).is_err());
+    data["edit"]["redactions"] = json!([]);
+    data["edit"]["highlights"] = json!([cue]);
+    assert!(compile(data).is_err());
+}
+
+#[test]
 fn timing_is_mapped_to_edited_story_and_fractional_end_never_rounds_up() {
     let mut data = recording(json!([click(200, 40, 50), click(5000, 830, 500)]));
     data["edit"]["clips"] = json!([{"start_ms":1000,"end_ms":6000,"speed":3.0}]);

@@ -292,6 +292,9 @@ impl Pacing {
         let i = self.spans.partition_point(|span| span.end <= ms);
         match self.spans.get(i) {
             Some(span) => span.paced_start + (ms - span.start) * span.scale,
+            // A previously rounded mask endpoint still means the end of
+            // the story. Do not accumulate padding on subsequent edits.
+            None if ms == self.before.ceil() => self.after,
             None => self.after + (ms - self.before),
         }
     }
@@ -598,6 +601,23 @@ pub fn synthesize_and_pace(opts: &NarrateOptions) -> Result<NarrateReport> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_fractional_mask_tail_does_not_gain_extra_padding_when_paced_again() {
+        let clip: Scene = serde_json::from_value(json!({
+            "kind":"clip","source":"sample","start_ms":0,"end_ms":2001,"speed":2.0
+        })).unwrap();
+        let mut first = Pacing::default();
+        first.append(&clip, 1000.5, 2001.);
+        first.append(&clip, 1000.5, 1000.5);
+        let end = first.map(2001).ceil() as i64;
+        assert_eq!(end, 3002);
+
+        let mut second = Pacing::default();
+        second.append(&clip, 2001., 2001.);
+        second.append(&clip, 1000.5, 2001.);
+        assert_eq!(second.map(end), 4002.);
+    }
 
     #[test]
     fn pacing_keeps_masks_and_camera_aligned_with_a_ramp_and_a_terminal() {
