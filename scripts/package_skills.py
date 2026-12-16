@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 IGNORED_NAMES = {".DS_Store", "Thumbs.db"}
 IGNORED_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 IGNORED_SUFFIXES = {".pyc", ".pyo"}
+REGISTRY_EXCLUDED_SUFFIXES = {".cmd", ".bat", ".ps1", ".exe", ".dll", ".so", ".dylib", ".node"}
 ZIP_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
 
 
@@ -32,6 +33,13 @@ def iter_packable_files(root_dir: Path):
         if rel.name in IGNORED_NAMES or rel.suffix.lower() in IGNORED_SUFFIXES:
             continue
         yield path, rel
+
+
+def iter_registry_files(root_dir: Path):
+    """Keep native launchers in the offline packages only."""
+    for path, rel in iter_packable_files(root_dir):
+        if rel.suffix.casefold() not in REGISTRY_EXCLUDED_SUFFIXES:
+            yield path, rel
 
 
 def write_zip_entry(

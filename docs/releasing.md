@@ -40,9 +40,32 @@ before the version PR is merged.
 - npm publication runs when `NPM_TOKEN` is configured for the package.
   To opt into direct ClawHub, SkillHub and Smithery publishing, set the
   repository variable `STAGECUT_PUBLISH_REGISTRIES` to `true` and configure the
-  respective registry credentials. The manual workflow also has a registry
-  publish switch. Report missing registry credentials separately from the
-  GitHub Release.
+  respective registry credentials. For ClawHub alone on automatic releases,
+  set `STAGECUT_PUBLISH_CLAWHUB=true` and add the `CLAWHUB_TOKEN` Actions
+  secret for the publisher in `.github/clawhub-skills.json`. A manual Release
+  uses its own registry switch. A requested publish fails if its registry
+  credential is missing. SkillHub uses `SKILLHUB_KEY` and Smithery uses
+  `SMITHERY_API_KEY`. npm remains optional and independent of this switch.
+
+## ClawHub verification and recovery
+
+1. Check the Release Please run for the tagged commit. A published release
+   page can still have no attachments if a platform runner failed to start.
+   Retry the failed build job and its dependents first. The skill bootstrapper
+   needs the three runtime archives and `SHA256SUMS.txt` on the GitHub release.
+2. Run `python scripts/clawhub_sync.py --dry-run` to stage the portable files
+   and check each skill with the pinned CLI. A `would-publish` result is a
+   preview. It does not verify that the account has publishing rights.
+3. For a registry-only retry, run **Sync ClawHub Skills** from the default
+   branch with the existing release tag. This uses the current publisher
+   and the tagged skill files. Optionally specify one skill slug. Leave
+   **publish** off for a preview, then enable it to submit the release.
+   This retry leaves GitHub release assets and the other registries alone.
+4. Check the status for each skill. `pending-publication` and `submitted`
+   require follow-up. Confirm the public version with
+   `npx --yes clawhub@0.24.1 inspect @loonghao/stagecut --version X.Y.Z --files`.
+   A retry accepts an existing version only if the owner, slug, version and
+   every file digest match.
 
 ## Preview and recover
 

@@ -364,10 +364,15 @@ jobs:
 
   publish-clawhub:
     needs: [source, github-release]
+    if: >-
+      needs.source.outputs.tag != '' &&
+      (inputs.publish_registries ||
+       (github.event_name == 'push' &&
+        (vars.STAGECUT_PUBLISH_CLAWHUB == 'true' || vars.STAGECUT_PUBLISH_REGISTRIES == 'true')))
     uses: ./.github/workflows/clawhub.yml
     with:
       checkout-ref: ${{ needs.source.outputs.sha }}
-      publish: ${{ inputs.publish_registries || false }}
+      publish: true
     secrets:
       CLAWHUB_TOKEN: ${{ secrets.CLAWHUB_TOKEN }}
 
@@ -376,7 +381,7 @@ jobs:
     uses: ./.github/workflows/skillhub.yml
     with:
       checkout-ref: ${{ needs.source.outputs.sha }}
-      publish: ${{ inputs.publish_registries || false }}
+      publish: ${{ inputs.publish_registries || (github.event_name == 'push' && vars.STAGECUT_PUBLISH_REGISTRIES == 'true') }}
     secrets:
       SKILLHUB_KEY: ${{ secrets.SKILLHUB_KEY }}
 
@@ -396,15 +401,15 @@ jobs:
       - name: Dry-run or publish to Smithery
         env:
           SMITHERY_API_KEY: ${{ secrets.SMITHERY_API_KEY }}
-          DO_PUBLISH: ${{ inputs.publish_registries || false }}
+          DO_PUBLISH: ${{ inputs.publish_registries || (github.event_name == 'push' && vars.STAGECUT_PUBLISH_REGISTRIES == 'true') }}
         run: |
           if [ "$DO_PUBLISH" != "true" ]; then
             python scripts/smithery_sync.py
             exit 0
           fi
           if [ -z "${SMITHERY_API_KEY:-}" ]; then
-            echo "::notice::SMITHERY_API_KEY secret is not configured; skipped Smithery publish."
-            exit 0
+            echo "::error::Publishing requested but SMITHERY_API_KEY is not configured."
+            exit 1
           fi
           python scripts/smithery_sync.py --publish
 

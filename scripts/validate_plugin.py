@@ -143,6 +143,18 @@ def check_plugin_components(root_plugin: dict, legacy_path: Path) -> None:
         raise ValueError("StageCut Settings entrypoint must exist inside the plugin")
 
 
+def validate_clawhub_entry(entry: dict, version: str) -> None:
+    slug = entry["slug"]
+    if not SLUG_RE.fullmatch(slug):
+        raise ValueError(f"Invalid ClawHub slug: {slug}")
+    if entry.get("owner") != "loonghao":
+        raise ValueError(f"Unexpected ClawHub owner for {slug}")
+    if entry["path"] != f"plugins/stagecut/skills/{slug}":
+        raise ValueError(f"Invalid ClawHub skill path for {slug}")
+    if entry["version"] != version:
+        raise ValueError(f"ClawHub version mismatch for {slug}: {entry['version']} != {version}")
+
+
 def main() -> int:
     version = cargo_version()
     if not SEMVER_RE.fullmatch(version):
@@ -213,11 +225,9 @@ def main() -> int:
     clawhub_entries = json.loads((ROOT / ".github/clawhub-skills.json").read_text(encoding="utf-8"))["skills"]
     clawhub_paths = set()
     for entry in clawhub_entries:
-        slug = entry["slug"]
-        if not SLUG_RE.fullmatch(slug):
-            raise ValueError(f"Invalid ClawHub slug: {slug}")
-        if entry["version"] != version:
-            raise ValueError(f"ClawHub version mismatch for {slug}: {entry['version']} != {version}")
+        validate_clawhub_entry(entry, version)
+        if entry["path"] in clawhub_paths:
+            raise ValueError(f"Duplicate ClawHub skill path: {entry['path']}")
         clawhub_paths.add(entry["path"])
     if clawhub_paths != canonical_paths:
         raise ValueError(f"ClawHub manifest coverage mismatch: {clawhub_paths} != {canonical_paths}")
