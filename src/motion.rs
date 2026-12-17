@@ -918,13 +918,34 @@ pub fn evaluate_camera_pose(
         cubic_bezier_ease_in_out(u)
     };
 
+    // Interpolate in a clamp-free normalized pan coordinate. For a zoomed pose
+    // the visible rect's left edge is `p * (1 - 1/zoom)` where the pan fraction
+    // `p = (center*zoom - 0.5)/(zoom-1)` is bounded to [0, 1] for any clamped
+    // center. Lerping `p` while zoom follows its geometric curve makes an
+    // edge-aligned target travel in a straight line with no moving clamp wall,
+    // while preserving the geometric-zoom contract. At zoom == 1 the whole
+    // frame is visible so the pan fraction (and center) is irrelevant.
+    let pan_fraction = |kf: &CompiledCameraKeyframe, axis: usize| {
+        let z = kf.zoom.max(1.0);
+        if z <= 1.0 + 1e-9 {
+            0.5
+        } else {
+            ((kf.center_norm[axis] * z - 0.5) / (z - 1.0)).clamp(0.0, 1.0)
+        }
+    };
     let zoom = prev.zoom * (next.zoom / prev.zoom).powf(eased);
-    let min_c = 0.5 / zoom;
-    let max_c = 1.0 - min_c;
-    let cx = (prev.center_norm[0] + (next.center_norm[0] - prev.center_norm[0]) * eased)
-        .clamp(min_c, max_c);
-    let cy = (prev.center_norm[1] + (next.center_norm[1] - prev.center_norm[1]) * eased)
-        .clamp(min_c, max_c);
+    let center = |axis: usize| {
+        let p = pan_fraction(prev, axis)
+            + (pan_fraction(next, axis) - pan_fraction(prev, axis)) * eased;
+        if zoom <= 1.0 + 1e-9 {
+            // Whole frame is visible; keep the center continuous.
+            prev.center_norm[axis] + (next.center_norm[axis] - prev.center_norm[axis]) * eased
+        } else {
+            (0.5 + p * (zoom - 1.0)) / zoom
+        }
+    };
+    let cx = center(0);
+    let cy = center(1);
     let tilt_x = prev.tilt_x + (next.tilt_x - prev.tilt_x) * eased;
     let tilt_y = prev.tilt_y + (next.tilt_y - prev.tilt_y) * eased;
     let perspective = prev.perspective + (next.perspective - prev.perspective) * eased;
@@ -1040,4 +1061,66 @@ pub fn sample_motion_curve(story: &CompiledStory, step_ms: i64) -> Vec<MotionPoi
 
 fn hypot(x: f64, y: f64) -> f64 {
     (x * x + y * y).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kf(at_ms: i64, cx: f64, cy: f64, zoom: f64) -> CompiledCameraKeyframe {
+        CompiledCameraKeyframe {
+            at_ms,
+            center_norm: [cx, cy],
+            zoom,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            perspective: 1200.0,
+        }
+    }
+
+    #[test]
+    fn pan_interpolates_in_a_clamp_free_coordinate_with_geometric_zoom() {
+        // An edge-clamped zoomed pose returning to the overview. Zoom must stay
+        // geometric (contract), and the visible-rect left edge must move
+        // monotonically with no sideways kick at the clamp boundary.
+        let keys = [kf(0, 0.9, 0.9, 2.5), kf(1000, 0.5, 0.5, 1.0)];
+        let eased = cubic_bezier_ease_in_out(0.5);
+        let mid = evaluate_camera(&keys, 500.0, false);
+        assert!((mid.zoom - 2.5_f64.powf(1.0 - eased)).abs() < 1e-9);
+
+        // Pan fraction p stays in [0, 1]; the rect's left edge p*(1-1/z)
+        // therefore moves monotonically from 0.6 to 0 with no clamp wall.
+        let z0 = 2.5_f64;
+        let p0_raw = (0.9 * z0 - 0.5) / (z0 - 1.0);
+        assert!(
+            p0_raw > 1.0,
+            "pan fraction should exceed the edge and be clamped"
+        );
+        let mut prev_left = f64::INFINITY;
+        for t in (0..=1000).step_by(10) {
+            let cam = evaluate_camera(&keys, t as f64, false);
+            let half = 0.5 / cam.zoom;
+            let left = cam.center_norm[0] - half;
+            assert!(left >= -1e-9, "left went out of frame at {t}ms: {left}");
+            assert!(left <= prev_left + 1e-9, "left kicked sideways at {t}ms");
+            prev_left = left;
+        }
+    }
+
+    #[test]
+    fn pan_stays_monotonic_and_in_bounds_without_a_clamp_wall() {
+        let keys = [kf(0, 0.94, 0.92, 3.0), kf(1000, 0.5, 0.5, 1.0)];
+        let mut last = f64::INFINITY;
+        for t in 0..=1000 {
+            let cam = evaluate_camera(&keys, t as f64, false);
+            let half = 0.5 / cam.zoom;
+            // Visible rect never steps outside the frame.
+            assert!(cam.center_norm[0] - half >= -1e-9);
+            assert!(cam.center_norm[0] + half <= 1.0 + 1e-9);
+            // Center travels toward the overview without a sideways kick.
+            assert!(cam.center_norm[0] <= last + 1e-9);
+            last = cam.center_norm[0];
+        }
+        assert!((last - 0.5).abs() < 1e-6);
+    }
 }

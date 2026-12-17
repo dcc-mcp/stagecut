@@ -298,6 +298,119 @@ fn capture_report_to_editable_screenplay_supports_dry_run_and_relocation() {
 }
 
 #[test]
+fn spotlight_budget_and_replacement_flag_limit_and_reset_existing_spotlights() {
+    if stagecut::ffmpeg_ffi::Ffmpeg::get().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // A 30-second static video so four well-separated clicks form four shots.
+    {
+        use stagecut::media::{EncodeProfile, WebmEncoder};
+        let mut writer = WebmEncoder::create(
+            &dir.path().join("raw.webm"),
+            160,
+            90,
+            10,
+            EncodeProfile::Offline,
+            None,
+        )
+        .unwrap();
+        let image = image::RgbaImage::from_pixel(160, 90, image::Rgba([20, 40, 60, 255]));
+        for i in 0..300 {
+            writer.encode_rgba(&image, i).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let input = dir.path().join("raw.json");
+    let raw = json!({
+        "capture":{"fps":10,"backend":"test"},
+        "recording":{"path":"raw.webm","dimensions":{"width":160,"height":90},
+            "events":[
+                click(1000,35,40),click(8000,120,42),click(16000,40,50),click(24000,125,41)]}
+    });
+    std::fs::write(&input, raw.to_string()).unwrap();
+
+    // Without a budget every shot gets a spotlight; with a budget the count
+    // is capped and a warning is emitted.
+    let full = dir.path().join("full.json");
+    let full_report = direct_recording(
+        &input,
+        Some(&full),
+        &DirectorOptions {
+            spotlight: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(full_report.added_spotlights >= 2);
+    let limited = dir.path().join("limited.json");
+    let opts = DirectorOptions {
+        spotlight: true,
+        max_spotlights: Some(1),
+        ..Default::default()
+    };
+    let report = direct_recording(&input, Some(&limited), &opts).unwrap();
+    assert_eq!(report.added_spotlights, 1);
+    assert!(report
+        .warnings
+        .iter()
+        .any(|w| w.contains("Spotlight budget")));
+    let saved = stagecut::screenplay::load_screenplay(&limited).unwrap();
+    assert_eq!(saved.edit.spotlights.len(), 1);
+
+    // Replacement: use the already-written screenplay from the full pass
+    // (which has 4 spotlights). Re-running with --replace-spotlights clears
+    // them and regenerates from the budget, so the final count equals budget.
+    let with_existing = full.clone();
+    let replaced = dir.path().join("replaced.json");
+    let opts = DirectorOptions {
+        spotlight: true,
+        replace_spotlights: true,
+        max_spotlights: Some(1),
+        ..Default::default()
+    };
+    let before_count = stagecut::screenplay::load_screenplay(&with_existing)
+        .unwrap()
+        .edit
+        .spotlights
+        .len();
+    assert!(before_count > 1);
+    let report = direct_recording(&with_existing, Some(&replaced), &opts).unwrap();
+    let saved = stagecut::screenplay::load_screenplay(&replaced).unwrap();
+    assert_eq!(saved.edit.spotlights.len(), 1);
+    // A clear removes more than it adds, so the net-added count saturates to 0.
+    assert_eq!(report.added_spotlights, 0);
+}
+
+#[test]
+fn hybrid_focus_mode_is_accepted_and_reports_hybrid_source() {
+    use stagecut::auto_camera::FocusMode;
+    if stagecut::ffmpeg_ffi::Ffmpeg::get().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    static_video(dir.path());
+    let input = dir.path().join("raw.json");
+    let raw = json!({
+        "capture":{"fps":10,"backend":"test"},
+        "recording":{"path":"raw.webm","dimensions":{"width":160,"height":90},
+            "events":[click(900,35,40),click(5000,112,42)]}
+    });
+    std::fs::write(&input, raw.to_string()).unwrap();
+    let opts = DirectorOptions {
+        focus_mode: FocusMode::Hybrid,
+        zoom: Some(1.6),
+        ..Default::default()
+    };
+    let report = direct_recording(&input, None, &opts).unwrap();
+    assert!(!report.shots.is_empty());
+    assert_eq!(
+        report.focus_source,
+        stagecut::auto_camera::FocusSource::Hybrid
+    );
+}
+
+#[test]
 fn idle_acceleration_preserves_cuts_overlays_masks_and_transitions() {
     if stagecut::ffmpeg_ffi::Ffmpeg::get().is_err() {
         return;

@@ -188,6 +188,14 @@ generated spotlights and magnifiers hand off without overlapping each other.
 When narration extends a scene, masks and focus cues move with its timeline.
 Terminal events keep their original typing speed.
 
+For multi-pane interfaces, `--focus-mode hybrid` correlates each click with the
+visual change it causes, so a navigation click frames the panel it opens instead
+of zooming onto the trigger. Clicks at a viewport corner or hard against an edge
+stay near the overview. Pan and zoom interpolate in a clamp-free coordinate so
+edge-aligned shots travel in a straight line. Use `--max-spotlights <N>` to keep
+only the most significant beats and `--replace-spotlights` to reset an existing
+set instead of appending.
+
 In a scripted terminal, end a `type` step with `\n` to press Enter. Both
 `\n` and `\r\n` take one keystroke and put the next output at column one.
 Long commands wrap at spaces when an argument fits on the next line.

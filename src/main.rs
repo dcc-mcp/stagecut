@@ -371,12 +371,21 @@ enum Command {
         /// Analyze local pixel changes if there are no visible clicks, drags or highlights
         #[arg(long, conflicts_with = "focus_track")]
         visual: bool,
+        /// Choose pointer clicks alone or correlate them with the visual changes they cause
+        #[arg(long, value_enum, default_value_t = stagecut::auto_camera::FocusMode::Pointer)]
+        focus_mode: stagecut::auto_camera::FocusMode,
         /// Use external target rectangles in source pixels and source milliseconds
         #[arg(long)]
         focus_track: Option<PathBuf>,
         /// Replace explicit camera keyframes when a new track can be built
         #[arg(long)]
         replace_camera: bool,
+        /// Replace existing spotlights instead of appending to them
+        #[arg(long)]
+        replace_spotlights: bool,
+        /// Keep at most this many auto-generated spotlights, choosing the most significant beats
+        #[arg(long)]
+        max_spotlights: Option<usize>,
         /// Accelerate low-change gaps in the selected clips of a silent edit
         #[arg(long)]
         trim_idle: bool,
@@ -1067,11 +1076,13 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
         }
         Command::AutoCamera {
             input, output, dry_run: _, zoom, dwell_ms, response_ms,
-            cursor_idle_ms, spotlight, magnifier, visual, focus_track, replace_camera, trim_idle,
+            cursor_idle_ms, spotlight, magnifier, visual, focus_mode, focus_track,
+            replace_camera, replace_spotlights, max_spotlights, trim_idle,
         } => {
             let options = DirectorOptions {
                 zoom, dwell_ms, response_ms, cursor_idle_ms, spotlight, magnifier, visual,
-                focus_track, replace_camera, trim_idle,
+                focus_mode, focus_track, replace_camera, replace_spotlights, max_spotlights,
+                trim_idle,
             };
             let report = direct_recording(&input, output.as_deref(), &options)?;
             emit_json(&report, compact)?;
