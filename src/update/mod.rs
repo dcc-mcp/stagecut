@@ -265,14 +265,28 @@ pub fn report_notice(check: Option<&Status>, json: bool) {
     }
 }
 
+/// Confirm the release actually published an archive for this platform before
+/// reporting an update as available. Avoids advertising a release whose assets
+/// are still building (or missing entirely), which would fail at apply time.
+fn ensure_installable(version: &str) -> Result<()> {
+    install::verify_release_assets(version).with_context(|| {
+        format!(
+            "Update to v{version} is unavailable for this platform. No files were changed."
+        )
+    })
+}
+
 pub fn check() -> Result<Status> {
     let latest = latest_version()?;
+    let mut result = status(latest)?;
+    if result.update_available {
+        ensure_installable(&result.latest_version)?;
+    }
     if let Some(dir) = cache_dir() {
         if fs::create_dir_all(&dir).is_ok() {
-            let _ = Cache::write(&dir, Some(latest.clone()));
+            let _ = Cache::write(&dir, Some(result.latest_version.clone()));
         }
     }
-    let mut result = status(latest)?;
     // Only an explicit check scans local installs. Keep normal startup independent
     // of the number of agents and preserve the runtime-only meaning of update_available.
     if result.latest_version == CURRENT {
