@@ -6,8 +6,8 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    frame_targets, idle, keyframes_to_screenplay_camera, plan_camera, track, visual, CameraPlan,
-    FocusSource, Shot,
+    correlate_hybrid, frame_targets, idle, keyframes_to_screenplay_camera, plan_camera, targets,
+    track, visual, CameraPlan, FocusMode, FocusSource, Shot,
 };
 use crate::media::{inspect_video, VideoInfo};
 use crate::model::CompiledStory;
@@ -22,8 +22,11 @@ pub struct DirectorOptions {
     pub spotlight: bool,
     pub magnifier: bool,
     pub visual: bool,
+    pub focus_mode: FocusMode,
     pub focus_track: Option<PathBuf>,
     pub replace_camera: bool,
+    pub replace_spotlights: bool,
+    pub max_spotlights: Option<usize>,
     pub trim_idle: bool,
 }
 
@@ -133,10 +136,34 @@ fn choose_plan(
     story: &CompiledStory,
     track: Option<&track::FocusTrack>,
     visual: bool,
+    focus_mode: FocusMode,
     cfg: &crate::screenplay::AutoCameraConfig,
 ) -> Result<CameraPlan> {
-    let (targets, source) = if let Some(positions) = track {
+    let (selected, source) = if let Some(positions) = track {
         (positions.map(story), FocusSource::Track)
+    } else if focus_mode == FocusMode::Hybrid {
+        // Causal framing: correlate each click with the change it triggers.
+        // Visual detection is optional (video input); without it the click
+        // targets keep their original framing plus edge/corner zoom caps.
+        let (clicks, click_source) = targets(
+            &story.pointer_events,
+            &story.highlights,
+            &story.redactions,
+            story.crop,
+            story.story_duration_ms.floor() as i64,
+        );
+        // Visual correlation is best-effort: a JSON with pointer events but no
+        // decodable video still benefits from edge/corner zoom caps.
+        let changes = visual::detect(story).unwrap_or_default();
+        let correlated = correlate_hybrid(clicks, &changes);
+        let source = if correlated.is_empty() && !changes.is_empty() {
+            FocusSource::VisualChange
+        } else if correlated.is_empty() {
+            click_source
+        } else {
+            FocusSource::Hybrid
+        };
+        (correlated, source)
     } else {
         let plan = plan_camera(
             &story.pointer_events,
@@ -153,7 +180,7 @@ fn choose_plan(
         (visual::detect(story)?, FocusSource::VisualChange)
     };
     Ok(frame_targets(
-        targets,
+        selected,
         source,
         story.crop,
         story.story_duration_ms.floor() as i64,
@@ -217,8 +244,14 @@ pub fn direct_recording(
     if options.trim_idle && idle::accelerate(&mut sp, &story, protected)? {
         story = CompiledStory::compile(&sp, input, &info)?;
     }
-    let plan = choose_plan(&story, track.as_ref(), options.visual, &cfg)?;
-    if plan.source == FocusSource::VisualChange {
+    let plan = choose_plan(
+        &story,
+        track.as_ref(),
+        options.visual,
+        options.focus_mode,
+        &cfg,
+    )?;
+    if matches!(plan.source, FocusSource::VisualChange | FocusSource::Hybrid) {
         warnings
             .push("Visual changes are estimated focus areas. Review the shots before delivery.");
     }
@@ -242,13 +275,38 @@ pub fn direct_recording(
     }
     let before = sp.edit.spotlights.len();
     if options.spotlight {
-        for spot in plan.spotlights(duration) {
+        if options.replace_spotlights {
+            sp.edit.spotlights.clear();
+        }
+        // Keep only the highest-impact hero beats when a budget is set. Shots
+        // are ordered in time; a generous aperture on each selected beat avoids
+        // micro-spotlighting every navigation click.
+        let budget = options.max_spotlights.unwrap_or(usize::MAX);
+        let candidates: Vec<_> = plan.spotlights(duration).collect();
+        let selected = if candidates.len() <= budget {
+            candidates
+        } else {
+            let mut ranked: Vec<_> = candidates.iter().collect();
+            ranked.sort_by_key(|s| {
+                let w = s.rect.width.max(0.0);
+                let h = s.rect.height.max(0.0);
+                let dur = s.end_ms - s.start_ms;
+                std::cmp::Reverse((w * h * dur as f64) as u64)
+            });
+            let mut chosen: Vec<_> = ranked.into_iter().take(budget).copied().collect();
+            chosen.sort_by_key(|s| s.start_ms);
+            chosen
+        };
+        for spot in selected {
             if !sp.edit.spotlights.contains(&spot) {
                 sp.edit.spotlights.push(spot);
             }
         }
+        if options.max_spotlights.is_some() && budget > 0 {
+            warnings.push("Spotlight budget applied: only the most significant beats were kept.");
+        }
     }
-    let added_spotlights = sp.edit.spotlights.len() - before;
+    let added_spotlights = sp.edit.spotlights.len().saturating_sub(before);
     let dest = output.unwrap_or(input);
     if output.is_some() {
         fs::create_dir_all(parent(dest))?;

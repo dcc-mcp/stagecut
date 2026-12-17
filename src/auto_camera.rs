@@ -15,6 +15,25 @@ use serde::Serialize;
 pub use idle::detect_idle_clips;
 pub use workflow::{direct_recording, DirectorOptions, DirectorReport};
 
+/// How pointer focus is chosen. `Hybrid` correlates a click with the visual
+/// change it causes so a navigation trigger frames the panel it opens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum FocusMode {
+    #[default]
+    Pointer,
+    Hybrid,
+}
+
+/// A single-point click at a viewport corner or hard against an edge tends to
+/// frame mostly empty space. Keep those shots near the overview instead of
+/// zooming into an empty corner. Mid-edge targets still zoom normally.
+const EDGE_ZOOM_CAP: f64 = 1.30;
+/// Extremely close to a single edge (e.g. a top tab bar at y = 0.027h).
+const EXTREME_EDGE: f64 = 0.06;
+/// A corner band on both axes at once (e.g. a bottom-right button).
+const CORNER_MIN: f64 = 0.18;
+const CORNER_MAX: f64 = 0.82;
+
 /// Bounds in source pixels. A click starts with zero area, a drag spans both endpoints.
 #[derive(Debug, Clone, Copy)]
 struct Target {
@@ -22,6 +41,8 @@ struct Target {
     end: i64,
     min: Point,
     max: Point,
+    /// Optional upper zoom bound set by hybrid causal framing.
+    zoom_cap: Option<f64>,
 }
 
 impl Target {
@@ -43,7 +64,18 @@ impl Target {
                 end,
                 min,
                 max,
+                zoom_cap: None,
             })
+    }
+
+    /// True for a zero-area pointer click (as opposed to a drag or highlight).
+    fn is_point(&self) -> bool {
+        (self.max.x - self.min.x) < 1.0 && (self.max.y - self.min.y) < 1.0
+    }
+
+    fn with_zoom_cap(mut self, cap: f64) -> Self {
+        self.zoom_cap = Some(self.zoom_cap.map_or(cap, |v| v.min(cap)));
+        self
     }
 
     fn center(&self) -> Point {
@@ -59,18 +91,40 @@ impl Target {
         self.min.y = self.min.y.min(other.min.y);
         self.max.x = self.max.x.max(other.max.x);
         self.max.y = self.max.y.max(other.max.y);
+        // A merged shot contains multiple gestures, so keep the strictest bound.
+        self.zoom_cap = match (self.zoom_cap, other.zoom_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
     }
 
     /// Reserve context around the entire gesture, including both ends of a slider.
     fn pose(&self, crop: Crop, max_zoom: f64) -> Pose {
         let w = crop.width as f64;
         let h = crop.height as f64;
-        let zoom = max_zoom
-            .min(0.78 * w / (self.max.x - self.min.x))
-            .min(0.78 * h / (self.max.y - self.min.y))
-            .max(1.0);
-        let half = 0.5 / zoom;
         let center = self.center();
+        // A lone click near a border often points into mostly empty space. Bias
+        // it towards the overview instead of zooming into an empty corner.
+        let cx_norm = (center.x - crop.x as f64) / w;
+        let cy_norm = (center.y - crop.y as f64) / h;
+        let near_edge = self.is_point()
+            && ((cx_norm < EXTREME_EDGE
+                || cx_norm > 1.0 - EXTREME_EDGE
+                || cy_norm < EXTREME_EDGE
+                || cy_norm > 1.0 - EXTREME_EDGE)
+                || ((cx_norm < CORNER_MIN || cx_norm > CORNER_MAX)
+                    && (cy_norm < CORNER_MIN || cy_norm > CORNER_MAX)));
+        let limit = max_zoom
+            .min(0.78 * w / (self.max.x - self.min.x).max(f64::MIN_POSITIVE))
+            .min(0.78 * h / (self.max.y - self.min.y).max(f64::MIN_POSITIVE))
+            .min(self.zoom_cap.unwrap_or(f64::INFINITY));
+        let zoom = if near_edge {
+            limit.min(EDGE_ZOOM_CAP)
+        } else {
+            limit
+        }
+        .max(1.0);
+        let half = 0.5 / zoom;
         Pose {
             center: [
                 ((center.x - crop.x as f64) / w).clamp(half, 1.0 - half),
@@ -141,6 +195,7 @@ pub enum FocusSource {
     #[default]
     None,
     Pointer,
+    Hybrid,
     Highlights,
     VisualChange,
     Track,
@@ -262,6 +317,55 @@ fn targets(
         }
     }
     (targets, FocusSource::Highlights)
+}
+
+/// Correlate each pointer click with the visual change it causes shortly after.
+/// A navigation trigger (tab, sidebar, toolbar button) typically produces a
+/// non-local change; when one is found, frame the union of click and result at a
+/// moderate zoom instead of zooming fully onto the tiny trigger. When no
+/// correlated change is found, keep the original click target unchanged.
+fn correlate_hybrid(clicks: Vec<Target>, changes: &[Target]) -> Vec<Target> {
+    const POST_CLICK_MS: i64 = 600;
+    const NEAR_MS: i64 = 200;
+    // Largest side of a change, used as a proxy for how much area it covers.
+    fn effective(c: &Target) -> f64 {
+        (c.max.x - c.min.x).max(c.max.y - c.min.y)
+    }
+    let mut result = Vec::with_capacity(clicks.len());
+    for click in clicks {
+        let c = click.center();
+        // Prefer the largest change in the post-click window that is both
+        // spatially distinct and has real area (not a cursor speck).
+        let caused = changes
+            .iter()
+            .filter(|ch| {
+                ch.start >= click.start - NEAR_MS && ch.start <= click.start + POST_CLICK_MS
+            })
+            .filter(|ch| effective(ch) > 24.0)
+            .max_by(|a, b| {
+                let sa = effective(a) as u64 + a.end.saturating_sub(a.start) as u64 / 100;
+                let sb = effective(b) as u64 + b.end.saturating_sub(b.start) as u64 / 100;
+                sa.cmp(&sb)
+            });
+        if let Some(ch) = caused {
+            let cc = ch.center();
+            let distance = (cc.x - c.x).hypot(cc.y - c.y);
+            let click_span = effective(&click).max(1.0);
+            // Non-local if the change is well away from the trigger, or is a
+            // substantially larger region around it.
+            let non_local = distance > 1.5 * click_span || effective(ch) > 3.0 * click_span;
+            if non_local {
+                let mut merged = click;
+                merged.merge(*ch);
+                // Generous union aperture, capped to a moderate zoom so the
+                // opened panel stays in frame alongside the trigger.
+                result.push(merged.with_zoom_cap(1.40));
+                continue;
+            }
+        }
+        result.push(click);
+    }
+    result
 }
 
 fn cluster(targets: Vec<Target>, cfg: &AutoCameraConfig, approach: i64) -> Vec<Target> {
@@ -465,5 +569,74 @@ mod tests {
         assert_eq!(plan.shots[0].hold_until_ms, 3000);
         assert_eq!(plan.keyframes.last().unwrap().at_ms, 3000);
         assert!(plan.keyframes.last().unwrap().zoom > 1.);
+    }
+
+    #[test]
+    fn edge_and_corner_clicks_are_capped_while_center_clicks_zoom_fully() {
+        let crop = Crop {
+            x: 0,
+            y: 0,
+            width: 1440,
+            height: 860,
+        };
+        let shot_zoom = |x, y| {
+            let p = Point { x, y };
+            frame_targets(
+                vec![Target::new(1200, 1200, p, p, crop).unwrap()],
+                FocusSource::Pointer,
+                crop,
+                4000,
+                &AutoCameraConfig {
+                    zoom: 1.65,
+                    ..Default::default()
+                },
+                500.,
+            )
+            .shots[0]
+                .zoom
+        };
+        // Corner click (from the report: 1415, 823) must not push to 1.65x.
+        assert!(shot_zoom(1415., 823.) <= EDGE_ZOOM_CAP + 1e-9);
+        assert!(shot_zoom(20., 23.) <= EDGE_ZOOM_CAP + 1e-9);
+        // A centered click keeps the configured magnification.
+        assert!((shot_zoom(720., 430.) - 1.65).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hybrid_links_a_navigation_click_to_the_panel_it_opens() {
+        let crop = Crop {
+            x: 0,
+            y: 0,
+            width: 1440,
+            height: 860,
+        };
+        // A tab click near the top followed by a large change in the detail pane.
+        let click = Target::new(
+            1200,
+            1200,
+            Point { x: 659., y: 23. },
+            Point { x: 659., y: 23. },
+            crop,
+        )
+        .unwrap();
+        let opened = Target::new(
+            1300,
+            1300,
+            Point { x: 900., y: 200. },
+            Point { x: 1350., y: 760. },
+            crop,
+        )
+        .unwrap();
+        let result = correlate_hybrid(vec![click], &[opened]);
+        assert_eq!(result.len(), 1);
+        // The framing now covers both the trigger and the opened panel.
+        assert!(result[0].max.x >= 1350.);
+        assert!(result[0].max.y >= 760.);
+        assert_eq!(result[0].zoom_cap, Some(1.40));
+
+        // No correlated change: the click target is preserved unchanged.
+        let alone = correlate_hybrid(vec![click], &[]);
+        assert_eq!(alone[0].zoom_cap, None);
+        assert_eq!(alone[0].min, click.min);
     }
 }
