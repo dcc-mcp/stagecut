@@ -73,6 +73,57 @@ fn target() -> Result<(&'static str, &'static str)> {
     }
 }
 
+/// Turn a bare HTTP status error (most importantly a 404 for a release that
+/// has no published assets yet) into a descriptive, user-facing message.
+fn describe_fetch_error(err: ureq::Error, asset: &str) -> anyhow::Error {
+    match err {
+        ureq::Error::StatusCode(404) => anyhow::anyhow!(
+            "Release asset '{asset}' is not published yet (HTTP 404). The release may still be building; run `stagecut update check` again later."
+        ),
+        err => anyhow::Error::new(err).context(format!("Download {asset}")),
+    }
+}
+
+/// Fetch the release checksum manifest, reporting a missing/empty release with
+/// a readable error instead of a bare HTTP 404.
+fn fetch_sums(agent: &ureq::Agent, version: &str) -> Result<String> {
+    let label = format!("v{version} SHA256SUMS.txt");
+    let mut response = agent
+        .get(format!("{RELEASES}/download/v{version}/SHA256SUMS.txt"))
+        .header("User-Agent", "StageCut")
+        .call()
+        .map_err(|err| describe_fetch_error(err, &label))?;
+    response
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024)
+        .read_to_string()
+        .context("Read SHA256SUMS.txt")
+}
+
+/// Confirm a checksum manifest lists exactly one archive entry for the current
+/// platform. Unsupported platforms have no platform-specific asset and pass.
+fn verify_sums_for_platform(manifest: &str, version: &str) -> Result<()> {
+    let Ok((platform, ext)) = target() else {
+        return Ok(());
+    };
+    let asset = format!("stagecut-{version}-{platform}.{ext}");
+    checksum(manifest, &asset).map(|_| ())
+}
+
+/// Verify that an update target actually published a binary for this platform
+/// before advertising it as available. A release with no assets (or one that
+/// omits the current platform) produces a descriptive error rather than a bare
+/// `http status: 404` at apply time.
+pub(super) fn verify_release_assets(version: &str) -> Result<()> {
+    if target().is_err() {
+        return Ok(());
+    }
+    let agent = client(Duration::from_secs(10), 4);
+    let sums = fetch_sums(&agent, version)?;
+    verify_sums_for_platform(&sums, version)
+}
+
 fn checksum(manifest: &str, name: &str) -> Result<[u8; 32]> {
     let mut entries = manifest.lines().filter_map(|line| {
         let (sum, file) = line.split_once(char::is_whitespace)?;
@@ -568,15 +619,7 @@ pub(super) fn apply(status: Status) -> Result<Report> {
         .tempdir_in(dir)?;
     let base = format!("{RELEASES}/download/v{}", status.latest_version);
     let agent = client(Duration::from_secs(45), 4);
-    let mut sums = agent
-        .get(format!("{base}/SHA256SUMS.txt"))
-        .header("User-Agent", "StageCut")
-        .call()?;
-    let sums = sums
-        .body_mut()
-        .with_config()
-        .limit(64 * 1024)
-        .read_to_string()?;
+    let sums = fetch_sums(&agent, &status.latest_version)?;
     let folder = format!("stagecut-{}-{platform}", status.latest_version);
     let archive = format!("{folder}.{ext}");
     let get_package = |name: &str| -> Result<PathBuf> {
@@ -708,6 +751,33 @@ mod tests {
         assert_eq!(checksum(&manifest, "runtime.zip").unwrap(), [0xab; 32]);
         assert!(checksum(&manifest, "other.zip").is_err());
         assert!(checksum(&manifest.repeat(2), "runtime.zip").is_err());
+    }
+
+    #[test]
+    fn platform_archive_membership_uses_current_target() {
+        let version = "9.8.7";
+        let (platform, ext) = target().unwrap();
+        let asset = format!("stagecut-{version}-{platform}.{ext}");
+        let manifest = format!("{}  {asset}\n", "cd".repeat(32));
+        verify_sums_for_platform(&manifest, version).unwrap();
+
+        // A release that published no archive for this platform must be rejected.
+        let empty = "";
+        let err = verify_sums_for_platform(empty, version).unwrap_err();
+        assert!(err.to_string().contains(&asset), "{err}");
+
+        // An archive name for a different version must not satisfy the check.
+        let wrong = format!("{}  stagecut-0.0.0-{platform}.{ext}\n", "cd".repeat(32));
+        assert!(verify_sums_for_platform(&wrong, version).is_err());
+    }
+
+    #[test]
+    fn missing_asset_fetch_is_descriptive() {
+        let err = describe_fetch_error(ureq::Error::StatusCode(404), "v1.2.3 SHA256SUMS.txt");
+        let msg = err.to_string();
+        assert!(msg.contains("HTTP 404"), "{msg}");
+        assert!(msg.contains("SHA256SUMS.txt"), "{msg}");
+        assert!(!msg.contains("http status: 404"), "{msg}");
     }
 
     #[test]
