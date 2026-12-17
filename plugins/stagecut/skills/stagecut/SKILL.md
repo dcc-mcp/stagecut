@@ -16,7 +16,7 @@ metadata:
     layer: infrastructure
     compatibility: Cross-platform Windows/macOS/Linux. Uses the independently installed StageCut CLI (stagecut) with replaceable LGPL 2.1 FFmpeg 8.1 shared libraries.
     # x-release-please-start-version
-    version: "0.9.0"
+    version: "0.10.0"
     # x-release-please-end
     search-hint: "stagecut demo video PR demo pull request video DCC showcase screen recording screenplay OTIO otiod LUT 3D LUT stylize wechat wecom VP9 WebM screenshot annotate caption highlight redact before after 帮我做个视频 剪个视频 演示视频 工具演示 企微 微信 运镜 字幕 PR视频 录屏 标注 截图"
     tags: "stagecut, demo-video, pr-demo, dcc-showcase, vlog, otio, lut3d, stylize, screen-recording, screenplay, screenshot-annotation, vp9, webm, dcc-mcp"

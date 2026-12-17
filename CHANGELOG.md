@@ -4,6 +4,20 @@
 
 StageCut turns marked screenshots and keywords into timed spotlights, camera moves and highlights. The walkthrough shows desktop framing, double-click feedback and shortcut keys using edited Chrome capture frames.
 
+## [0.10.0](https://github.com/dcc-mcp/stagecut/compare/v0.9.0...v0.10.0) (2026-12-17)
+
+
+### Features
+
+* **auto-camera:** hybrid framing, clamp-free pan and spotlight budget ([09883ad](https://github.com/dcc-mcp/stagecut/commit/09883ad710b5cbe8c990e402cf94612242c0673b))
+* improve recording, camera focus, terminal privacy and skill publishing ([0de7e28](https://github.com/dcc-mcp/stagecut/commit/0de7e282873f21ec99dfef219fb83fc1056ecdd8))
+
+
+### Bug Fixes
+
+* **update:** descriptive error when a release has no platform assets ([d09b5a8](https://github.com/dcc-mcp/stagecut/commit/d09b5a8f39eda41cfe59a620d37fdd9ad7f8ee40))
+* **update:** guard check/apply against releases with missing platform assets ([de94b93](https://github.com/dcc-mcp/stagecut/commit/de94b938278044612ae4263606f049fd3ed948e1))
+
 ## [0.9.0](https://github.com/dcc-mcp/stagecut/compare/v0.8.0...v0.9.0) (2026-12-15)
 
 
