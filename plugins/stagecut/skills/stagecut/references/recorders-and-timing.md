@@ -42,3 +42,37 @@ Native recording decouples capture and encoding onto separate threads and emits 
    - `pixel_x = client_x * frame_width / viewport_width`
    - `pixel_y = client_y * frame_height / viewport_height`
 4. Reference `recording.mp4` and normalized `events` directly inside `screenplay.json`.
+
+## Offline DCC-CUA request timing
+
+From the StageCut skill directory, run the [timing helper](../scripts/cua_timing.py)
+with Python 3.10+ and a local serial mouse transport log.
+
+```sh
+python scripts/cua_timing.py events.jsonl --timing timing.json --geometry geometry.json
+```
+
+Both flags are optional. Each JSONL request needs `request.action` (click, move,
+drag or snapshot), `status` (observed or failed), offset-aware `started_utc` and
+`utc`, and nonnegative monotonic `elapsed` seconds. Optional bound and stopped
+markers bracket one session. Invalid or overlapping requests stop the analysis.
+Output contains aggregates and physical line ranges only. Keep source files private.
+
+- Mouse start intervals include any intervening snapshots. Gaps run from one
+  logged end to the next request start across **all** requests. UTC request
+  spans plus gaps cover the window. The cause of a gap is unknown.
+- Transport durations use `elapsed` and include work inside the transport
+  handler such as dispatch, post-action delay, readback and image writes.
+  `max_clock_difference_ms` compares each UTC span with its monotonic duration.
+  Drag `duration_ms` is requested. Target execution and measured waits remain
+  null. Frame cadence and video playback speed never enter the calculation.
+- All attempts count. Validated mouse readbacks require observed status and
+  `delivered: true`. A readback alone cannot establish the intended UI outcome.
+  Percentiles use nearest rank in milliseconds. Empty percentiles are null.
+- Timing metadata supplies `entire_log` and optionally `first_input_to_geometry`
+  with inclusive 1-based `lines`, `start`, `end` and optional `methods` counts.
+  Only explicitly `reviewed_identical_retries` count as reviewed retries. Each
+  must match the preceding mouse request exactly (click or drag, skipping
+  snapshots). Retry durations are a subset of mouse durations.
+- Geometry supplies a later `measurement_utc` for comparison with each window
+  end. This separate validation timestamp does not imply UI completion or a save.
