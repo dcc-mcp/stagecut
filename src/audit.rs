@@ -26,6 +26,9 @@ const GRID_W: usize = 64;
 const GRID_H: usize = 36;
 const HIST_BINS_PER_CH: usize = 8;
 const DUP_MAD_THRESHOLD: f32 = 0.45;
+// A small moving object can be lost in the full-frame average. Require every
+// sampled cell to remain close as well, allowing minor codec noise.
+const DUP_LOCAL_MOTION_THRESHOLD: f32 = 2.0;
 const FREEZE_MIN_MS: f64 = 3500.0;
 const ACTIVE_FREEZE_SPLIT_MS: f64 = 1500.0;
 
@@ -122,16 +125,31 @@ impl FrameSignature {
 
         let total = (GRID_W * GRID_H) as f64;
         for gy in 0..GRID_H {
-            let sy = ((gy * 2 + 1) * h) / (GRID_H * 2);
-            let sy = sy.min(h - 1);
-            let row_off = sy * w * 4;
+            let y0 = gy * h / GRID_H;
+            let y1 = ((gy + 1) * h / GRID_H).max(y0 + 1).min(h);
             for gx in 0..GRID_W {
-                let sx = ((gx * 2 + 1) * w) / (GRID_W * 2);
-                let sx = sx.min(w - 1);
-                let idx = row_off + sx * 4;
-                let r = raw[idx] as f32;
-                let g = raw[idx + 1] as f32;
-                let b = raw[idx + 2] as f32;
+                let x0 = gx * w / GRID_W;
+                let x1 = ((gx + 1) * w / GRID_W).max(x0 + 1).min(w);
+                let mut r = 0.0_f32;
+                let mut g = 0.0_f32;
+                let mut b = 0.0_f32;
+                let mut samples = 0.0_f32;
+                // Average a small regular grid inside each cell. This removes the
+                // alignment aliasing of a single point while keeping signatures compact.
+                for sy in 0..8 {
+                    let y = (y0 + ((sy * 2 + 1) * (y1 - y0)) / 16).min(y1 - 1);
+                    for sx in 0..8 {
+                        let x = (x0 + ((sx * 2 + 1) * (x1 - x0)) / 16).min(x1 - 1);
+                        let idx = (y * w + x) * 4;
+                        r += raw[idx] as f32;
+                        g += raw[idx + 1] as f32;
+                        b += raw[idx + 2] as f32;
+                        samples += 1.0;
+                    }
+                }
+                r /= samples;
+                g /= samples;
+                b /= samples;
                 let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
                 luma[gy * GRID_W + gx] = y;
 
@@ -189,6 +207,14 @@ impl FrameSignature {
         acc / (GRID_W * GRID_H) as f32
     }
 
+    pub(crate) fn local_motion(&self, other: &Self) -> f32 {
+        self.luma
+            .iter()
+            .zip(other.luma.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max)
+    }
+
     pub(crate) fn hist_l1(&self, other: &Self) -> f32 {
         let mut acc = 0.0_f32;
         for (a, b) in self.hist.iter().zip(other.hist.iter()) {
@@ -243,8 +269,9 @@ impl VideoFrameAnalyzer {
 
         if let Some(p1) = &self.prev1 {
             let mad = p1.luma_mad(&sig);
+            let local_motion = p1.local_motion(&sig);
             let hl1 = p1.hist_l1(&sig);
-            let dup = mad < DUP_MAD_THRESHOLD;
+            let dup = mad < DUP_MAD_THRESHOLD && local_motion < DUP_LOCAL_MOTION_THRESHOLD;
             self.is_dup.push(dup);
             self.mads.push(mad);
 
@@ -868,6 +895,52 @@ mod tests {
             }
         }
         img
+    }
+
+    fn solid_moving_rect(w: u32, h: u32, x_pos: u32, rect_w: u32, rect_h: u32) -> RgbaImage {
+        let mut img = RgbaImage::from_pixel(w, h, Rgba([37, 39, 45, 255]));
+        let y0 = (h - rect_h) / 2;
+        for y in y0..y0 + rect_h {
+            for x in x_pos..(x_pos + rect_w).min(w) {
+                img.put_pixel(x, y, Rgba([240, 240, 240, 255]));
+            }
+        }
+        img
+    }
+
+    fn assert_continuous_motion_is_not_a_duplicate(rect_w: u32, rect_h: u32) {
+        let mut analyzer = VideoFrameAnalyzer::new(60.0);
+        for f in 0..240u32 {
+            let pts_ms = f as f64 * (1000.0 / 60.0);
+            analyzer.push_frame(pts_ms, &solid_moving_rect(1920, 1080, 192 + f * 6, rect_w, rect_h));
+        }
+        let (metrics, issues) = analyzer.finalize(4000.0);
+        assert_eq!(metrics.unique_frames, 240, "every moving frame must be unique: {metrics:?}");
+        assert!(metrics.freeze_segments.is_empty(), "continuous motion must not look frozen: {metrics:?}");
+        assert!(!metrics.cadence_mismatch, "continuous motion must not look like 2:3 cadence: {metrics:?}");
+        assert!(!issues.iter().any(|issue| issue.code == "cadence_mismatch"));
+    }
+
+    #[test]
+    fn issue_50_small_continuous_motion_is_not_a_freeze() {
+        assert_continuous_motion_is_not_a_duplicate(30, 36);
+    }
+
+    #[test]
+    fn issue_50_medium_continuous_motion_is_not_a_cadence_mismatch() {
+        assert_continuous_motion_is_not_a_duplicate(290, 390);
+    }
+
+    #[test]
+    fn sub_grid_images_preserve_static_and_local_motion_signatures() {
+        let base = RgbaImage::from_pixel(2, 1, Rgba([40, 40, 40, 255]));
+        let mut changed = base.clone();
+        changed.put_pixel(1, 0, Rgba([240, 240, 240, 255]));
+        let first = FrameSignature::extract(0.0, &base);
+        let repeated = FrameSignature::extract(1.0, &base);
+        let moved = FrameSignature::extract(2.0, &changed);
+        assert_eq!(first.local_motion(&repeated), 0.0);
+        assert!(first.local_motion(&moved) > DUP_LOCAL_MOTION_THRESHOLD);
     }
 
     #[test]
