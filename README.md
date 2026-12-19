@@ -63,21 +63,6 @@ All three showcase videos below were **recorded, annotated, and rendered end-to-
 | [![Voxy Maya Rig Showcase](assets/showcase/voxy-rig-capability-demo-thumb.png)](assets/showcase/voxy-rig-capability-demo.mp4) | [![Voxy Blender Rigify Showcase](assets/showcase/voxy-blender-capability-demo-thumb.png)](assets/showcase/voxy-blender-capability-demo.mp4) | [![Voxy Houdini 22 KineFX & Vellum Showcase](assets/showcase/voxy-houdini22-capability-demo-thumb.png)](assets/showcase/voxy-houdini22-capability-demo.mp4) |
 | [**▶ Watch Maya Rig MP4 (30 fps, 24 s)**](assets/showcase/voxy-rig-capability-demo.mp4) | [**▶ Watch Blender Rigify MP4 (30 fps, 11 s)**](assets/showcase/voxy-blender-capability-demo.mp4) | [**▶ Watch Houdini 22 GUI MP4 (30 fps, 6 s)**](assets/showcase/voxy-houdini22-capability-demo.mp4) |
 
-### Pure Computer-Use Architectural Modeling Showcase (Antigravity + Gemini Neon Extra High + DCC-CUA + StageCut)
-
-Recorded inside **Google Antigravity** with **Gemini Neon (Extra High)** invoking **[DCC-CUA](https://github.com/dcc-mcp/dcc-cua)** + **StageCut** (`stagecut`) on a live **Blender 5.1.1** window: **100% pure Computer Use** (zero `bpy` scripts, zero `dcc-mcp-blender` plugin calls) constructing **126 beveled curved Edit-Mode architectural meshes** (`157,330` vertices / `311,964` triangles, `0` errors) followed by 360° orbit and wireframe topology verification — framed and rendered by StageCut with a `dusk` Studio Backdrop, smooth camera pan/zoom, restrained spotlights, and adaptive captions:
-
-| Pure Computer-Use Modeling & 360° Check (Animated Preview) | StageCut Dusk Backdrop Frame & Multi-Angle Reference Check |
-| :---: | :---: |
-| [![Pure Computer-Use Blender 5.1.1 architecture demo rendered with StageCut](assets/showcase/blender-architecture-pure-cua.gif)](assets/showcase/blender-architecture-pure-cua.mp4) | [![360-degree Blender viewport detail verification against reference](assets/showcase/blender-architecture-pure-cua-360.webp)](assets/showcase/blender-architecture-pure-cua-thumb.png) |
-| [**▶ Watch Full StageCut MP4 (720p, 43 s)**](assets/showcase/blender-architecture-pure-cua.mp4) | Studio Backdrop (`dusk`) · camera pan/zoom · restrained spotlights · [DCC-CUA](https://github.com/dcc-mcp/dcc-cua) · [DCC Buddy for Blender](https://github.com/dcc-mcp/dcc-mcp-blender) |
-
-Pipeline & StageCut features demonstrated:
-
-1. **Modeling (`dcc-mcp-blender` + `dcc-mcp/artwork`)**: **Voxy Classic** and **Voxy Fold** were modeled in Blender 5.1 using `dcc-mcp-blender` from [`dcc-mcp/artwork`](https://github.com/dcc-mcp/artwork) and exported as clean rig-free meshes (`Y=0` / `Z=0`, zero history).
-2. **Cross-DCC 5-Stage Rigging & Vellum Cloth (`dcc-mcp-maya`, Blender Rigify, Houdini 22 KineFX + Vellum)**: Rigged in Maya 2022 (`dcc-mcp-maya` 5-stage pipeline with zero `nonLinear` deformers, 6 Display Layers, and 5 Selection Sets), Blender 5.1 (`rigify_generate()` modular metarig with 52 control bones and 11 zero-retargeting `DEF-*` deform bones), and Houdini 22.0 (`kinefx::jointcapturebiharmonic` + rigid limb weights + facial blink/wave expressions + `5.2 mm` uniform-remesh Vellum Cloth cape with proxy collider).
-3. **Finishing with StageCut (`stagecut`)**: Rendered at **30 fps** (default) with **broadcast-standard balanced multi-line auto-wrapping captions** (84% title-safe width, CJK/English word-aware, adaptive font-size stepping), **smooth zoom-to-center + linked live Picture-in-Picture insets (`edit.insets`)** so viewers see both focused parameter/node changes and live 3D viewport reactions simultaneously, opt-in non-overlapping top segmented chapter header strip (`edit.chapters`), auto-clamped labeled highlights, opaque frosted privacy masks (`redaction_style: "frosted"`), and optional corner logo/text watermarks (`edit.watermark`).
-
 <details>
 <summary><strong>Prompt used to generate this showcase video</strong></summary>
 
@@ -101,6 +86,21 @@ Then record and render a part-by-part rig capability showcase with StageCut:
 ```
 
 </details>
+
+### Pure Computer-Use Architectural Modeling Showcase (Antigravity + Gemini Neon Extra High + DCC-CUA + StageCut)
+
+Recorded inside **Google Antigravity** with **Gemini Neon (Extra High)** invoking **[DCC-CUA](https://github.com/dcc-mcp/dcc-cua)** + **StageCut** (`stagecut`) on a live **Blender 5.1.1** window: **100% pure Computer Use** (zero `bpy` scripts, zero `dcc-mcp-blender` plugin calls) constructing **126 beveled curved Edit-Mode architectural meshes** (`157,330` vertices / `311,964` triangles, `0` errors) followed by 360° orbit and wireframe topology verification — framed and rendered by StageCut with a `dusk` Studio Backdrop, smooth camera pan/zoom, restrained spotlights, and adaptive captions:
+
+| Pure Computer-Use Modeling & 360° Check (Animated Preview) | StageCut Dusk Backdrop Frame & Multi-Angle Reference Check |
+| :---: | :---: |
+| [![Pure Computer-Use Blender 5.1.1 architecture demo rendered with StageCut](assets/showcase/blender-architecture-pure-cua.gif)](assets/showcase/blender-architecture-pure-cua.mp4) | [![360-degree Blender viewport detail verification against reference](assets/showcase/blender-architecture-pure-cua-360.webp)](assets/showcase/blender-architecture-pure-cua-360.webp) |
+| [**▶ Watch Full StageCut MP4 (720p, 43 s)**](assets/showcase/blender-architecture-pure-cua.mp4) | Studio Backdrop (`dusk`) · camera pan/zoom · restrained spotlights · [DCC-CUA](https://github.com/dcc-mcp/dcc-cua) · [DCC Buddy for Blender](https://github.com/dcc-mcp/dcc-mcp-blender) |
+
+Pipeline & StageCut features demonstrated:
+
+1. **Modeling (`dcc-mcp-blender` + `dcc-mcp/artwork`)**: **Voxy Classic** and **Voxy Fold** were modeled in Blender 5.1 using `dcc-mcp-blender` from [`dcc-mcp/artwork`](https://github.com/dcc-mcp/artwork) and exported as clean rig-free meshes (`Y=0` / `Z=0`, zero history).
+2. **Cross-DCC 5-Stage Rigging & Vellum Cloth (`dcc-mcp-maya`, Blender Rigify, Houdini 22 KineFX + Vellum)**: Rigged in Maya 2022 (`dcc-mcp-maya` 5-stage pipeline with zero `nonLinear` deformers, 6 Display Layers, and 5 Selection Sets), Blender 5.1 (`rigify_generate()` modular metarig with 52 control bones and 11 zero-retargeting `DEF-*` deform bones), and Houdini 22.0 (`kinefx::jointcapturebiharmonic` + rigid limb weights + facial blink/wave expressions + `5.2 mm` uniform-remesh Vellum Cloth cape with proxy collider).
+3. **Finishing with StageCut (`stagecut`)**: Rendered at **30 fps** (default) with **broadcast-standard balanced multi-line auto-wrapping captions** (84% title-safe width, CJK/English word-aware, adaptive font-size stepping), **smooth zoom-to-center + linked live Picture-in-Picture insets (`edit.insets`)** so viewers see both focused parameter/node changes and live 3D viewport reactions simultaneously, opt-in non-overlapping top segmented chapter header strip (`edit.chapters`), auto-clamped labeled highlights, opaque frosted privacy masks (`redaction_style: "frosted"`), and optional corner logo/text watermarks (`edit.watermark`).
 
 ## Supported Features & Capabilities
 
