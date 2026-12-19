@@ -325,7 +325,7 @@ jobs:
         with:
           name: release-assets
           path: dist/release
-      - name: Upload verified assets to the published release
+      - name: Verify uploaded assets before publishing the draft
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.source.outputs.tag }}
@@ -337,11 +337,12 @@ jobs:
           cd dist/release
           sha256sum --check SHA256SUMS.txt
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes
           fi
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber ./*.tar.gz ./*.zip ./SHA256SUMS.txt
           # On retries the downstream demo job may already have uploaded either asset.
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets |
+            jq -er '.assets[] | if .state == "uploaded" and .size > 0 then .name else error("Incomplete asset: " + .name) end' |
             grep -Fvx -e "${DEMO_PREFIX}.mp4" -e "${DEMO_PREFIX}-cover.png" |
             sort > "$RUNNER_TEMP/uploaded-assets"
           printf '%s\n' *.tar.gz *.zip SHA256SUMS.txt | sort > "$RUNNER_TEMP/expected-assets"
