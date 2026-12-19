@@ -110,6 +110,44 @@ fn verify_each_decoded_sample_pause_and_digest_before_writing() {
         CompiledStory::compile_auto(&sp, &out).unwrap().story_frames,
         10
     );
+
+    // Two paused segments have independent source clocks. A native action
+    // cannot cross the pause or reuse a different window's coordinates.
+    let native = temp.join("showcase.input.jsonl");
+    let mut native_lines=String::new();
+    for raw_line in lines.lines() {
+        let mut row:serde_json::Value=serde_json::from_str(raw_line).unwrap();
+        if let Some(i)=row["media_sample_index"].as_u64() {
+            row["captured_at_ms"]=json!(10_000+i*100+if i>=5 {2000}else{0});
+            row["source_width"]=json!(320);
+            row["source_height"]=json!(180);
+            row["capture_provenance"]=json!({"kind":"native_exact_window","process_id":11,"window_handle":22});
+        }
+        native_lines.push_str(&format!("{row}\n"));
+    }
+    std::fs::write(&mapping,&native_lines).unwrap();
+    doc["capture_provenance"]["sha256"]=json!(format!("{:x}",Sha256::digest(native_lines.as_bytes())));
+    let events=format!("{}\n{}\n",
+        json!({"kind":"click","process_id":11,"window_handle":22,"source_size":[320,180],"button":"left","modifiers":[],
+            "samples":[{"unix_ms":10150,"position":[100,90]}]}),
+        json!({"kind":"scroll","process_id":11,"window_handle":22,"source_size":[320,180],"modifiers":[],"lines":[0,-2],
+            "samples":[{"unix_ms":12620,"position":[240,60]},{"unix_ms":12622,"position":[240,60]}]}));
+    doc["capture_provenance"]["input_timeline"]=json!({"schema":"dcc-cua-native-input-v1","clock":"unix_ms",
+        "path":"showcase.input.jsonl","sha256":format!("{:x}",Sha256::digest(events.as_bytes())),
+        "records":2,"samples":3,"finalized":true,"truncated":false});
+    std::fs::write(&manifest,doc.to_string()).unwrap();
+    let mapped=temp.join("with-input.json");
+    std::fs::write(&native,events.replace("12620","12630")).unwrap();
+    assert!(import_showcase(&manifest,Some(&mapped)).unwrap_err().to_string().contains("checksum"));
+    assert!(!mapped.exists());
+    std::fs::write(&native,&events).unwrap();
+    let report=import_showcase(&manifest,Some(&mapped)).unwrap();
+    assert!(report.input_verified && report.mapping_verified);
+    assert_eq!((report.input_actions,report.input_samples),(2,3));
+    let mapped=load_screenplay(&mapped).unwrap();
+    assert_eq!(mapped.edit.sources["segment_0"].events[0].source_ms(),150);
+    assert_eq!(mapped.edit.sources["segment_1"].events[0].source_ms(),120);
+
     doc["segments"].as_array_mut().unwrap().pop();
     doc["frames"] = json!(5);
     doc["duration_ms"] = json!(500);

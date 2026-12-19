@@ -17,7 +17,20 @@ fn activity(events: &[Event]) -> Vec<(i64, i64)> {
     for (event, drag_start) in Event::with_drag_starts(events) {
         let at = event.source_ms();
         let (start, end) = match event {
-            Event::Shortcut {
+            Event::Scroll {
+                step_offsets_ms, ..
+            } => (
+                at,
+                at.saturating_add(i64::from(step_offsets_ms.last().copied().unwrap_or(0))),
+            ),
+            Event::Hold {
+                duration_ms: ms, ..
+            }
+            | Event::DoubleClick {
+                interval_ms: Some(ms),
+                ..
+            }
+            | Event::Shortcut {
                 duration_ms: Some(ms),
                 ..
             } => (at, at.saturating_add(*ms as i64)),

@@ -49,6 +49,7 @@ stagecut doctor --json
 stagecut record --list --json
 ```
 
+- Read the StageCut build and release state from `doctor --json` under `runtime`. Report them separately from the DCC-CUA binding. Preserve `unknown`, `disabled` and `unverified` as reported. Check `capture.runtime` after recording.
 - Reuse the existing authorized DCC instance and scene — never launch a duplicate host.
 - For an explicitly dispatched companion demonstration only, use `dcc-buddy ensure --capture-visible --json` if already available and authorized. Skip overlays for headless work.
 - Sanitize the DCC viewport: hide personal shelves, internal studio paths, and private bookmarks.
@@ -80,8 +81,8 @@ stagecut record --list --json
 ## 3. Compose and review
 
 1. **Styleframe-First -> 3D/DCC Reveal (optional for hero showcase films)**: When creating a launch or creative 3D reel rather than a pure bug-fix capture, optionally generate a clean target Styleframe image first to lock composition, lighting, and palette, reconstruct/animate the real scene in Blender/Maya/Houdini via `dccmcp` at the target render FPS (`30 fps` default; never mix 24 fps source animation into a 60 fps container), and stitch the transformation using `stagecut template instantiate tpl_styleframe_dcc_reveal`.
-2. Open with a stable view framed inside `edit.backdrop` (`desktop` Dusk/Ocean/Dawn preset by default). Caption each real operation concisely with `caption_position: "auto"` and `caption_theme: "auto"` so subtitles stay high-contrast and never cover spotlighted panels.
-3. Push in with silky `camera` pan+zoom (`[hold, arrive, hold, return]`, `zoom: 1.2–1.65`) when a node, bottom control, or parameter is detailed — always center edge/bottom targets rather than leaving them clipped behind captions. Reserve spotlights for 2–4 focal beats (`dim: 0.24–0.34`, `blur: 4–6`, `feather: 44–56`). Keep important scene transitions at normal speed and shorten waits with `edit.clips`.
+2. Open with a stable view framed inside `edit.backdrop` (`desktop` Dusk/Ocean/Dawn preset by default). Caption each real operation concisely with `caption_position: "auto"` and `caption_theme: "auto"`. Check the entire line for collisions with the control and its result.
+3. Hold a readable viewport. Pan only when the next action leaves the comfortable viewing area. Show a parameter and its viewport result together. Start with zero spotlights and keep nearby controls sharp. Keep important scene transitions at normal speed and shorten waits with `edit.clips`.
 4. Hold the verified result for 1.5–3 seconds before fading out. Leave a clean opening for the fade-in. Use soft `blur` redactions for non-secret workspace text (or opaque `frosted`/`solid_black` for secrets) and keep important labels clear of both transitions.
 5. Inspect key frames with `stagecut frame` / `stagecut review-strip`, then run `stagecut audit <out.mp4> --json` and a muted script-blind visual check on the **encoded** output (`stagecut review-sheet <out.mp4> --blind`) to catch cadence stutter, flash frames, or unmasked viewport leaks before publishing. For an instructional showcase, demonstrate a recoverable failure with a safe scene and verify the retry.
 

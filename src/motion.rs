@@ -3,13 +3,7 @@ use serde::Serialize;
 use crate::model::{CompiledCameraKeyframe, CompiledStory, MappedPointerEvent};
 use crate::screenplay::Button;
 
-const REST_ANGLE_DEG: f64 = 134.0;
-const REST_DIR: [f64; 2] = [-0.694_658_370_458_997_3, 0.719_339_800_338_651_2];
 const SHORT_MOVE_THRESHOLD_PX: f64 = 320.0;
-const SHORT_RESPONSE_S: f64 = 0.19;
-const SIM_HZ: f64 = 60.0;
-const MAX_SIM_STEPS: usize = 300;
-const MARGIN_PX: f64 = 20.0;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CameraState {
@@ -50,192 +44,244 @@ struct Waypoint {
     at_ms: f64,
     pos: [f64; 2],
     is_click: bool,
-    is_double_click: bool,
-    is_drag: bool,
-    button: Button,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct CubicSeg {
-    p1: [f64; 2],
-    p2: [f64; 2],
-    p3: [f64; 2],
+    pressed: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
-struct BezierPath {
-    start: [f64; 2],
-    end: [f64; 2],
-    segments: Vec<CubicSeg>,
-    #[allow(dead_code)]
-    curved: bool,
+struct PressSpan {
+    start: f64,
+    end: f64,
+    origin: [f64; 2],
+    button: Button,
+    drag: bool,
+    trail: Option<Vec<usize>>,
+}
+
+const MAX_TRAIL_POINTS: usize = 256;
+
+impl PressSpan {
+    fn prepare_trail(&mut self, points: &[Waypoint]) {
+        if !self.drag {
+            return;
+        }
+        let first = points.partition_point(|k| k.at_ms <= self.start);
+        let end = points.partition_point(|k| k.at_ms < self.end);
+        if end.saturating_sub(first) > MAX_TRAIL_POINTS {
+            self.trail = Some(simplify_trail(points, first, end - 1));
+        }
+    }
+}
+
+// Simplify only the rendered stroke, once. Split the worst chord first so
+// tight bends survive even when a straight section has thousands of samples.
+fn simplify_trail(points: &[Waypoint], first: usize, last: usize) -> Vec<usize> {
+    let mut splits = std::collections::BinaryHeap::new();
+    let enqueue = |splits: &mut std::collections::BinaryHeap<_>, a: usize, b: usize| {
+        let [x, y] = points[a].pos;
+        let dx = points[b].pos[0] - x;
+        let dy = points[b].pos[1] - y;
+        let length_sq = dx * dx + dy * dy;
+        let mut best = 0.0_f64;
+        let mut pivot = a;
+        for (i, p) in points[a + 1..b].iter().enumerate() {
+            let u = p.pos[0] - x;
+            let v = p.pos[1] - y;
+            // Clamp to the segment to retain reversals and closed loops.
+            let t = if length_sq > 0. {
+                ((u * dx + v * dy) / length_sq).clamp(0., 1.)
+            } else {
+                0.
+            };
+            let error = (u - t * dx).powi(2) + (v - t * dy).powi(2);
+            if error > best {
+                best = error;
+                pivot = a + 1 + i;
+            }
+        }
+        if best > 1e-12 {
+            // Nonnegative floats sort by bits. Indices break ties deterministically.
+            splits.push((best.to_bits(), pivot, a, b));
+        }
+    };
+    let mut kept = vec![first, last];
+    enqueue(&mut splits, first, last);
+    while kept.len() < MAX_TRAIL_POINTS {
+        let Some((_, pivot, a, b)) = splits.pop() else {
+            break;
+        };
+        kept.push(pivot);
+        enqueue(&mut splits, a, pivot);
+        enqueue(&mut splits, pivot, b);
+    }
+    kept.sort_unstable();
+    kept
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Tap {
+    at_ms: f64,
+    position: [f64; 2],
+    button: Button,
+    paired: bool,
+    secondary: bool,
 }
 
 #[derive(Debug, Clone)]
 enum SegmentMotion {
-    /// A native press and release with no intermediate samples.
+    /// Linear travel between adjacent recorded samples of a held gesture.
     Drag,
-    /// Spring-eased jump between sparse waypoints.
-    Spring(Vec<CursorSample>),
-    /// 1:1 timestamp-synced Catmull-Rom track for dense continuous drags/swipes.
-    Continuous(Vec<CursorSample>),
+    /// A bounded arc between sparse targets with zero end velocity.
+    Travel {
+        bow: [f64; 2],
+        tilt: f64,
+        travel_ms: f64,
+    },
+    /// Endpoint derivatives of a monotone Hermite segment in recording pixels.
+    Continuous { start: [f64; 2], end: [f64; 2] },
 }
 
 #[derive(Debug, Clone)]
 pub struct CursorTrack {
     waypoints: Vec<Waypoint>,
     segments: Vec<SegmentMotion>,
+    taps: Vec<Tap>,
+    presses: Vec<PressSpan>,
     reduced_motion: bool,
     idle_ms: Option<u32>,
 }
 
 impl CursorTrack {
     pub fn build(story: &CompiledStory) -> Self {
-        let mut waypoints = Vec::new();
+        let mut knots = Vec::new();
+        let mut presses = Vec::new();
+        let mut taps = Vec::new();
+        let mut previous_time: f64 = 0.;
         for ev in &story.pointer_events {
+            let time = ev.at_ms();
+            let p = ev.position();
+            let pos = [p.x, p.y];
             match ev {
-                MappedPointerEvent::Move {
-                    at_ms, position, ..
-                }
-                | MappedPointerEvent::Scroll {
-                    at_ms, position, ..
-                } => {
-                    // A sparse move after a long pause should wake the pointer as it
-                    // travels to the new position, not at the start of the pause.
-                    if story.cursor_idle_ms.is_some() && !story.reduced_motion {
-                        insert_approach_waypoint(&mut waypoints, *at_ms, [position.x, position.y]);
-                    }
-                    waypoints.push(Waypoint {
-                        at_ms: *at_ms,
-                        pos: [position.x, position.y],
-                        is_click: false,
-                        is_double_click: false,
-                        is_drag: false,
-                        button: Button::Left,
-                    });
-                }
-                MappedPointerEvent::Click {
-                    at_ms,
-                    position,
-                    button,
-                    ..
-                } => {
-                    // Add an approach dwell waypoint before clicks if there is a preceding pause.
-                    insert_approach_waypoint(&mut waypoints, *at_ms, [position.x, position.y]);
-                    waypoints.push(Waypoint {
-                        at_ms: *at_ms,
-                        pos: [position.x, position.y],
-                        is_click: true,
-                        is_double_click: false,
-                        is_drag: false,
+                MappedPointerEvent::Move { .. } | MappedPointerEvent::Scroll { .. } => {}
+                MappedPointerEvent::Click { button, .. } => {
+                    taps.push(Tap {
+                        at_ms: time,
+                        position: pos,
                         button: *button,
+                        paired: false,
+                        secondary: false,
                     });
                 }
                 MappedPointerEvent::DoubleClick {
-                    at_ms,
-                    position,
                     button,
+                    second_at_ms,
+                    second_position,
                     ..
                 } => {
-                    insert_approach_waypoint(&mut waypoints, *at_ms, [position.x, position.y]);
-                    waypoints.push(Waypoint {
-                        at_ms: *at_ms,
-                        pos: [position.x, position.y],
-                        is_click: true,
-                        is_double_click: true,
-                        is_drag: false,
+                    taps.push(Tap {
+                        at_ms: time,
+                        position: pos,
                         button: *button,
+                        paired: true,
+                        secondary: false,
+                    });
+                    taps.push(Tap {
+                        at_ms: *second_at_ms,
+                        position: [second_position.x, second_position.y],
+                        button: *button,
+                        paired: true,
+                        secondary: true,
+                    });
+                }
+                MappedPointerEvent::Hold {
+                    button, release_ms, ..
+                } => {
+                    presses.push(PressSpan {
+                        start: time,
+                        end: *release_ms,
+                        origin: pos,
+                        button: *button,
+                        drag: false,
+                        trail: None,
                     });
                 }
                 MappedPointerEvent::Drag {
-                    at_ms,
-                    press_ms,
                     from,
-                    to,
                     button,
+                    press_ms,
                     ..
                 } => {
-                    if let Some(press) = press_ms {
-                        if waypoints.last().is_none_or(|last| last.at_ms < *press) {
-                            waypoints.push(Waypoint {
-                                at_ms: *press,
-                                pos: [from.x, from.y],
-                                is_click: false,
-                                is_double_click: false,
-                                is_drag: true,
-                                button: *button,
-                            });
-                        }
-                    } else {
-                        insert_approach_waypoint(&mut waypoints, *at_ms, [from.x, from.y]);
-                    }
-                    // If cursor isn't already at `from`, arrive at `from` slightly before drag.
-                    if let Some(last) = waypoints.last() {
-                        let d = hypot(from.x - last.pos[0], from.y - last.pos[1]);
-                        if d >= 0.5 && *at_ms > last.at_ms {
-                            let mid_t = (last.at_ms + (*at_ms - last.at_ms) * 0.5).min(*at_ms);
-                            waypoints.push(Waypoint {
-                                at_ms: mid_t,
-                                pos: [from.x, from.y],
-                                is_click: false,
-                                is_double_click: false,
-                                is_drag: true,
-                                button: *button,
-                            });
-                        } else {
-                            let last = waypoints.last().unwrap();
-                            if last.is_click {
-                                // The preceding click keeps its own button for the
-                                // ripple tint. Starting the drag on a separate
-                                // waypoint lets both annotations retain the button
-                                // that was actually recorded for each.
-                                let mid_t = (last.at_ms + (*at_ms - last.at_ms) * 0.5).min(*at_ms);
-                                waypoints.push(Waypoint {
-                                    at_ms: mid_t,
-                                    pos: [from.x, from.y],
-                                    is_click: false,
-                                    is_double_click: false,
-                                    is_drag: true,
-                                    button: *button,
-                                });
-                            } else {
-                                let last_mut = waypoints.last_mut().unwrap();
-                                last_mut.is_drag = true;
-                                last_mut.button = *button;
-                            }
-                        }
-                    } else {
-                        waypoints.push(Waypoint {
-                            at_ms: (*at_ms - 200.0).max(0.0),
-                            pos: [from.x, from.y],
-                            is_click: false,
-                            is_double_click: false,
-                            is_drag: true,
-                            button: *button,
-                        });
-                    }
-                    waypoints.push(Waypoint {
-                        at_ms: *at_ms,
-                        pos: [to.x, to.y],
-                        is_click: false,
-                        is_double_click: false,
-                        is_drag: false,
+                    let start = press_ms
+                        .unwrap_or_else(|| (time - 200.).max(previous_time))
+                        .min(time);
+                    let origin = [from.x, from.y];
+                    presses.push(PressSpan {
+                        start,
+                        end: time,
+                        origin,
                         button: *button,
+                        drag: true,
+                        trail: None,
+                    });
+                    knots.push(Waypoint {
+                        at_ms: start,
+                        pos: origin,
+                        is_click: false,
+                        pressed: None,
                     });
                 }
             }
+            previous_time = time;
+            let is_click = matches!(
+                ev,
+                MappedPointerEvent::Click { .. } | MappedPointerEvent::DoubleClick { .. }
+            );
+            knots.push(Waypoint {
+                at_ms: time,
+                pos,
+                is_click,
+                pressed: None,
+            });
+        }
+        taps.sort_by(|a, b| a.at_ms.total_cmp(&b.at_ms));
+        knots.sort_by(|a, b| a.at_ms.total_cmp(&b.at_ms));
+        presses.sort_by(|a, b| a.start.total_cmp(&b.start));
+        // Index the held intervals once. All recorded moves, including pauses
+        // and reversals, keep their own time and never get a synthetic approach.
+        for (idx, press) in presses.iter().enumerate() {
+            let first = knots.partition_point(|k| k.at_ms < press.start);
+            for k in knots[first..]
+                .iter_mut()
+                .take_while(|k| k.at_ms < press.end)
+            {
+                k.pressed = Some(idx);
+            }
+        }
+        let mut waypoints: Vec<Waypoint> = Vec::with_capacity(knots.len());
+        for knot in knots {
+            if waypoints
+                .last()
+                .is_some_and(|w| w.at_ms == knot.at_ms && w.pos == knot.pos)
+            {
+                waypoints.last_mut().unwrap().is_click |= knot.is_click;
+                continue;
+            }
+            if (knot.is_click || story.cursor_idle_ms.is_some())
+                && !story.reduced_motion
+                && waypoints.last().is_none_or(|w| w.pressed.is_none())
+            {
+                insert_approach_waypoint(&mut waypoints, knot.at_ms, knot.pos);
+            }
+            waypoints.push(knot);
         }
 
         let mut segments = Vec::new();
         if !story.reduced_motion && waypoints.len() >= 2 {
-            let w = story.source_width as f64;
-            let h = story.source_height as f64;
             for i in 0..waypoints.len() - 1 {
                 let w0 = &waypoints[i];
                 let w1 = &waypoints[i + 1];
                 let dist = hypot(w1.pos[0] - w0.pos[0], w1.pos[1] - w0.pos[1]);
                 let dt_ms = w1.at_ms - w0.at_ms;
-                if w0.is_drag {
+                if w0.pressed.is_some() {
                     segments.push(SegmentMotion::Drag);
                 } else if !w0.is_click
                     && !w1.is_click
@@ -243,34 +289,23 @@ impl CursorTrack {
                     && dt_ms <= 110.0
                     && (0.5..=SHORT_MOVE_THRESHOLD_PX).contains(&dist)
                 {
-                    let p_prev = if i > 0
-                        && !waypoints[i - 1].is_click
-                        && (w0.at_ms - waypoints[i - 1].at_ms) <= 110.0
-                    {
-                        waypoints[i - 1].pos
-                    } else {
-                        w0.pos
-                    };
-                    let p_next = if i + 2 < waypoints.len()
-                        && !waypoints[i + 2].is_click
-                        && (waypoints[i + 2].at_ms - w1.at_ms) <= 110.0
-                    {
-                        waypoints[i + 2].pos
-                    } else {
-                        w1.pos
-                    };
-                    segments.push(SegmentMotion::Continuous(build_continuous_catmull_rom_samples(
-                        p_prev, w0.pos, w1.pos, p_next,
-                    )));
+                    segments.push(continuous_segment(&waypoints, i));
                 } else {
-                    segments.push(SegmentMotion::Spring(build_segment_samples(w0.pos, w1.pos, w, h)));
+                    segments.push(travel_segment(w0.pos, w1.pos, story.crop));
                 }
             }
         }
 
+        if !story.reduced_motion {
+            for press in &mut presses {
+                press.prepare_trail(&waypoints);
+            }
+        }
         Self {
             waypoints,
             segments,
+            taps,
+            presses,
             reduced_motion: story.reduced_motion,
             idle_ms: story.cursor_idle_ms,
         }
@@ -286,7 +321,9 @@ impl CursorTrack {
         if self.is_empty() {
             return 0.0;
         }
-        let Some(delay) = self.idle_ms else { return 1.0; };
+        let Some(delay) = self.idle_ms else {
+            return 1.0;
+        };
         let index = self.waypoints.partition_point(|w| w.at_ms <= at_ms);
         let next = self.waypoints.get(index);
         let fade_in = next.map_or(0.0, |w| smootherstep(1.0 - (w.at_ms - at_ms) / 120.0));
@@ -294,7 +331,7 @@ impl CursorTrack {
             return if self.reduced_motion { 0.0 } else { fade_in };
         }
         let last = &self.waypoints[index - 1];
-        if last.is_drag {
+        if last.pressed.is_some() {
             return 1.0;
         }
         let idle = at_ms - last.at_ms - f64::from(delay);
@@ -325,38 +362,47 @@ impl CursorTrack {
         let w1 = &self.waypoints[next];
         let duration = w1.at_ms - w0.at_ms;
         let elapsed = at_ms - w0.at_ms;
-        let (samples, progress) = match &self.segments[i] {
+        match &self.segments[i] {
             SegmentMotion::Drag => {
                 let t = elapsed / duration;
-                return Some(CursorSample {
+                Some(CursorSample {
                     position: std::array::from_fn(|k| w0.pos[k] + t * (w1.pos[k] - w0.pos[k])),
                     rotation: 0.0,
-                });
+                })
             }
-            SegmentMotion::Continuous(samples) => (samples, elapsed / duration),
-            SegmentMotion::Spring(samples) => {
-                if samples.len() == 1 {
-                    return Some(samples[0]);
-                }
-                let spring_ms = (samples.len() - 1) as f64 * 1000.0 / SIM_HZ;
-                (samples, (elapsed / duration.min(spring_ms)).min(1.0))
+            SegmentMotion::Continuous { start, end } => {
+                let t = elapsed / duration;
+                let u = 1. - t;
+                Some(CursorSample {
+                    position: std::array::from_fn(|k| {
+                        w0.pos[k]
+                            + t * t * (3. - 2. * t) * (w1.pos[k] - w0.pos[k])
+                            + t * u * (u * start[k] - t * end[k])
+                    }),
+                    rotation: 0.,
+                })
             }
-        };
-        let fidx = progress * (samples.len() - 1) as f64;
-        let i0 = fidx.floor() as usize;
-        let frac = fidx - i0 as f64;
-        let a = samples[i0];
-        let b = samples[(i0 + 1).min(samples.len() - 1)];
-        Some(CursorSample {
-            position: std::array::from_fn(|k| a.position[k] + (b.position[k] - a.position[k]) * frac),
-            rotation: a.rotation + (b.rotation - a.rotation) * frac,
-        })
+            SegmentMotion::Travel {
+                bow,
+                tilt,
+                travel_ms,
+            } => {
+                let t = 1. - (duration - elapsed) / duration.min(*travel_ms);
+                let u = smootherstep(t);
+                let arc = 4. * u * (1. - u);
+                Some(CursorSample {
+                    position: std::array::from_fn(|k| {
+                        w0.pos[k] + u * (w1.pos[k] - w0.pos[k]) + arc * bow[k]
+                    }),
+                    rotation: arc * tilt,
+                })
+            }
+        }
     }
 
     pub(crate) fn near_click(&self, at_ms: f64) -> bool {
-        self.waypoints.iter().any(|wp| {
-            wp.is_click && (-160.0..=460.0).contains(&(at_ms - wp.at_ms))
-        })
+        let i = self.taps.partition_point(|t| t.at_ms < at_ms - 460.);
+        self.taps.get(i).is_some_and(|t| t.at_ms <= at_ms + 160.)
     }
 
     /// Estimate cursor velocity in recording pixels per second at `at_ms`.
@@ -381,25 +427,15 @@ impl CursorTrack {
         if self.reduced_motion {
             return 1.0;
         }
-        // Check active drag interval -> holds at 0.86
-        for pair in self.waypoints.windows(2) {
-            if pair[0].is_drag && at_ms >= pair[0].at_ms && at_ms < pair[1].at_ms {
-                return 0.86;
-            }
+        if self.pressed_at(at_ms).is_some() {
+            return 0.86;
         }
-        // Check click / double_click bounce (260ms window)
-        for wp in &self.waypoints {
-            if !wp.is_click {
-                continue;
-            }
-            let dt = at_ms - wp.at_ms;
-            if !(0.0..=260.0).contains(&dt) {
-                continue;
-            }
-            if wp.is_double_click {
-                let phase = (dt % 130.0) / 65.0;
-                let u = if phase <= 1.0 { phase } else { 2.0 - phase };
-                return 1.0 - 0.22 * smootherstep(u.clamp(0.0, 1.0));
+        let end = self.taps.partition_point(|t| t.at_ms <= at_ms);
+        if let Some(tap) = self.taps[..end].last() {
+            let dt = at_ms - tap.at_ms;
+            if tap.paired {
+                let phase = dt / 65.;
+                return 1.0 - 0.22 * smootherstep(phase.min(2. - phase).clamp(0., 1.));
             }
             if dt <= 91.0 {
                 let s = smootherstep((dt / 91.0).clamp(0.0, 1.0));
@@ -418,54 +454,57 @@ impl CursorTrack {
     /// Expanding visual ripple rings for clicks and double-clicks at `at_ms`.
     pub fn click_ripples_at(&self, at_ms: f64) -> Vec<ClickRipple> {
         const RIPPLE_MS: f64 = 420.0;
-        const DOUBLE_OFFSET_MS: f64 = 120.0;
         if self.reduced_motion {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        for wp in &self.waypoints {
-            if !wp.is_click {
-                continue;
-            }
-            let dt = at_ms - wp.at_ms;
-            if (0.0..RIPPLE_MS).contains(&dt) {
-                out.push(ClickRipple {
-                    position: wp.pos,
-                    progress: (dt / RIPPLE_MS).clamp(0.0, 1.0),
-                    button: wp.button,
-                    secondary: false,
-                });
-            }
-            if wp.is_double_click {
-                let dt2 = dt - DOUBLE_OFFSET_MS;
-                if (0.0..RIPPLE_MS).contains(&dt2) {
-                    out.push(ClickRipple {
-                        position: wp.pos,
-                        progress: (dt2 / RIPPLE_MS).clamp(0.0, 1.0),
-                        button: wp.button,
-                        secondary: true,
-                    });
-                }
-            }
-        }
-        out
+        let first = self.taps.partition_point(|t| t.at_ms <= at_ms - RIPPLE_MS);
+        self.taps[first..]
+            .iter()
+            .take_while(|t| t.at_ms <= at_ms)
+            .map(|tap| ClickRipple {
+                position: tap.position,
+                progress: (at_ms - tap.at_ms) / RIPPLE_MS,
+                button: tap.button,
+                secondary: tap.secondary,
+            })
+            .collect()
     }
 
-    /// Active drag origin-to-cursor segment when a drag gesture is in progress.
+    fn pressed_at(&self, at_ms: f64) -> Option<&PressSpan> {
+        let next = self.waypoints.partition_point(|k| k.at_ms <= at_ms);
+        let index = self.waypoints[..next].last()?.pressed?;
+        self.presses.get(index)
+    }
+
     pub fn active_drag_at(&self, at_ms: f64, current_pos: [f64; 2]) -> Option<DragSegment> {
         if self.reduced_motion {
             return None;
         }
-        for pair in self.waypoints.windows(2) {
-            if pair[0].is_drag && at_ms >= pair[0].at_ms && at_ms < pair[1].at_ms {
-                return Some(DragSegment {
-                    from: pair[0].pos,
-                    to: current_pos,
-                    button: pair[0].button,
-                });
-            }
-        }
-        None
+        let press = self.pressed_at(at_ms).filter(|p| p.drag)?;
+        Some(DragSegment {
+            from: press.origin,
+            to: current_pos,
+            button: press.button,
+        })
+    }
+
+    pub(crate) fn held_button_at(&self, at_ms: f64) -> Option<Button> {
+        self.pressed_at(at_ms).map(|p| p.button)
+    }
+
+    pub(crate) fn trail_at(&self, at_ms: f64) -> impl Iterator<Item = [f64; 2]> + '_ {
+        let press = self
+            .pressed_at(at_ms)
+            .filter(|p| p.drag && !self.reduced_motion);
+        let indices = press.and_then(|p| p.trail.as_deref());
+        let start = press.map_or(at_ms, |p| p.start);
+        let first = self.waypoints.partition_point(|k| k.at_ms <= start);
+        let end = self.waypoints.partition_point(|k| k.at_ms < at_ms);
+        let count = indices.map_or_else(
+            || end.saturating_sub(first),
+            |v| v.partition_point(|&i| i < end),
+        );
+        (0..count).map(move |i| self.waypoints[indices.map_or(first + i, |v| v[i])].pos)
     }
 }
 
@@ -478,363 +517,87 @@ fn insert_approach_waypoint(waypoints: &mut Vec<Waypoint>, target_ms: f64, targe
     if dist < 0.5 || gap <= 0.0 {
         return;
     }
-    // Estimated travel duration based on distance (~380ms for short moves, up to 540ms for long moves)
-    let travel_ms = (120.0 + dist * 1.15).clamp(120.0, 540.0);
-    let depart_ms = target_ms - travel_ms;
+    let depart_ms = target_ms - travel_duration(dist);
     if depart_ms > prev.at_ms + 70.0 {
         waypoints.push(Waypoint {
             at_ms: depart_ms,
             pos: prev.pos,
             is_click: false,
-            is_double_click: false,
-            is_drag: false,
-            button: Button::Left,
+            pressed: None,
         });
     }
 }
 
-fn catmull_rom_point(
-    p_prev: [f64; 2],
-    p0: [f64; 2],
-    p1: [f64; 2],
-    p_next: [f64; 2],
-    t: f64,
-) -> [f64; 2] {
-    let t2 = t * t;
-    let t3 = t2 * t;
-    let interp = |a: f64, b: f64, c: f64, d: f64| {
-        0.5 * ((2.0 * b)
-            + (-a + c) * t
-            + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
-            + (-a + 3.0 * b - 3.0 * c + d) * t3)
+/// Compute tangents using measured time deltas. The harmonic mean bounds each
+/// slope, and direction changes or a pause force a zero tangent on that axis.
+/// This avoids overshooting a small button when adjacent samples are uneven.
+fn continuous_segment(knots: &[Waypoint], index: usize) -> SegmentMotion {
+    let a = &knots[index];
+    let b = &knots[index + 1];
+    let duration = b.at_ms - a.at_ms;
+    let tangent = |k: usize, center: &Waypoint, neighbor: Option<&Waypoint>| {
+        let delta = b.pos[k] - a.pos[k];
+        let Some(n) = neighbor.filter(|n| {
+            !n.is_click
+                && n.pressed.is_none()
+                && (n.at_ms - center.at_ms).abs() <= 110.
+                && n.at_ms != center.at_ms
+        }) else {
+            return delta;
+        };
+        let adjacent = (n.pos[k] - center.pos[k]) * duration / (n.at_ms - center.at_ms);
+        if adjacent * delta <= 0. {
+            0.
+        } else {
+            2. * delta * adjacent / (delta + adjacent)
+        }
     };
-    [
-        interp(p_prev[0], p0[0], p1[0], p_next[0]),
-        interp(p_prev[1], p0[1], p1[1], p_next[1]),
-    ]
-}
-
-fn build_continuous_catmull_rom_samples(
-    p_prev: [f64; 2],
-    p0: [f64; 2],
-    p1: [f64; 2],
-    p_next: [f64; 2],
-) -> Vec<CursorSample> {
-    const STEPS: usize = 16;
-    let mut out = Vec::with_capacity(STEPS + 1);
-    for step in 0..=STEPS {
-        let t = step as f64 / STEPS as f64;
-        out.push(CursorSample {
-            position: catmull_rom_point(p_prev, p0, p1, p_next, t),
-            rotation: 0.0,
-        });
+    SegmentMotion::Continuous {
+        start: std::array::from_fn(|k| tangent(k, a, knots[..index].last())),
+        end: std::array::from_fn(|k| tangent(k, b, knots.get(index + 2))),
     }
-    out
 }
 
-fn build_segment_samples(
-    start: [f64; 2],
-    end: [f64; 2],
-    width: f64,
-    height: f64,
-) -> Vec<CursorSample> {
+fn travel_duration(distance: f64) -> f64 {
+    (120.0 + distance * 1.15).clamp(120.0, 540.0)
+}
+
+/// Sparse click receipts have no measured trajectory. Use a small perpendicular
+/// bow toward available space. Keeping the quadratic control point in the crop
+/// bounds the entire curve, and projection along the travel direction is monotone.
+fn travel_segment(start: [f64; 2], end: [f64; 2], crop: crate::scaling::Crop) -> SegmentMotion {
     let dx = end[0] - start[0];
     let dy = end[1] - start[1];
-    let dist = hypot(dx, dy);
-    if dist < 0.5 {
-        return vec![CursorSample {
-            position: end,
-            rotation: 0.0,
-        }];
-    }
-
-    if dist <= SHORT_MOVE_THRESHOLD_PX {
-        let p1 = [start[0] + dx / 3.0, start[1] + dy / 3.0];
-        let p2 = [start[0] + 2.0 * dx / 3.0, start[1] + 2.0 * dy / 3.0];
-        let path = BezierPath {
-            start,
-            end,
-            segments: vec![CubicSeg { p1, p2, p3: end }],
-            curved: false,
+    let distance = dx.hypot(dy);
+    let travel_ms = travel_duration(distance);
+    if distance <= SHORT_MOVE_THRESHOLD_PX {
+        return SegmentMotion::Travel {
+            bow: [0.; 2],
+            tilt: 0.,
+            travel_ms,
         };
-        let mut samples = simulate_spring_along_path(&path, SHORT_RESPONSE_S, false);
-        for s in &mut samples {
-            s.rotation = 0.0;
-        }
-        return samples;
     }
-
-    // Long movement (> 320 px): generate candidate curved Bezier paths and pick the smoothest in-bounds path.
-    let ux = if dist > 0.001 { dx / dist } else { 1.0 };
-    let uy = if dist > 0.001 { dy / dist } else { 0.0 };
-    let handle_start = (dist * 0.45).clamp(48.0, 640.0).min(dist * 0.9);
-    let handle_end = (dist * 0.45).clamp(48.0, 640.0).min(dist * 0.9);
-
-    let c1_base = [
-        start[0] + REST_DIR[0] * handle_start,
-        start[1] + REST_DIR[1] * handle_start,
-    ];
-    let c2_base = [
-        end[0] - REST_DIR[0] * handle_end,
-        end[1] - REST_DIR[1] * handle_end,
-    ];
-
-    let mut candidates = Vec::new();
-    // Direct 1-segment curves using resting pointer tangent
-    candidates.push(BezierPath {
-        start,
-        end,
-        segments: vec![CubicSeg {
-            p1: c1_base,
-            p2: c2_base,
-            p3: end,
-        }],
-        curved: true,
-    });
-    candidates.push(BezierPath {
-        start,
-        end,
-        segments: vec![CubicSeg {
-            p1: [
-                start[0] + REST_DIR[0] * handle_start * 0.65,
-                start[1] + REST_DIR[1] * handle_start * 0.65,
-            ],
-            p2: [
-                end[0] - REST_DIR[0] * handle_end * 0.65,
-                end[1] - REST_DIR[1] * handle_end * 0.65,
-            ],
-            p3: end,
-        }],
-        curved: true,
-    });
-
-    // Two-segment swoop arcs (left and right normals) at several bow amplitudes
-    let mid = [(start[0] + end[0]) * 0.5, (start[1] + end[1]) * 0.5];
-    let perp = [-uy, ux];
-    let bow_amp = (dist * 0.28).clamp(50.0, 520.0);
-    let tangent_len = (dist * 0.25).clamp(38.0, 440.0);
-
-    for &scale in &[0.35_f64, 0.65, 1.0] {
-        for &sign in &[1.0_f64, -1.0] {
-            let apex = [
-                mid[0] + perp[0] * bow_amp * scale * sign,
-                mid[1] + perp[1] * bow_amp * scale * sign,
-            ];
-            let m_in = [
-                apex[0] - ux * tangent_len * 0.65,
-                apex[1] - uy * tangent_len * 0.65,
-            ];
-            let m_out = [
-                apex[0] + ux * tangent_len * 0.65,
-                apex[1] + uy * tangent_len * 0.65,
-            ];
-            candidates.push(BezierPath {
-                start,
-                end,
-                segments: vec![
-                    CubicSeg {
-                        p1: c1_base,
-                        p2: m_in,
-                        p3: apex,
-                    },
-                    CubicSeg {
-                        p1: m_out,
-                        p2: c2_base,
-                        p3: end,
-                    },
-                ],
-                curved: true,
-            });
+    let middle = [(start[0] + end[0]) * 0.5, (start[1] + end[1]) * 0.5];
+    let lo = [crop.x as f64, crop.y as f64];
+    let hi = [lo[0] + crop.width as f64, lo[1] + crop.height as f64];
+    let normal = [-dy / distance, dx / distance];
+    let toward_center: f64 = (0..2)
+        .map(|i| normal[i] * ((lo[i] + hi[i]) * 0.5 - middle[i]))
+        .sum();
+    let direction = if toward_center < 0. { -1. } else { 1. };
+    let mut amplitude = ((distance - SHORT_MOVE_THRESHOLD_PX) * 0.055).min(36.);
+    for k in 0..2 {
+        let n = normal[k] * direction;
+        if n.abs() > 1e-9 {
+            let edge = if n < 0. { lo[k] } else { hi[k] };
+            amplitude = amplitude.min(((edge - middle[k]) / (2. * n)).max(0.));
         }
     }
-
-    let best = candidates
-        .into_iter()
-        .min_by(|a, b| {
-            let sa = score_path(a, width, height);
-            let sb = score_path(b, width, height);
-            sa.total_cmp(&sb)
-        })
-        .unwrap();
-
-    let response_s = SHORT_RESPONSE_S + 0.22 * ((dist - 180.0) / 760.0).clamp(0.0, 1.0);
-    simulate_spring_along_path(&best, response_s, true)
-}
-
-fn score_path(path: &BezierPath, width: f64, height: f64) -> f64 {
-    let mut in_bounds = path.start[0] >= MARGIN_PX
-        && path.start[0] <= width - MARGIN_PX
-        && path.start[1] >= MARGIN_PX
-        && path.start[1] <= height - MARGIN_PX;
-    let mut prev_pt = path.start;
-    let mut prev_angle: Option<f64> = None;
-    let mut energy = 0.0_f64;
-    let mut max_turn = 0.0_f64;
-    let mut total_turn = 0.0_f64;
-    let mut length = 0.0_f64;
-
-    let mut seg_start = path.start;
-    for seg in &path.segments {
-        for step in 1..=24 {
-            let t = step as f64 / 24.0;
-            let pt = eval_cubic(seg_start, seg.p1, seg.p2, seg.p3, t);
-            if pt[0] < MARGIN_PX
-                || pt[0] > width - MARGIN_PX
-                || pt[1] < MARGIN_PX
-                || pt[1] > height - MARGIN_PX
-            {
-                in_bounds = false;
-            }
-            let d = hypot(pt[0] - prev_pt[0], pt[1] - prev_pt[1]);
-            length += d;
-            if d > 0.01 {
-                let ang = (pt[1] - prev_pt[1]).atan2(pt[0] - prev_pt[0]);
-                if let Some(pa) = prev_angle {
-                    let mut delta = (pa - ang + std::f64::consts::PI)
-                        .rem_euclid(std::f64::consts::TAU)
-                        - std::f64::consts::PI;
-                    if delta < -std::f64::consts::PI {
-                        delta += std::f64::consts::TAU;
-                    }
-                    energy += delta * delta;
-                    let ad = delta.abs();
-                    max_turn = max_turn.max(ad);
-                    total_turn += ad;
-                }
-                prev_angle = Some(ang);
-            }
-            prev_pt = pt;
-        }
-        seg_start = seg.p3;
+    SegmentMotion::Travel {
+        bow: normal.map(|n| n * direction * amplitude),
+        tilt: 10. * dx / distance,
+        travel_ms,
     }
-
-    let direct = hypot(path.end[0] - path.start[0], path.end[1] - path.start[1]).max(1.0);
-    let detour = (length / direct - 1.0).max(0.0);
-    let oob_penalty = if in_bounds { 0.0 } else { 100.0 };
-    oob_penalty + energy * 2.2 + max_turn * 0.7 + total_turn * 0.12 + detour * 0.42
-}
-
-fn simulate_spring_along_path(
-    path: &BezierPath,
-    response_s: f64,
-    #[allow(dead_code)]
-    curved: bool,
-) -> Vec<CursorSample> {
-    let omega = std::f64::consts::TAU / response_s.max(0.01);
-    let stiffness = omega * omega;
-    let damping = 1.8 * omega;
-    let settle_vel = if curved { 12.0 } else { 0.01 };
-
-    let mut samples = Vec::with_capacity(64);
-    samples.push(CursorSample {
-        position: path.start,
-        rotation: 0.0,
-    });
-
-    let mut pos = 0.0_f64;
-    let mut vel = 0.0_f64;
-
-    for step in 0..MAX_SIM_STEPS {
-        let acc = (1.0 - pos) * stiffness - vel * damping;
-        vel += acc / SIM_HZ;
-        pos += vel / SIM_HZ;
-
-        let settled = pos >= 0.999 && vel.abs() <= settle_vel;
-        if settled {
-            pos = 1.0;
-            vel = 0.0;
-        }
-
-        let u = pos.clamp(0.0, 1.0);
-        let (pt, tangent) = eval_path_with_tangent(path, u);
-        let rot = if !curved || settled {
-            0.0
-        } else {
-            compute_heading_rotation(tangent, u)
-        };
-        samples.push(CursorSample {
-            position: pt,
-            rotation: rot,
-        });
-
-        if settled || step + 1 >= MAX_SIM_STEPS {
-            break;
-        }
-    }
-
-    if let Some(last) = samples.last_mut() {
-        last.position = path.end;
-        last.rotation = 0.0;
-    }
-    samples
-}
-
-fn eval_path_with_tangent(path: &BezierPath, u: f64) -> ([f64; 2], [f64; 2]) {
-    let n = path.segments.len();
-    let scaled = u * n as f64;
-    let idx = (scaled.floor() as usize).min(n - 1);
-    let local_t = (scaled - idx as f64).clamp(0.0, 1.0);
-    let p0 = if idx == 0 {
-        path.start
-    } else {
-        path.segments[idx - 1].p3
-    };
-    let seg = path.segments[idx];
-    let pt = eval_cubic(p0, seg.p1, seg.p2, seg.p3, local_t);
-    let tan = eval_cubic_deriv(p0, seg.p1, seg.p2, seg.p3, local_t);
-    (pt, tan)
-}
-
-fn compute_heading_rotation(tangent: [f64; 2], u: f64) -> f64 {
-    let len = hypot(tangent[0], tangent[1]);
-    let (tx, ty) = if len > 0.001 {
-        (tangent[0] / len, tangent[1] / len)
-    } else {
-        (REST_DIR[0], REST_DIR[1])
-    };
-    // Smoothly blend heading back to resting orientation near arrival (u -> 1.0)
-    let blend = if u > 0.99 {
-        ((u - 0.99) / 0.01).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let bx = tx * (1.0 - blend) + REST_DIR[0] * blend;
-    let by = ty * (1.0 - blend) + REST_DIR[1] * blend;
-    let blen = hypot(bx, by);
-    if blen <= 0.001 {
-        return 0.0;
-    }
-    let deg = by.atan2(bx) * (180.0 / std::f64::consts::PI) + REST_ANGLE_DEG;
-    let mut wrapped = (deg + 180.0).rem_euclid(360.0) - 180.0;
-    if wrapped <= -180.0 {
-        wrapped += 360.0;
-    }
-    wrapped
-}
-
-fn eval_cubic(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], p3: [f64; 2], t: f64) -> [f64; 2] {
-    let mt = 1.0 - t;
-    let mt2 = mt * mt;
-    let t2 = t * t;
-    let a = mt2 * mt;
-    let b = 3.0 * mt2 * t;
-    let c = 3.0 * mt * t2;
-    let d = t2 * t;
-    [
-        a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0],
-        a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1],
-    ]
-}
-
-fn eval_cubic_deriv(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], p3: [f64; 2], t: f64) -> [f64; 2] {
-    let mt = 1.0 - t;
-    let a = 3.0 * mt * mt;
-    let b = 6.0 * mt * t;
-    let c = 3.0 * t * t;
-    [
-        a * (p1[0] - p0[0]) + b * (p2[0] - p1[0]) + c * (p3[0] - p2[0]),
-        a * (p1[1] - p0[1]) + b * (p2[1] - p1[1]) + c * (p3[1] - p2[1]),
-    ]
 }
 
 pub fn smootherstep(t: f64) -> f64 {
@@ -918,31 +681,21 @@ pub fn evaluate_camera_pose(
         cubic_bezier_ease_in_out(u)
     };
 
-    // Interpolate in a clamp-free normalized pan coordinate. For a zoomed pose
-    // the visible rect's left edge is `p * (1 - 1/zoom)` where the pan fraction
-    // `p = (center*zoom - 0.5)/(zoom-1)` is bounded to [0, 1] for any clamped
-    // center. Lerping `p` while zoom follows its geometric curve makes an
-    // edge-aligned target travel in a straight line with no moving clamp wall,
-    // while preserving the geometric-zoom contract. At zoom == 1 the whole
-    // frame is visible so the pan fraction (and center) is irrelevant.
-    let pan_fraction = |kf: &CompiledCameraKeyframe, axis: usize| {
-        let z = kf.zoom.max(1.0);
-        if z <= 1.0 + 1e-9 {
-            0.5
-        } else {
-            ((kf.center_norm[axis] * z - 0.5) / (z - 1.0)).clamp(0.0, 1.0)
-        }
-    };
+    // Interpolate the two legal view rectangles. Use the geometric zoom's
+    // actual change in visible width as progress on BOTH axes. A shared edge
+    // stays pinned, and even off-center details travel along straight lines.
     let zoom = prev.zoom * (next.zoom / prev.zoom).powf(eased);
+    let from = prev.zoom.recip();
+    let to = next.zoom.recip();
+    let progress = if (to - from).abs() < 1e-9 {
+        eased
+    } else {
+        ((zoom.recip() - from) / (to - from)).clamp(0.0, 1.0)
+    };
     let center = |axis: usize| {
-        let p = pan_fraction(prev, axis)
-            + (pan_fraction(next, axis) - pan_fraction(prev, axis)) * eased;
-        if zoom <= 1.0 + 1e-9 {
-            // Whole frame is visible; keep the center continuous.
-            prev.center_norm[axis] + (next.center_norm[axis] - prev.center_norm[axis]) * eased
-        } else {
-            (0.5 + p * (zoom - 1.0)) / zoom
-        }
+        let a = prev.center_norm[axis].clamp(0.5 * from, 1.0 - 0.5 * from);
+        let b = next.center_norm[axis].clamp(0.5 * to, 1.0 - 0.5 * to);
+        a + (b - a) * progress
     };
     let cx = center(0);
     let cy = center(1);
@@ -1067,6 +820,88 @@ fn hypot(x: f64, y: f64) -> f64 {
 mod tests {
     use super::*;
 
+    fn drag_track(path: Vec<[f64; 2]>) -> CursorTrack {
+        let end = path.len() - 1;
+        let mut press = PressSpan {
+            start: 0.,
+            end: end as f64,
+            origin: path[0],
+            button: Button::Left,
+            drag: true,
+            trail: None,
+        };
+        let waypoints: Vec<_> = path
+            .into_iter()
+            .enumerate()
+            .map(|(i, pos)| Waypoint {
+                at_ms: i as f64,
+                pos,
+                is_click: false,
+                pressed: (i < end).then_some(0),
+            })
+            .collect();
+        press.prepare_trail(&waypoints);
+        CursorTrack {
+            waypoints,
+            segments: vec![SegmentMotion::Drag; end],
+            taps: vec![],
+            presses: vec![press],
+            reduced_motion: false,
+            idle_ms: None,
+        }
+    }
+
+    #[test]
+    fn long_drag_bounds_frame_work_without_resampling_cursor_motion() {
+        let path: Vec<_> = (0..=10_000).map(|i| [i as f64, (i % 2) as f64]).collect();
+        let track = drag_track(path.clone());
+        let second = drag_track(path.clone());
+        assert_eq!(track.presses[0].trail, second.presses[0].trail);
+        assert_eq!(
+            track.presses[0].trail.as_ref().unwrap().len(),
+            MAX_TRAIL_POINTS
+        );
+        for i in (0..10_000).step_by(37) {
+            let t = i as f64 + 0.25;
+            let trail: Vec<_> = track.trail_at(t).collect();
+            assert!(trail.len() <= MAX_TRAIL_POINTS);
+            assert!(trail.windows(2).all(|p| p[0][0] < p[1][0]));
+            assert!(trail.iter().all(|p| p[0] < t));
+            assert_eq!(track.sample_at(i as f64).unwrap().position, path[i]);
+            let pos = track.sample_at(t).unwrap().position;
+            assert_eq!(pos, [t, if i % 2 == 0 { 0.25 } else { 0.75 }]);
+            let drag = track.active_drag_at(t, pos).unwrap();
+            assert_eq!(drag.from, path[0]);
+            assert_eq!(drag.to, pos);
+        }
+    }
+
+    #[test]
+    fn drag_trail_preserves_turns_and_excludes_both_frame_boundaries() {
+        let mut path = vec![[0., 0.]; 1_000];
+        path[100] = [80., 0.];
+        path[101] = [20., 0.];
+        path[102] = [20., 100.];
+        let track = drag_track(path);
+        let trail = |t| track.trail_at(t).collect::<Vec<_>>();
+        assert!(trail(0.).is_empty());
+        assert!(trail(1.).is_empty());
+        assert_eq!(trail(100.), [[0., 0.]]);
+        assert_eq!(trail(100.5), [[0., 0.], [80., 0.]]);
+        assert!(trail(998.5)
+            .windows(3)
+            .any(|w| w == [[80., 0.], [20., 0.], [20., 100.]]));
+        assert!(trail(999.).is_empty());
+        assert!(trail(1000.).is_empty());
+
+        let short = drag_track(vec![[1., 2.]; MAX_TRAIL_POINTS + 2]);
+        assert!(short.presses[0].trail.is_none());
+        assert_eq!(
+            short.trail_at(MAX_TRAIL_POINTS as f64 + 0.5).count(),
+            MAX_TRAIL_POINTS
+        );
+    }
+
     fn kf(at_ms: i64, cx: f64, cy: f64, zoom: f64) -> CompiledCameraKeyframe {
         CompiledCameraKeyframe {
             at_ms,
@@ -1104,6 +939,19 @@ mod tests {
             assert!(left >= -1e-9, "left went out of frame at {t}ms: {left}");
             assert!(left <= prev_left + 1e-9, "left kicked sideways at {t}ms");
             prev_left = left;
+        }
+    }
+
+    #[test]
+    fn zoom_holds_a_shared_edge_and_tracks_a_straight_diagonal_between_unequal_views() {
+        let edge = [kf(0, 0.5, 0.5, 1.0), kf(1000, 0.8, 0.2, 2.5)];
+        let pan = [kf(0, 0.2, 0.4, 2.5), kf(1000, 0.65, 0.65, 1.5)];
+        for t in (0..=1000).step_by(5) {
+            let cam = evaluate_camera(&edge, t as f64, false);
+            assert!((cam.center_norm[0] + 0.5 / cam.zoom - 1.).abs() < 1e-9);
+            assert!((cam.center_norm[1] - 0.5 / cam.zoom).abs() < 1e-9);
+            let [x, y] = evaluate_camera(&pan, t as f64, false).center_norm;
+            assert!(((x - 0.2) / 0.45 - (y - 0.4) / 0.25).abs() < 1e-9);
         }
     }
 

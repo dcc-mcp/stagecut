@@ -7,24 +7,32 @@ import path from "node:path";
 const bindings = new WeakMap();
 const buttons = ["left", "middle", "right", "back", "forward"];
 
-function installPointerListeners() {
+function installPointerListeners(captureModifiers) {
   if (window.__stagecutCaptureCleanup) return;
   const controller = new AbortController();
   window.__stagecutCaptureCleanup = () => {
     controller.abort();
     delete window.__stagecutCaptureCleanup;
   };
+  const cancel = () => window.__stagecutPointer({type:"pointercancel", x:0, y:0});
   const emit = (event) => {
-    if (event.type !== "pointermove" && event.detail === 0) return;
+    if (event.type === "mouseup" && (event.clientX < 0 || event.clientX >= window.innerWidth ||
+        event.clientY < 0 || event.clientY >= window.innerHeight)) return cancel();
     window.__stagecutPointer({
-      type: event.type === "pointermove" ? "pointermove" : "click",
+      type: event.type === "mousedown" ? "pointerdown" : event.type === "mouseup" ? "pointerup" : "pointermove",
       x: event.clientX,
       y: event.clientY,
       button: event.button,
+      modifiers: captureModifiers && event.type === "mousedown"
+        ? ["ctrl","alt","shift","meta"].filter(key => event[key + "Key"]) : [],
     });
   };
-  for (const type of ["pointermove", "click", "auxclick"]) {
+  // Mouse down/up also report secondary buttons while another button is held.
+  for (const type of ["pointermove", "mousedown", "mouseup"]) {
     window.addEventListener(type, emit, { capture: true, passive: true, signal: controller.signal });
+  }
+  for (const type of ["blur", "pointercancel", "pagehide"]) {
+    window.addEventListener(type, cancel, { signal: controller.signal });
   }
 }
 
@@ -54,14 +62,14 @@ export async function startCapture(page, outputDir, options = {}) {
       await page.exposeFunction("__stagecutPointer", (ev) => binding.active?.record?.(ev));
       binding.exposed = true;
     }
-    return await openCapture(page, outputDir, manifestPath, maxFrames, everyNthFrame, take, unlock);
+    return await openCapture(page, outputDir, manifestPath, maxFrames, everyNthFrame, take, unlock, options.captureModifiers === true);
   } catch (error) {
     unlock();
     throw error;
   }
 }
 
-async function openCapture(page, outputDir, manifestPath, maxFrames, everyNthFrame, take, unlock) {
+async function openCapture(page, outputDir, manifestPath, maxFrames, everyNthFrame, take, unlock, captureModifiers) {
   const viewport = await page.evaluate(() => ({
     width: window.innerWidth,
     height: window.innerHeight,
@@ -77,13 +85,17 @@ async function openCapture(page, outputDir, manifestPath, maxFrames, everyNthFra
   let stopped = false;
   let failure;
   let limitTime;
-  const record = ({ type, x, y, button }) => {
+  const record = ({ type, x, y, button, modifiers }) => {
     if (stopped || failure || limitTime !== undefined) return;
     if (!Number.isFinite(x) || !Number.isFinite(y) ||
         x < 0 || x >= viewport.width || y < 0 || y >= viewport.height) return;
-    if (type !== "pointermove" && type !== "click") return;
-    if (type === "click" && (!Number.isInteger(button) || !buttons[button])) return;
-    events.push({ epochSeconds: now(), type, x, y, ...(type === "click" ? { button } : {}) });
+    const pressed = ["click", "pointerdown", "pointerup"].includes(type);
+    if (!pressed && type !== "pointermove" && type !== "pointercancel") return;
+    if (pressed && (!Number.isInteger(button) || !buttons[button])) return;
+    const keys = captureModifiers && Array.isArray(modifiers)
+      ? ["ctrl","alt","shift","meta"].filter(key => modifiers.includes(key)) : [];
+    events.push({ epochSeconds: now(), type, x, y, ...(pressed ? { button } : {}),
+      ...(keys.length ? { modifiers: keys } : {}) });
   };
   take.record = record;
 
@@ -106,7 +118,7 @@ async function openCapture(page, outputDir, manifestPath, maxFrames, everyNthFra
     }
   };
   const onNavigation = () => {
-    if (!stopped) page.evaluate(installPointerListeners).catch(() => {});
+    if (!stopped) page.evaluate(installPointerListeners, captureModifiers).catch(() => {});
   };
   const release = async () => {
     stopped = true;
@@ -119,7 +131,7 @@ async function openCapture(page, outputDir, manifestPath, maxFrames, everyNthFra
   cdp.on("Page.screencastFrame", onFrame);
   page.on("domcontentloaded", onNavigation);
   try {
-    await page.evaluate(installPointerListeners);
+    await page.evaluate(installPointerListeners, captureModifiers);
     await cdp.send("Page.startScreencast", { format: "png", everyNthFrame });
   } catch (error) {
     await release();

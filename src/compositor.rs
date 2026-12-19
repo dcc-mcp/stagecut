@@ -20,6 +20,7 @@ use crate::screenplay::{
     RedactionStyle, ShortcutStyle,
 };
 
+mod caption_focus;
 mod feedback;
 
 pub fn embedded_font() -> &'static Font {
@@ -52,6 +53,7 @@ pub(crate) struct CachedBase {
 pub struct Compositor {
     cursor_sprite: RgbaImage,
     cursor_track: CursorTrack,
+    caption_focus: Vec<caption_focus::CaptionFocus>,
     wallpaper: Option<RgbaImage>,
     pub(crate) fonts: FontChain,
 }
@@ -64,6 +66,7 @@ impl Compositor {
             .unwrap_or_else(|_| FontChain::default_ui().clone());
         Self {
             cursor_sprite,
+            caption_focus: caption_focus::plan(story, &cursor_track),
             cursor_track,
             wallpaper: story.backdrop.as_ref().and_then(|bg| bg.prepare(story.output_region)),
             fonts,
@@ -306,7 +309,12 @@ impl Compositor {
         let cursor_sample = self.cursor_track.sample_at(story_ms);
         if let Some(sample) = cursor_sample {
             if let Some(drag) = self.cursor_track.active_drag_at(story_ms, sample.position) {
-                draw_drag_segment(&mut out, view, drag, story.accent_rgb, scale_ui);
+                draw_drag_segment(&mut out, view, drag, self.cursor_track.trail_at(story_ms), story.accent_rgb, scale_ui);
+            }
+            if let Some(button) = self.cursor_track.held_button_at(story_ms) {
+                draw_click_ripple(&mut out, view, ClickRipple {
+                    position: sample.position, progress: 0.14, button, secondary: false,
+                }, story.accent_rgb, scale_ui);
             }
         }
         for ripple in self.cursor_track.click_ripples_at(story_ms) {
@@ -365,7 +373,7 @@ impl Compositor {
             );
         }
 
-        out = self.compose_hud_layers(out, Some(view), story, story_ms, scale_ui, src_work);
+        out = self.compose_hud_layers(out, story, story_ms, scale_ui, src_work);
 
         if !story.compiled_scenes.is_empty() {
             apply_masks(&mut out, active_masks(story, story_ms).filter(|m| m.style.opaque()));
@@ -413,7 +421,6 @@ impl Compositor {
     fn compose_hud_layers(
         &self,
         mut out: RgbaImage,
-        view: Option<View>,
         story: &CompiledStory,
         story_ms: f64,
         scale_ui: f32,
@@ -425,12 +432,8 @@ impl Compositor {
         let has_bottom_chapters = has_chapters && !has_top_chapters;
 
         // 5a. Timed motion cards (LowerThird, VlogStamp, etc.)
-        let mut lower_third_active = false;
         for tc in &story.cards {
             if is_interval_active(story_ms, tc.start_ms, tc.end_ms) {
-                if matches!(tc.card, crate::screenplay::CardSpec::LowerThird { .. }) {
-                    lower_third_active = true;
-                }
                 let local = story_ms - tc.start_ms as f64;
                 let dur = (tc.end_ms - tc.start_ms) as f64;
                 crate::cards::draw_card_overlay(
@@ -446,49 +449,9 @@ impl Compositor {
             }
         }
 
-        // 5b. Compute focal highlight/spotlight rects for automatic top/bottom caption placement.
-        let mut focal_rects: Vec<[f32; 4]> = Vec::new();
-        if let Some(view) = view {
-            let region = if story.compiled_scenes.is_empty() {
-                story.output_region
-            } else {
-                crate::scaling::Crop { x: 0, y: 0, width: out.width(), height: out.height() }
-            };
-            let mut local = view;
-            local.left += region.x as f64 * view.step_x;
-            local.top += region.y as f64 * view.step_y;
-            if let Some(lens) = Lens::at((region.width, region.height), local, &story.magnifiers,
-                &self.cursor_track, story_ms, story.reduced_motion) {
-                let [x, y, w, h] = lens.bounds();
-                focal_rects.push([x + region.x as f32, y + region.y as f32, w, h]);
-            }
-            let cursor_sample = self.cursor_track.sample_at(story_ms);
-            for spot in &story.spotlights {
-                if is_interval_active(story_ms, spot.start_ms, spot.end_ms) {
-                    let mut rect = spot.rect;
-                    if spot.follow_cursor {
-                        if let Some(sample) = cursor_sample {
-                            rect.x = sample.position[0] - rect.width * 0.5;
-                            rect.y = sample.position[1] - rect.height * 0.5;
-                        }
-                    }
-                    let [sx, sy, sw, sh] = view.map_rect(rect.x, rect.y, rect.width, rect.height);
-                    focal_rects.push([sx as f32, sy as f32, sw as f32, sh as f32]);
-                }
-            }
-            for hl in &story.highlights {
-                if is_interval_active(story_ms, hl.start_ms, hl.end_ms) {
-                    let [hx, hy, hw, hh] =
-                        view.map_rect(hl.rect.x, hl.rect.y, hl.rect.width, hl.rect.height);
-                    focal_rects.push([hx as f32, hy as f32, hw as f32, hh as f32]);
-                }
-            }
-        }
-        let active_caption = story
-            .captions
-            .iter()
-            .rev()
-            .find(|c| is_interval_active(story_ms, c.start_ms, c.end_ms));
+        // 5b. One placement for the entire caption, also when seeking.
+        let active_caption = story.captions.iter().rposition(|c|
+            is_interval_active(story_ms, c.start_ms, c.end_ms));
 
         let mut caption_active = false;
         let mut caption_at_top = false;
@@ -496,7 +459,8 @@ impl Compositor {
         let mut caption_layout: Option<CaptionLayout> = None;
         let is_portrait = out.height() > out.width();
 
-        if let Some(cap) = active_caption {
+        if let Some(index) = active_caption {
+            let cap = &story.captions[index];
             caption_active = true;
             let w_f = out.width() as f32;
             let h_f = out.height() as f32;
@@ -556,20 +520,10 @@ impl Compositor {
                 CaptionPosition::Bottom => bottom_cand,
                 CaptionPosition::Top => top_cand,
                 CaptionPosition::Auto => {
-                    if is_portrait {
-                        bottom_cand
-                    } else if lower_third_active || bottom_third_occupied(&out, view, story, story_ms) {
+                    if !is_portrait && self.caption_focus[index].prefer_top(&top_cand, &bottom_cand) {
                         top_cand
                     } else {
-                        let b_rect = [bottom_cand.x, bottom_cand.y, bottom_cand.pill_w, bottom_cand.pill_h];
-                        let t_rect = [top_cand.x, top_cand.y, top_cand.pill_w, top_cand.pill_h];
-                        let b_overlap: f32 = focal_rects.iter().map(|r| rect_overlap_area(b_rect, *r)).sum();
-                        let t_overlap: f32 = focal_rects.iter().map(|r| rect_overlap_area(t_rect, *r)).sum();
-                        if b_overlap > 0.0 && t_overlap < b_overlap {
-                            top_cand
-                        } else {
-                            bottom_cand
-                        }
+                        bottom_cand
                     }
                 }
             };
@@ -603,7 +557,8 @@ impl Compositor {
         }
 
         // 5c. Draw the caption pill / karaoke / bold-pop on top
-        if let (Some(cap), Some(layout)) = (active_caption, &caption_layout) {
+        if let (Some(index), Some(layout)) = (active_caption, &caption_layout) {
+            let cap = &story.captions[index];
             let opacity = interval_fade(story_ms, cap.start_ms as f64, cap.end_ms as f64);
             let progress = ((story_ms - cap.start_ms as f64)
                 / (cap.end_ms - cap.start_ms).max(1) as f64)
@@ -722,41 +677,6 @@ fn apply_story_fades(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64) 
     if alpha < 0.999 {
         crate::transitions::apply_fade(img, alpha);
     }
-}
-
-fn bottom_third_occupied(
-    img: &RgbaImage,
-    view: Option<View>,
-    story: &CompiledStory,
-    story_ms: f64,
-) -> bool {
-    let threshold_y = img.height() as f64 * 0.62;
-    if let Some(v) = view {
-        for sp in &story.spotlights {
-            if is_interval_active(story_ms, sp.start_ms, sp.end_ms) {
-                let [_, ry, _, rh] = v.map_rect(sp.rect.x, sp.rect.y, sp.rect.width, sp.rect.height);
-                if ry + rh > threshold_y {
-                    return true;
-                }
-            }
-        }
-        for hl in &story.highlights {
-            if is_interval_active(story_ms, hl.start_ms, hl.end_ms) {
-                let [_, ry, _, rh] = v.map_rect(hl.rect.x, hl.rect.y, hl.rect.width, hl.rect.height);
-                if ry + rh > threshold_y {
-                    return true;
-                }
-            }
-        }
-    }
-    story.insets.iter().any(|ins| {
-        is_interval_active(story_ms, ins.start_ms, ins.end_ms)
-            && matches!(
-                ins.position,
-                crate::screenplay::WatermarkPosition::BottomLeft
-                    | crate::screenplay::WatermarkPosition::BottomRight
-            )
-    })
 }
 
 fn sample_region_mean_luma(img: &RgbaImage, layout: &CaptionLayout) -> f32 {
@@ -1204,6 +1124,7 @@ fn draw_drag_segment(
     img: &mut RgbaImage,
     view: View,
     drag: DragSegment,
+    path: impl Iterator<Item = [f64; 2]>,
     accent: [u8; 3],
     scale_ui: f32,
 ) {
@@ -1213,6 +1134,10 @@ fn draw_drag_segment(
 
     let mut pb = PathBuilder::new();
     pb.move_to(x0 as f32, y0 as f32);
+    for [x,y] in path {
+        let [x,y] = view.map_point(x,y);
+        pb.line_to(x as f32, y as f32);
+    }
     pb.line_to(x1 as f32, y1 as f32);
     let line = pb.finish();
     let origin = PathBuilder::from_circle(x0 as f32, y0 as f32, (6.5 * scale_ui).max(3.0));

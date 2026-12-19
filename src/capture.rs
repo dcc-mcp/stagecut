@@ -16,11 +16,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context, Result};
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use tempfile::Builder;
 
+use crate::gestures::{Gestures, Thresholds};
 use crate::media::{publish_capture, verify_video, EncodeProfile, VideoEncoder, VideoFormat};
-use crate::screenplay::{Button, Dimensions, Event, Point, MAX_FPS};
+use crate::screenplay::{Button, Dimensions, Point, PointerModifier, MAX_FPS};
 
 const SAMPLING_DESCRIPTION: &str = "Last observed compositor frame at each output timestamp";
 
@@ -81,6 +82,8 @@ struct Pointer {
     y: f64,
     #[serde(default)]
     button: Option<i64>,
+    #[serde(default)]
+    modifiers: Vec<PointerModifier>,
 }
 
 #[derive(Debug, Serialize)]
@@ -91,6 +94,7 @@ pub struct EncodeCaptureResult {
 
 #[derive(Debug, Serialize)]
 pub struct CaptureStats {
+    pub runtime: crate::update::RuntimeInfo,
     pub duration_ms: f64,
     pub fps: u32,
     pub frames: usize,
@@ -127,7 +131,9 @@ pub fn encode_capture(
             de.end().context("Trailing data after capture manifest")?;
             manifest
         }
-        Err(error) => legacy::parse(trimmed, fps).context(error).context("Parse capture manifest")?,
+        Err(error) => legacy::parse(trimmed, fps)
+            .context(error)
+            .context("Parse capture manifest")?,
     };
 
     if manifest.frames.is_empty() {
@@ -331,6 +337,7 @@ pub fn encode_capture(
             events: normalized_events,
         },
         capture: CaptureStats {
+            runtime: crate::update::runtime_info(),
             origin_epoch_seconds: origin,
             duration_ms: duration_seconds * 1000.0,
             frames: verified.frames,
@@ -365,7 +372,8 @@ fn normalize_events(
     width: u32,
     height: u32,
 ) -> Result<Vec<Value>> {
-    let mut out = Vec::new();
+    let mut gestures = Gestures::new(Thresholds::default().scaled(scale_x, scale_y));
+    let mut released = None;
     let mut prev_ts = f64::NEG_INFINITY;
 
     for ev in events {
@@ -400,14 +408,12 @@ fn normalize_events(
         let pos = Point { x: px, y: py };
 
         match ev.kind.as_str() {
-            "pointermove" => {
-                let normalized = Event::Move {
-                    source_ms,
-                    position: pos,
-                };
-                out.push(serde_json::to_value(normalized)?);
+            "pointermove" => gestures.move_to(source_ms, pos),
+            "pointercancel" => {
+                gestures.cancel();
+                released = None;
             }
-            "click" => {
+            "click" | "pointerdown" | "pointerup" => {
                 let btn_num = ev.button.ok_or_else(|| anyhow!("Click button missing"))?;
                 let button = match btn_num {
                     0 => Button::Left,
@@ -417,18 +423,61 @@ fn normalize_events(
                     4 => Button::Forward,
                     _ => bail!("Unknown captured button"),
                 };
-                out.push(json!({
-                    "type": "click",
-                    "source_ms": source_ms,
-                    "position": pos,
-                    "button": button,
-                }));
+                match ev.kind.as_str() {
+                    "pointerdown" => {
+                        released = None;
+                        gestures.down(source_ms, pos, button, ev.modifiers.clone());
+                    }
+                    "pointerup" => {
+                        gestures.up(source_ms, pos, button, true);
+                        released = Some((source_ms, button));
+                    }
+                    _ => {
+                        // Some legacy manifests also include the browser's click echo.
+                        if !released
+                            .take()
+                            .is_some_and(|(ms, b)| b == button && source_ms - ms <= 100)
+                        {
+                            gestures.click(source_ms, pos, button, ev.modifiers.clone());
+                        }
+                    }
+                }
             }
-            // pointerdown / pointerup are captured for diagnostics but not emitted directly
-            "pointerdown" | "pointerup" => {}
             _ => {}
         }
     }
 
-    Ok(out)
+    Ok(gestures.finish((((stop - origin) * 1000.).round() as i64).saturating_add(1)))
+}
+
+#[cfg(test)]
+mod gesture_tests {
+    use super::*;
+
+    #[test]
+    fn browser_drag_and_long_press_do_not_emit_extra_release_clicks() {
+        let raw: Vec<Pointer> = serde_json::from_value(serde_json::json!([
+            {"type":"pointerdown","epochSeconds":1.01,"x":20,"y":20,"button":1,"modifiers":["alt"]},
+            {"type":"pointermove","epochSeconds":1.22,"x":45,"y":40},
+            {"type":"pointerup","epochSeconds":1.41,"x":20,"y":20,"button":1},
+            {"type":"click","epochSeconds":1.42,"x":20,"y":20,"button":1},
+            {"type":"pointerdown","epochSeconds":1.6,"x":20,"y":20,"button":2},
+            {"type":"pointerup","epochSeconds":2.4,"x":20,"y":20,"button":2},
+            {"type":"pointerdown","epochSeconds":2.5,"x":20,"y":20,"button":0},
+            {"type":"pointercancel","epochSeconds":2.6,"x":0,"y":0}
+        ]))
+        .unwrap();
+        let events = normalize_events(&raw, 1., 3., 2., 2., 200, 100).unwrap();
+        assert!(events
+            .iter()
+            .any(|e| e["type"] == "move" && e["position"]["x"] == 90.));
+        let actions: Vec<_> = events.iter().filter(|e| e["type"] != "move").collect();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0]["type"], "drag");
+        assert_eq!(actions[0]["press_ms"], 10);
+        assert_eq!(actions[0]["button"], "middle");
+        assert_eq!(actions[0]["modifiers"][0], "alt");
+        assert_eq!(actions[1]["type"], "hold");
+        assert_eq!(actions[1]["duration_ms"], 800);
+    }
 }

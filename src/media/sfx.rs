@@ -53,16 +53,18 @@ pub(crate) fn mix_soundscape(
                             let fx = render_click_sfx(*button, false);
                             mix_at_ms(&mut mix, &fx, *at_ms as f64 - window_start_ms, g);
                         }
-                        MappedPointerEvent::DoubleClick { at_ms, button, .. } => {
-                            let fx = render_click_sfx(*button, true);
-                            mix_at_ms(&mut mix, &fx, *at_ms as f64 - window_start_ms, g);
+                        MappedPointerEvent::DoubleClick { at_ms, second_at_ms, button, .. } => {
+                            let fx = render_click_sfx(*button, false);
+                            for t in [at_ms, second_at_ms] {
+                                mix_at_ms(&mut mix, &fx, *t - window_start_ms, g);
+                            }
                         }
                         _ => {}
                     }
                 }
             }
             if sfx.keystrokes {
-                for (idx, ev) in story.input_events.iter().enumerate() {
+                for (idx, ev) in story.input_events.iter().filter(|e| e.action != "mouse").enumerate() {
                     let fx = render_keystroke_sfx(idx as u64 + 1);
                     mix_at_ms(&mut mix, &fx, ev.start_ms as f64 - window_start_ms, g * 0.72);
                 }

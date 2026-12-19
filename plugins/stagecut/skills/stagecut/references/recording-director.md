@@ -5,6 +5,11 @@ Use the CLI and skill from the same build. Check `stagecut auto-camera --help` a
 local files. Keep all application observation, input and recording within the
 authorized host route. No additional model, service or browser is required.
 
+Read `doctor --json` before recording. Use `runtime.current_version` to identify
+the actual build. At handoff include `capture.runtime.update_status` and the latest
+version when known. If the fields are absent, use `--version` and `--help`.
+Do not interrupt a take to install an update.
+
 ## Choose the source
 
 | Available evidence | Action |
@@ -22,7 +27,7 @@ to the matching clip as described below.
 ~~~sh
 stagecut import-cua take/showcase.manifest.json -o take/base.json --json
 stagecut auto-camera take/base.json --visual --dry-run --json
-stagecut auto-camera take/base.json --visual --spotlight --zoom 1.55 -o take/cut.json --json
+stagecut auto-camera take/base.json --visual --zoom 1.55 -o take/cut.json --json
 stagecut validate take/cut.json --json
 stagecut lint take/cut.json --json
 stagecut review-sheet take/cut.json -o take/check.png --blind --json
@@ -45,10 +50,30 @@ New edits from a video, a capture report or a CUA manifest use the encoded windo
 size, rounding odd dimensions up to even pixels. An existing screenplay keeps
 its render settings.
 
+## Native Windows input
+
+When the recording Host supports `dcc-cua-native-input-v1`, set
+`DCC_CUA_RECORD_INPUT_TIMELINE=1` in that Host before starting the bounded
+recording task. Use the same exact target and session for recording and actions.
+Keep the recording's input JSONL beside the MP4 and capture map. Check both
+`mapping_verified` and `input_verified` after import. An older runtime may omit
+native input. Never fill in missing gestures from an assumed action plan.
+
+The input clock covers successful DCC-CUA exact-window injections. It does
+not monitor other applications or physical keyboard activity. The pointer
+track retains click positions, measured double-click gaps and sampled drags.
+Modifier shortcuts can use the existing keycap style. Add `--mouse-badges`
+when an instructional cut needs gesture labels. Positive wheel deltas mean
+right or down. Negative deltas mean left or up. The director groups nearby
+same-direction wheel steps in a clip and compares scene scaling with translation.
+Read `wheel[].effect` for the estimated response. Leave `unknown` unresolved.
+The camera holds an overview during a wheel action whether or not its effect
+is identifiable. Explicit focus tracks and manual cameras still take priority.
+
 ## Select focus
 
 ~~~sh
-stagecut auto-camera raw.json --response-ms 520 --dwell-ms 1200 --zoom 1.6 --cursor-idle-ms 850 --spotlight -o guided.json --json
+stagecut auto-camera raw.json --response-ms 520 --dwell-ms 1200 --zoom 1.6 --cursor-idle-ms 850 -o guided.json --json
 stagecut auto-camera raw.mp4 --focus-track track.json --magnifier --zoom 2.2 -o detail.json --json
 ~~~
 
@@ -69,6 +94,37 @@ pause mapping. A focus entry creates no pointer or click evidence.
 }
 ~~~
 
+Start with camera only. The CLI defaults to `--focus-mode hybrid`. It compares
+a pre-click sample with one up to 450 ms later, bounded by the next action
+and the current cut. `result_ms` is the sampled time in the edited story.
+`--focus-mode pointer` skips this pass. Inspect the trigger and the result
+together, especially on slow pages. Use an external track for known bounds.
+
+| What the viewer needs | Direction |
+| --- | --- |
+| Action is already legible | Hold. Keep effects off. |
+| A tab or sidebar changes another pane | Keep both visible. Check `split_view` or `overview` framing. |
+| A tree, table or graph repaints across separated rows | Treat the whole `panel` as the result. Keep its labels and navigation visible. |
+| Several tabs share one preview | Hold the wider view if the next panel fits. Check for a small sideways jump or a zoom pulse between tabs. |
+| The application opens a drawer and dims its own background | Keep an overview. Leave the application's own emphasis intact. |
+| A single value is unreadable | Try a tighter frame or a lens. Avoid layering effects. |
+| A legible, isolated change is still hard to locate | Preview `--spotlight --dry-run --json`. Inspect the proposed time and clear area. |
+
+The optional selector only considers `local_result` and verified track regions
+with at least 900 ms to read. It keeps a clear interval of six seconds between
+lights, dims by 20% for at most 1.4 s and applies no blur. `--max-spotlights N`
+limits the total including retained cues (default one per started 15 s, up to
+four). No minimum applies. Do not add manual lights to compensate for rejected
+shots. Check the `spotlight` reason and selected `spotlight_window_ms` on each
+shot. Inspect the encoded frames during that interval and the adjacent pan.
+For a multi-pane recording, also inspect the first settled frame after each
+action. An evenly spaced contact sheet can miss a short-lived result.
+Keep native recording timestamps separate from browser action receipts.
+If the recording has no pointer track, use verified coordinates only, document
+any timing estimate and keep the original import unchanged.
+Keep manual work unless deliberately replacing it. To clear all lights use
+`--spotlight --replace-spotlights --max-spotlights 0` with a new output path.
+
 An explicit track wins. Otherwise visible clicks, double clicks and drags take
 priority over timed highlights. Move and scroll events alone never request zoom.
 With no usable target, `--visual` samples selected clips at 250 ms intervals.
@@ -79,7 +135,9 @@ Review the target and crop before delivery. If StageCut finds no usable target,
 it leaves the camera unchanged and reports a warning.
 
 For repeated renders use `"camera_auto": {"zoom": 1.6}` under `edit` or bake
-the CLI result once. A shot adapts its zoom to fit both drag endpoints. Rapid
+the CLI result once. A left drag frames its sampled path. A middle or right drag keeps the viewport
+steady for navigation. Use `--mouse-badges` only when the viewer needs the
+specific button and chord. See the [gesture contract](screenplay-contract.md#mouse-gestures). Rapid
 actions share a wider frame. Nearby shots pan directly and long gaps allow a
 return. `edit.style.camera_response_ms` controls the approach. Reduced motion
 holds a full frame. `edit.style.cursor_idle_ms` accepts 200–60000 ms and affects

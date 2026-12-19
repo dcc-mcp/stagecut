@@ -10,8 +10,10 @@ use serde::{Deserialize, Serialize};
 
 mod install;
 pub mod policy;
+mod runtime;
 
 pub use policy::UpdatePolicy;
+pub use runtime::{runtime_info, RuntimeInfo, UpdateState};
 
 const RELEASES: &str = "https://github.com/dcc-mcp/stagecut/releases";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -24,6 +26,9 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(6);
 struct Cache {
     checked_at: u64,
     latest: Option<String>,
+    // Older caches contained just the redirect tag, even for empty releases.
+    #[serde(default)]
+    verified_for: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -49,19 +54,44 @@ impl Cache {
     }
 
     fn fresh(&self) -> bool {
-        let ttl = if self.latest.is_some() { 86_400 } else { 3_600 };
+        let ttl = if self
+            .latest
+            .as_deref()
+            .is_some_and(|v| v == CURRENT || self.verified_for_host())
+        {
+            86_400
+        } else {
+            3_600
+        };
         now()
             .checked_sub(self.checked_at)
             .is_some_and(|age| age < ttl)
     }
 
-    fn write(root: &Path, latest: Option<String>) -> Result<()> {
+    fn verified_for_host(&self) -> bool {
+        install::target().is_ok_and(|(name, _)| Some(name) == self.verified_for.as_deref())
+    }
+
+    fn usable_status(&self) -> Option<Status> {
+        let check = status(self.latest.clone()?).ok()?;
+        if check.update_available && !self.verified_for_host() {
+            return None;
+        }
+        Some(check)
+    }
+
+    fn write(root: &Path, latest: Option<String>, verified: bool) -> Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(root)?;
         serde_json::to_writer(
             &mut file,
             &Self {
                 checked_at: now(),
                 latest,
+                verified_for: if verified {
+                    Some(install::target()?.0.to_owned())
+                } else {
+                    None
+                },
             },
         )?;
         file.persist(root.join(CACHE))?;
@@ -179,13 +209,13 @@ fn file_lock(path: &Path) -> Result<File> {
     Ok(lock)
 }
 
-fn refresh_cache_with(dir: &Path, latest: Option<String>) -> Result<()> {
-    if latest.is_none()
-        && Cache::load(dir).is_some_and(|cache| cache.fresh() && cache.latest.is_some())
+fn refresh_cache_with(dir: &Path, latest: Option<String>, verified: bool) -> Result<()> {
+    if !verified
+        && Cache::load(dir).is_some_and(|cache| cache.fresh() && cache.usable_status().is_some())
     {
         return Ok(());
     }
-    Cache::write(dir, latest)
+    Cache::write(dir, latest, verified)
 }
 
 fn refresh() -> Result<()> {
@@ -193,7 +223,11 @@ fn refresh() -> Result<()> {
     fs::create_dir_all(&dir)?;
     let _lock = file_lock(&dir.join("check.lock"))?;
     if !Cache::load(&dir).is_some_and(|cache| cache.fresh()) {
-        refresh_cache_with(&dir, latest_version().ok())?;
+        let latest = latest_version().ok();
+        let verified = latest.as_deref().is_some_and(|v| {
+            status(v.to_owned()).is_ok_and(|s| s.update_available && ensure_installable(v).is_ok())
+        });
+        refresh_cache_with(&dir, latest, verified)?;
     }
     Ok(())
 }
@@ -231,8 +265,7 @@ pub fn cached_status() -> Option<Status> {
             let _ = std::thread::Builder::new().spawn(move || child.wait());
         }
     }
-    let cached = cache.filter(Cache::fresh)?;
-    status(cached.latest?).ok()
+    cache.filter(Cache::fresh)?.usable_status()
 }
 
 pub fn report_notice(check: Option<&Status>, json: bool) {
@@ -270,23 +303,28 @@ pub fn report_notice(check: Option<&Status>, json: bool) {
 /// are still building (or missing entirely), which would fail at apply time.
 fn ensure_installable(version: &str) -> Result<()> {
     install::verify_release_assets(version).with_context(|| {
-        format!(
-            "Update to v{version} is unavailable for this platform. No files were changed."
-        )
+        format!("Update to v{version} is unavailable for this platform. No files were changed.")
     })
 }
 
 pub fn check() -> Result<Status> {
     let latest = latest_version()?;
     let mut result = status(latest)?;
-    if result.update_available {
-        ensure_installable(&result.latest_version)?;
-    }
+    let verification = if result.update_available {
+        ensure_installable(&result.latest_version)
+    } else {
+        Ok(())
+    };
     if let Some(dir) = cache_dir() {
         if fs::create_dir_all(&dir).is_ok() {
-            let _ = Cache::write(&dir, Some(result.latest_version.clone()));
+            let _ = Cache::write(
+                &dir,
+                Some(result.latest_version.clone()),
+                result.update_available && verification.is_ok(),
+            );
         }
     }
+    verification?;
     // Only an explicit check scans local installs. Keep normal startup independent
     // of the number of agents and preserve the runtime-only meaning of update_available.
     if result.latest_version == CURRENT {
@@ -355,7 +393,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = tempfile::tempdir().unwrap();
         policy::with_test_config_dir(cfg.path(), || {
-            Cache::write(dir.path(), Some("9000.0.0".into())).unwrap();
+            Cache::write(dir.path(), Some("9000.0.0".into()), false).unwrap();
             let mut cache = Cache::load(dir.path()).unwrap();
             assert!(cache.fresh());
             let major_status = status(cache.latest.take().unwrap()).unwrap();
@@ -422,8 +460,8 @@ mod tests {
     #[test]
     fn failed_worker_refresh_does_not_clobber_fresh_cache() {
         let dir = tempfile::tempdir().unwrap();
-        Cache::write(dir.path(), Some("0.6.0".into())).unwrap();
-        refresh_cache_with(dir.path(), None).unwrap();
+        Cache::write(dir.path(), Some("0.6.0".into()), false).unwrap();
+        refresh_cache_with(dir.path(), None, false).unwrap();
         let loaded = Cache::load(dir.path()).unwrap();
         assert_eq!(loaded.latest.as_deref(), Some("0.6.0"));
     }

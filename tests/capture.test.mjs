@@ -75,6 +75,24 @@ test("only one caller can acquire a page, including during setup and after reuse
   }
 });
 
+test("button transitions keep the source clock and modifiers are opt-in", async (t) => {
+  const { root, page } = fixture(t);
+  for (const captureModifiers of [false, true]) {
+    const take = await startCapture(page, path.join(root, String(captureModifiers)), { captureModifiers });
+    page.frame(1);
+    page.__stagecutPointer({ type:"pointerdown", x:10, y:10, button:1, modifiers:["alt", "untrusted"] });
+    page.__stagecutPointer({ type:"pointermove", x:40, y:12, button:-1 });
+    page.__stagecutPointer({ type:"pointerup", x:40, y:12, button:1 });
+    page.__stagecutPointer({ type:"pointercancel", x:0, y:0 });
+    const { manifestPath } = await take.stop();
+    const { events } = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    assert.deepEqual(events.map(e => e.type), ["pointerdown","pointermove","pointerup","pointercancel"]);
+    assert.equal(events[0].button,1);
+    assert.deepEqual(events[0].modifiers,captureModifiers ? ["alt"] : undefined);
+    assert.ok(events[0].epochSeconds <= events[2].epochSeconds);
+  }
+});
+
 test("failed setup releases the page without exposing the binding twice", async (t) => {
   const { root, page } = fixture(t);
   const evaluate = page.evaluate;
