@@ -8,6 +8,9 @@
 
 mod window;
 
+use crate::gestures::{Gestures, Thresholds};
+use crate::screenplay::{Button, Point, PointerModifier};
+
 use std::ffi::c_void;
 use std::mem::size_of;
 
@@ -589,6 +592,8 @@ impl KeySampler {
 #[derive(Default)]
 struct TutorialKeys {
     held: [Option<u64>; TUTORIAL_KEYS.len()],
+    modifiers: [Vec<&'static str>; TUTORIAL_KEYS.len()],
+    current_modifiers: Vec<&'static str>,
     suspended: bool,
     ignore_until_up: [bool; TUTORIAL_KEYS.len()],
     events: Vec<serde_json::Value>,
@@ -600,6 +605,8 @@ impl TutorialKeys {
         let sample = if owner.focused() {
             let down = |code| unsafe { GetAsyncKeyState(code) < 0 };
             let ctrl = down(0x11);
+            self.current_modifiers = [(ctrl, "CTRL"), (down(0x12), "ALT"), (down(0x10), "SHIFT")]
+                .into_iter().filter_map(|(pressed, name)| pressed.then_some(name)).collect();
             let state = TUTORIAL_KEYS.map(|(code, _)| (code != 0x46 || ctrl) && down(code));
             owner.focused().then_some(state)
         } else {
@@ -631,13 +638,16 @@ impl TutorialKeys {
     fn update(&mut self, state: [bool; TUTORIAL_KEYS.len()], at: u64) {
         for (i, pressed) in state.into_iter().enumerate() {
             if pressed {
-                self.held[i].get_or_insert(at);
+                if self.held[i].is_none() {
+                    self.held[i] = Some(at);
+                    self.modifiers[i].clone_from(&self.current_modifiers);
+                }
             } else if let Some(start) = self.held[i].take() {
                 if start >= at {
                     continue;
                 }
                 let key = TUTORIAL_KEYS[i].1;
-                let modifiers = if key == "F" { vec!["CTRL"] } else { vec![] };
+                let modifiers = std::mem::take(&mut self.modifiers[i]);
                 self.events.push(serde_json::json!({
                     "type":"shortcut","source_ms":start,"duration_ms":(at-start).max(1),
                     "key":key,"modifiers":modifiers
@@ -662,9 +672,7 @@ impl TutorialKeys {
     }
 }
 
-/// Poll pointer position and primary/secondary mouse buttons independently from
-/// the capture and encoder cadence, emitting StageCut `move`, `click`,
-/// `double_click`, and `drag` events in encoded window pixels.
+/// Poll only the selected foreground client, independently of encoding.
 pub(super) struct PointerSampler {
     stop: std::sync::mpsc::Sender<()>,
     worker: std::thread::JoinHandle<Result<PointerTracker>>,
@@ -676,6 +684,7 @@ impl PointerSampler {
         start: std::time::Instant,
         enc_w: u32,
         enc_h: u32,
+        show_keys: bool,
     ) -> Self {
         let (stop, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -683,6 +692,8 @@ impl PointerSampler {
             // The first sample may already have a button held from before capture.
             let mut tracker = PointerTracker {
                 suspended: true,
+                show_keys,
+                thresholds: system_thresholds(),
                 ..PointerTracker::default()
             };
             loop {
@@ -706,51 +717,44 @@ impl PointerSampler {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+const MOUSE_KEYS: [(i32,Button);5] = [
+    (0x01, Button::Left), (0x02, Button::Right), (0x04, Button::Middle),
+    (0x05, Button::Back), (0x06, Button::Forward),
+];
+
+fn system_thresholds() -> Thresholds {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXDOUBLECLK, SM_CYDOUBLECLK, SM_CXDRAG, SM_CYDRAG,
+    };
+    let metric = |index| unsafe { GetSystemMetrics(index).max(1) as f64 };
+    Thresholds {
+        drag: [metric(SM_CXDRAG),metric(SM_CYDRAG)],
+        double_distance: [metric(SM_CXDOUBLECLK) / 2.,metric(SM_CYDOUBLECLK) / 2.],
+        double_ms: unsafe { GetDoubleClickTime() }.into(),
+    }
+}
+
+#[derive(Default)]
 struct PointerSample {
     x: f64,
     y: f64,
-    left: bool,
-    right: bool,
+    buttons: [bool;5],
     inside: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ActivePress {
-    button: &'static str,
-    start_ms: u64,
-    start_x: f64,
-    start_y: f64,
-    crossed_drag_threshold: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct LastClick {
-    event_idx: usize,
-    button: &'static str,
-    at_ms: u64,
-    x: f64,
-    y: f64,
+    modifiers: Vec<PointerModifier>,
 }
 
 #[derive(Default)]
 struct PointerTracker {
     suspended: bool,
-    ignore_left_until_up: bool,
-    ignore_right_until_up: bool,
-    active_press: Option<ActivePress>,
-    last_move: Option<(u64, f64, f64)>,
-    last_click: Option<LastClick>,
-    events: Vec<serde_json::Value>,
+    show_keys: bool,
+    thresholds: Thresholds,
+    previous: [bool;5],
+    last_move: Option<(u64, Point)>,
+    gestures: Gestures,
 }
 
 impl PointerTracker {
-    const MOVE_MIN_DIST_PX: f64 = 6.0;
-    const MOVE_MIN_INTERVAL_MS: u64 = 28;
-    const DRAG_THRESHOLD_PX: f64 = 12.0;
-    const DOUBLE_CLICK_MAX_MS: u64 = 350;
-    const DOUBLE_CLICK_MAX_DIST_PX: f64 = 12.0;
-
     fn sample(&mut self, owner: WindowOwner, enc_w: u32, enc_h: u32, at: u64) {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
         if !owner.focused() {
@@ -766,8 +770,15 @@ impl PointerTracker {
             self.observe(None, at);
             return;
         }
-        let left = unsafe { GetAsyncKeyState(0x01) < 0 };
-        let right = unsafe { GetAsyncKeyState(0x02) < 0 };
+        let down = |vk| unsafe { GetAsyncKeyState(vk) < 0 };
+        let buttons = MOUSE_KEYS.map(|(vk, _)| down(vk));
+        let mut modifiers = Vec::new();
+        if self.show_keys {
+            for (vk, key) in [(0x11, PointerModifier::Ctrl), (0x12, PointerModifier::Alt),
+                (0x10, PointerModifier::Shift)] {
+                if down(vk) { modifiers.push(key); }
+            }
+        }
         if !owner.focused() {
             self.observe(None, at);
             return;
@@ -780,159 +791,52 @@ impl PointerTracker {
         let scale_y = enc_h as f64 / client_h as f64;
         let x = (raw_x * scale_x).clamp(0.0, enc_w.saturating_sub(1) as f64).round();
         let y = (raw_y * scale_y).clamp(0.0, enc_h.saturating_sub(1) as f64).round();
-        self.observe(Some(PointerSample { x, y, left, right, inside }), at);
-    }
-
-    fn emit_move(&mut self, at: u64, x: f64, y: f64) {
-        self.events.push(serde_json::json!({
-            "type": "move",
-            "source_ms": at,
-            "position": { "x": x, "y": y }
-        }));
-        self.last_move = Some((at, x, y));
+        self.gestures.limits = self.thresholds.scaled(scale_x, scale_y);
+        self.observe(Some(PointerSample { x, y, buttons, inside, modifiers }), at);
     }
 
     fn observe(&mut self, sample: Option<PointerSample>, at: u64) {
-        let Some(mut s) = sample else {
-            if !self.suspended {
-                self.active_press = None;
-                self.last_click = None;
-                self.last_move = None;
-                self.suspended = true;
-            }
+        let Some(s) = sample else {
+            self.gestures.cancel();
+            self.last_move = None;
+            self.suspended = true;
             return;
         };
-        // A button already held when focus returns may have originated in another window.
+        let pos = Point { x:s.x, y:s.y };
+        // Only accept an observed rising edge inside the selected client.
+        // Pre-held buttons remain ignored independently until their own release.
         if self.suspended {
-            self.ignore_left_until_up = s.left;
-            self.ignore_right_until_up = s.right;
+            self.previous = s.buttons;
             self.suspended = false;
         }
-        // Keep tracking a drag that started inside, but never synthesize a
-        // press when an external drag enters the client.
-        if !s.inside {
-            let active = self.active_press.map(|p| p.button);
-            self.ignore_left_until_up |= s.left && active != Some("left");
-            self.ignore_right_until_up |= s.right && active != Some("right");
-            if s.left || s.right {
-                self.last_click = None;
+        let time = at as i64;
+        let held = self.gestures.is_down();
+        if held {
+            self.gestures.move_to(time, pos);
+            self.last_move = Some((at,pos));
+        }
+        for (i, (_, button)) in MOUSE_KEYS.iter().copied().enumerate() {
+            if self.previous[i] == s.buttons[i] { continue; }
+            if !s.buttons[i] {
+                self.gestures.up(time, pos, button, s.inside);
+            } else if s.inside {
+                self.gestures.down(time, pos, button, s.modifiers.clone());
+                self.last_move = Some((at,pos));
             }
         }
-        self.ignore_left_until_up &= s.left;
-        self.ignore_right_until_up &= s.right;
-        s.left &= !self.ignore_left_until_up;
-        s.right &= !self.ignore_right_until_up;
-
-        // Emit move waypoints when inside the client area and not mid-press
-        // (held-drag trajectories are represented cleanly by the press-origin move
-        // paired with the release-time `drag` event for `CursorTrack::build`).
-        if s.inside && self.active_press.is_none() && !s.left && !s.right {
-            let should_emit_move = match self.last_move {
-                None => true,
-                Some((prev_ms, prev_x, prev_y)) => {
-                    let dist = (s.x - prev_x).hypot(s.y - prev_y);
-                    dist >= Self::MOVE_MIN_DIST_PX
-                        && at.saturating_sub(prev_ms) >= Self::MOVE_MIN_INTERVAL_MS
-                }
-            };
-            if should_emit_move {
-                self.emit_move(at, s.x, s.y);
-            }
-        }
-
-        // Update active press threshold state and handle release.
-        if let Some(mut press) = self.active_press {
-            let dist = (s.x - press.start_x).hypot(s.y - press.start_y);
-            if dist >= Self::DRAG_THRESHOLD_PX {
-                press.crossed_drag_threshold = true;
-            }
-            let still_down = match press.button {
-                "left" => s.left,
-                "right" => s.right,
-                _ => false,
-            };
-            if still_down {
-                self.active_press = Some(press);
-            } else {
-                self.active_press = None;
-                if press.crossed_drag_threshold {
-                    // Emit `drag` at release time `at` so `CursorTrack::build` marks
-                    // the preceding press-origin `move` at `press.start_ms` as the drag
-                    // start and places `to` at `at`, preserving the full held-drag trail.
-                    self.events.push(serde_json::json!({
-                        "type": "drag",
-                        "source_ms": at,
-                        "from": { "x": press.start_x, "y": press.start_y },
-                        "to": { "x": s.x, "y": s.y },
-                        "button": press.button
-                    }));
-                    self.last_move = Some((at, s.x, s.y));
-                    self.last_click = None;
-                } else if !s.inside {
-                    self.last_click = None;
-                } else if let Some(prev) = self.last_click {
-                    let close_in_time =
-                        press.start_ms.saturating_sub(prev.at_ms) <= Self::DOUBLE_CLICK_MAX_MS;
-                    let close_in_space = (press.start_x - prev.x).hypot(press.start_y - prev.y)
-                        <= Self::DOUBLE_CLICK_MAX_DIST_PX;
-                    if prev.button == press.button && close_in_time && close_in_space {
-                        if let Some(ev) = self.events.get_mut(prev.event_idx) {
-                            ev["type"] = serde_json::json!("double_click");
-                        }
-                        self.last_click = None;
-                    } else {
-                        self.push_click(press);
-                    }
-                } else {
-                    self.push_click(press);
-                }
-            }
-        }
-
-        // Start a new press only when inside the client area.
-        if s.inside && self.active_press.is_none() {
-            let pressed_button = if s.left {
-                Some("left")
-            } else if s.right {
-                Some("right")
-            } else {
-                None
-            };
-            if let Some(button) = pressed_button {
-                self.emit_move(at, s.x, s.y);
-                self.active_press = Some(ActivePress {
-                    button,
-                    start_ms: at,
-                    start_x: s.x,
-                    start_y: s.y,
-                    crossed_drag_threshold: false,
-                });
-            }
+        self.previous = s.buttons;
+        if !s.inside || held || s.buttons.contains(&true) { return; }
+        if self.last_move.is_none_or(|(prev,p)| {
+            let d = (pos.x-p.x).hypot(pos.y-p.y);
+            d >= 1. && (at.saturating_sub(prev) >= 24 || d >= 6.)
+        }) {
+            self.gestures.move_to(time, pos);
+            self.last_move = Some((at,pos));
         }
     }
 
-    fn push_click(&mut self, press: ActivePress) {
-        let idx = self.events.len();
-        self.events.push(serde_json::json!({
-            "type": "click",
-            "source_ms": press.start_ms,
-            "position": { "x": press.start_x, "y": press.start_y },
-            "button": press.button
-        }));
-        self.last_click = Some(LastClick {
-            event_idx: idx,
-            button: press.button,
-            at_ms: press.start_ms,
-            x: press.start_x,
-            y: press.start_y,
-        });
-    }
-
-    pub(super) fn finish(mut self, end: u64) -> Vec<serde_json::Value> {
-        self.events
-            .retain(|e| e["source_ms"].as_u64().map(|t| t < end).unwrap_or(false));
-        self.events.sort_by_key(|e| e["source_ms"].as_u64());
-        self.events
+    pub(super) fn finish(self, end: u64) -> Vec<serde_json::Value> {
+        self.gestures.finish(end as i64)
     }
 }
 
@@ -983,9 +887,36 @@ fn background_intervals_do_not_import_other_windows_keys() {
 }
 
 #[test]
+fn middle_drag_keeps_sampled_reversal_and_button_modifiers() {
+    let mut tracker = PointerTracker::default();
+    for (at, x, down) in [(100,30.,true),(160,120.,true),(240,30.,true),(300,30.,false)] {
+        tracker.observe(Some(PointerSample { x, y:20., buttons:[false,false,down,false,false],
+            inside:true,modifiers:vec![PointerModifier::Alt] }),at);
+    }
+    let events = tracker.finish(500);
+    let drag = events.iter().find(|e|e["type"]=="drag").unwrap();
+    assert_eq!(drag["button"],"middle");
+    assert_eq!(drag["modifiers"][0],"alt");
+    assert_eq!(drag["press_ms"],100);
+    assert!(events.iter().any(|e| e["source_ms"]==160 && e["position"]["x"]==120.));
+}
+
+#[test]
+fn keys_keep_the_modifiers_from_press_even_if_released_first() {
+    let mut keys=TutorialKeys { current_modifiers:vec!["CTRL","SHIFT"],..Default::default() };
+    let mut state=[false;TUTORIAL_KEYS.len()];
+    state[0]=true;
+    keys.update(state,100);
+    keys.current_modifiers.clear();
+    keys.update(state,210);
+    let events=keys.finish(300);
+    assert_eq!(events[0]["modifiers"],serde_json::json!(["CTRL","SHIFT"]));
+}
+
+#[test]
 fn preheld_buttons_and_outside_releases_do_not_generate_clicks() {
     let mut tracker = PointerTracker { suspended: true, ..PointerTracker::default() };
-    let sample = |right, inside| Some(PointerSample { x: 0., y: 20., left: false, right, inside });
+    let sample = |right, inside| Some(PointerSample { x: 0., y: 20., buttons: [false,right,false,false,false], inside, ..Default::default() });
     tracker.observe(sample(true, true), 0);
     tracker.observe(sample(false, true), 40);
     tracker.observe(sample(true, true), 100);
@@ -1002,7 +933,7 @@ fn preheld_buttons_and_outside_releases_do_not_generate_clicks() {
 #[test]
 fn focus_and_external_presses_break_click_sequences() {
     let mut tracker = PointerTracker::default();
-    let sample = |left, inside| Some(PointerSample { x: 10., y: 20., left, right: false, inside });
+    let sample = |left, inside| Some(PointerSample { x: 10., y: 20., buttons: [left,false,false,false,false], inside, ..Default::default() });
     tracker.observe(sample(true, true), 10);
     tracker.observe(sample(false, true), 20);
     tracker.observe(None, 30);
@@ -1022,10 +953,10 @@ fn focus_and_external_presses_break_click_sequences() {
 #[test]
 fn pointer_tracker_emits_moves_and_left_click() {
     let mut tracker = PointerTracker::default();
-    tracker.observe(Some(PointerSample { x: 100.0, y: 120.0, left: false, right: false, inside: true }), 10);
-    tracker.observe(Some(PointerSample { x: 180.0, y: 200.0, left: false, right: false, inside: true }), 60);
-    tracker.observe(Some(PointerSample { x: 180.0, y: 200.0, left: true, right: false, inside: true }), 100);
-    tracker.observe(Some(PointerSample { x: 182.0, y: 201.0, left: false, right: false, inside: true }), 140);
+    tracker.observe(Some(PointerSample { x: 100.0, y: 120.0, buttons: [false,false,false,false,false], inside: true, ..Default::default() }), 10);
+    tracker.observe(Some(PointerSample { x: 180.0, y: 200.0, buttons: [false,false,false,false,false], inside: true, ..Default::default() }), 60);
+    tracker.observe(Some(PointerSample { x: 180.0, y: 200.0, buttons: [true,false,false,false,false], inside: true, ..Default::default() }), 100);
+    tracker.observe(Some(PointerSample { x: 182.0, y: 201.0, buttons: [false,false,false,false,false], inside: true, ..Default::default() }), 140);
     let events = tracker.finish(500);
     let clicks: Vec<_> = events.iter().filter(|e| e["type"] == "click").collect();
     assert_eq!(clicks.len(), 1);
@@ -1039,10 +970,10 @@ fn pointer_tracker_emits_moves_and_left_click() {
 #[test]
 fn pointer_tracker_upgrades_rapid_nearby_clicks_to_double_click() {
     let mut tracker = PointerTracker::default();
-    tracker.observe(Some(PointerSample { x: 300.0, y: 240.0, left: true, right: false, inside: true }), 100);
-    tracker.observe(Some(PointerSample { x: 300.0, y: 240.0, left: false, right: false, inside: true }), 140);
-    tracker.observe(Some(PointerSample { x: 302.0, y: 241.0, left: true, right: false, inside: true }), 250);
-    tracker.observe(Some(PointerSample { x: 302.0, y: 241.0, left: false, right: false, inside: true }), 290);
+    tracker.observe(Some(PointerSample { x: 300.0, y: 240.0, buttons: [true,false,false,false,false], inside: true, ..Default::default() }), 100);
+    tracker.observe(Some(PointerSample { x: 300.0, y: 240.0, buttons: [false,false,false,false,false], inside: true, ..Default::default() }), 140);
+    tracker.observe(Some(PointerSample { x: 302.0, y: 241.0, buttons: [true,false,false,false,false], inside: true, ..Default::default() }), 250);
+    tracker.observe(Some(PointerSample { x: 302.0, y: 241.0, buttons: [false,false,false,false,false], inside: true, ..Default::default() }), 290);
     let events = tracker.finish(500);
     let dclicks: Vec<_> = events.iter().filter(|e| e["type"] == "double_click").collect();
     let clicks: Vec<_> = events.iter().filter(|e| e["type"] == "click").collect();
@@ -1054,10 +985,10 @@ fn pointer_tracker_upgrades_rapid_nearby_clicks_to_double_click() {
 #[test]
 fn pointer_tracker_emits_drag_at_release_time_and_keeps_return_to_origin_as_drag() {
     let mut tracker = PointerTracker::default();
-    tracker.observe(Some(PointerSample { x: 50.0, y: 60.0, left: true, right: false, inside: true }), 100);
-    tracker.observe(Some(PointerSample { x: 150.0, y: 60.0, left: true, right: false, inside: true }), 150);
+    tracker.observe(Some(PointerSample { x: 50.0, y: 60.0, buttons: [true,false,false,false,false], inside: true, ..Default::default() }), 100);
+    tracker.observe(Some(PointerSample { x: 150.0, y: 60.0, buttons: [true,false,false,false,false], inside: true, ..Default::default() }), 150);
     // Returning to start position before releasing still counts as a drag, not a click.
-    tracker.observe(Some(PointerSample { x: 50.0, y: 60.0, left: false, right: false, inside: true }), 200);
+    tracker.observe(Some(PointerSample { x: 50.0, y: 60.0, buttons: [false,false,false,false,false], inside: true, ..Default::default() }), 200);
     let events = tracker.finish(500);
     let drags: Vec<_> = events.iter().filter(|e| e["type"] == "drag").collect();
     let clicks: Vec<_> = events.iter().filter(|e| e["type"] == "click").collect();
@@ -1075,14 +1006,14 @@ fn pointer_tracker_emits_drag_at_release_time_and_keeps_return_to_origin_as_drag
 #[test]
 fn pointer_tracker_ignores_foreign_focus_and_clears_preheld_buttons_outside_client() {
     let mut tracker = PointerTracker::default();
-    tracker.observe(Some(PointerSample { x: 40.0, y: 40.0, left: true, right: false, inside: true }), 10);
+    tracker.observe(Some(PointerSample { x: 40.0, y: 40.0, buttons: [true,false,false,false,false], inside: true, ..Default::default() }), 10);
     tracker.observe(None, 50);
     // Focus returns while button is still held outside client area, then released outside.
-    tracker.observe(Some(PointerSample { x: 0.0, y: 0.0, left: true, right: false, inside: false }), 100);
-    tracker.observe(Some(PointerSample { x: 0.0, y: 0.0, left: false, right: false, inside: false }), 130);
+    tracker.observe(Some(PointerSample { x: 0.0, y: 0.0, buttons: [true,false,false,false,false], inside: false, ..Default::default() }), 100);
+    tracker.observe(Some(PointerSample { x: 0.0, y: 0.0, buttons: [false,false,false,false,false], inside: false, ..Default::default() }), 130);
     // First fresh click inside client area must be recorded immediately.
-    tracker.observe(Some(PointerSample { x: 80.0, y: 90.0, left: true, right: false, inside: true }), 180);
-    tracker.observe(Some(PointerSample { x: 80.0, y: 90.0, left: false, right: false, inside: true }), 210);
+    tracker.observe(Some(PointerSample { x: 80.0, y: 90.0, buttons: [true,false,false,false,false], inside: true, ..Default::default() }), 180);
+    tracker.observe(Some(PointerSample { x: 80.0, y: 90.0, buttons: [false,false,false,false,false], inside: true, ..Default::default() }), 210);
     let events = tracker.finish(300);
     let clicks: Vec<_> = events.iter().filter(|e| e["type"] == "click").collect();
     assert_eq!(clicks.len(), 1);

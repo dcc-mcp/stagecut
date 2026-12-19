@@ -417,6 +417,30 @@ fn caption_auto_moves_to_top_when_spotlight_covers_bottom() {
 }
 
 #[test]
+fn caption_placement_is_stable_across_short_focus_cues_and_unlit_clicks() {
+    for spotlight in [true, false] {
+        let mut data = script();
+        data["render"] = json!({"width":640,"height":360});
+        data["edit"]["captions"] = json!([{"start_ms":0,"end_ms":1000,"text":"Keep the button visible"}]);
+        if spotlight {
+            data["edit"]["spotlights"] = json!([{"start_ms":400,"end_ms":600,
+                "rect":{"x":120,"y":145,"width":80,"height":32}}]);
+        } else {
+            data["recording"]["events"] = json!([{"type":"click","source_ms":500,"position":{"x":160,"y":162}}]);
+        }
+        let s = story(data);
+        let src = RgbaImage::from_pixel(320,180,Rgba([22,26,36,255]));
+        let compositor = Compositor::new(&s);
+        for ms in [750., 250., 500.] {
+            let frame = compositor.compose_frame(&s, &src, ms);
+            let bright = image::imageops::crop_imm(&frame,220,6,200,44).to_image()
+                .pixels().filter(|p| p[0] > 180).count();
+            assert!(bright > 150, "caption moved at {ms} ms (spotlight={spotlight})");
+        }
+    }
+}
+
+#[test]
 fn caption_theme_auto_adapts_contrast_for_dark_and_light_frames() {
     let mut data = script();
     data["render"] = json!({"width": 640, "height": 360});

@@ -99,7 +99,7 @@ pub(super) fn marker(
 
 pub(super) fn badge_end(ev: &MappedInputEvent) -> f64 {
     ev.release_ms
-        .map_or(ev.start_ms + INPUT_BADGE_DURATION_MS, |end| end + 320.0)
+        .map_or(ev.second_at_ms.unwrap_or(ev.start_ms) + INPUT_BADGE_DURATION_MS, |end| end + 320.0)
 }
 
 pub(super) fn keycaps(img: &mut RgbaImage, story: &CompiledStory, now: f64, y: f32, scale: f32) {
@@ -111,19 +111,29 @@ pub(super) fn keycaps(img: &mut RgbaImage, story: &CompiledStory, now: f64, y: f
             continue;
         }
         let remaining = ((end - now) / 160.0).min(1.0);
-        let down = ev.release_ms.unwrap_or(start + 160.0);
+        let down = match ev.second_at_ms {
+            Some(second) if now < second => start + ((second-start)*0.4).min(110.),
+            Some(second) => second + 140.,
+            None => ev.release_ms.unwrap_or(start + 160.0),
+        };
         let press = if story.reduced_motion {
             0.0
         } else {
-            ((down + 100.0 - now) / 100.0).clamp(0.0, 1.0)
+            let fade = ev.second_at_ms.map_or(100.,|second| ((second-start)*0.4).clamp(1.,100.));
+            ((down + fade - now) / fade).clamp(0.0, 1.0)
         };
         for key in ev.keys.iter().rev() {
-            if !keys.iter().any(|k| k.0 == key) && keys.len() < 8 {
+            if let Some(old) = keys.iter_mut().find(|k| k.0 == key) {
+                old.1 = old.1.max(remaining);
+                old.2 = old.2.max(press);
+            } else if keys.len() < 8 {
                 keys.push((key, remaining, press));
             }
         }
     }
     keys.reverse();
+    // Keep shared modifiers in front when an overlapping key is added.
+    keys.sort_by_key(|(key,_,_)| !matches!(*key, "Ctrl" | "Shift" | "Alt" | "Super" | "⌃" | "⇧" | "⌥" | "⌘"));
     let font_size = 19.0 * scale;
     let width = |key: &str| (measure_text_width(key, font_size) + 22.0 * scale).max(38.0 * scale);
     let gap = 6.0 * scale;

@@ -64,7 +64,7 @@ pub struct Report {
     bundled_skills: Option<PathBuf>,
 }
 
-fn target() -> Result<(&'static str, &'static str)> {
+pub(super) fn target() -> Result<(&'static str, &'static str)> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => Ok(("windows-x86_64", "zip")),
         ("linux", "x86_64") => Ok(("linux-x86_64", "tar.gz")),
@@ -102,11 +102,9 @@ fn fetch_sums(agent: &ureq::Agent, version: &str) -> Result<String> {
 }
 
 /// Confirm a checksum manifest lists exactly one archive entry for the current
-/// platform. Unsupported platforms have no platform-specific asset and pass.
+/// platform.
 fn verify_sums_for_platform(manifest: &str, version: &str) -> Result<()> {
-    let Ok((platform, ext)) = target() else {
-        return Ok(());
-    };
+    let (platform, ext) = target()?;
     let asset = format!("stagecut-{version}-{platform}.{ext}");
     checksum(manifest, &asset).map(|_| ())
 }
@@ -116,9 +114,7 @@ fn verify_sums_for_platform(manifest: &str, version: &str) -> Result<()> {
 /// omits the current platform) produces a descriptive error rather than a bare
 /// `http status: 404` at apply time.
 pub(super) fn verify_release_assets(version: &str) -> Result<()> {
-    if target().is_err() {
-        return Ok(());
-    }
+    target()?;
     let agent = client(Duration::from_secs(10), 4);
     let sums = fetch_sums(&agent, version)?;
     verify_sums_for_platform(&sums, version)

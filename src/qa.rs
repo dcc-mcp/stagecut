@@ -84,6 +84,21 @@ pub fn lint_screenplay(
         }
     }
 
+    // Catch hand-authored tracks too. Leave deliberate edits intact.
+    let mut lights: Vec<_> = story.spotlights.iter().collect();
+    lights.sort_by_key(|light| light.start_ms);
+    let limit = crate::auto_camera::default_spotlight_limit(dur.ceil() as i64);
+    let crowded = lights.windows(2).find(|pair| pair[1].start_ms - pair[0].end_ms < 1500);
+    if let Some(light) = crowded.map(|pair| pair[1]).or_else(|| lights.get(limit).copied()) {
+        issues.push(LintIssue {
+            code: "frequent_spotlights",
+            severity: LintSeverity::Warning,
+            at_ms: light.start_ms,
+            message: "Frequent spotlights interrupt the view of the workspace".into(),
+            fix: "Review with the camera alone. Keep both the trigger and result readable and remove redundant dimming.".into(),
+        });
+    }
+
     // 2. Caption reading speed & overlap checks
     for cap in &story.captions {
         let span_s = ((cap.end_ms - cap.start_ms) as f64 / 1000.0).max(0.1);
@@ -151,7 +166,15 @@ pub fn lint_screenplay(
         let mut activity: Vec<_> = screenplay.edit.activity_intervals().into_iter()
             .map(|(a, b)| (a as f64, b as f64))
             .collect();
-        activity.extend(story.pointer_events.iter().map(|e| (e.at_ms(), e.at_ms())));
+        activity.extend(story.pointer_events.iter().map(|e| {
+            use crate::model::MappedPointerEvent::*;
+            match e {
+                Hold { at_ms, release_ms, .. } => (*at_ms,*release_ms),
+                Drag { at_ms, press_ms, .. } => (press_ms.unwrap_or(*at_ms),*at_ms),
+                DoubleClick { at_ms, second_at_ms, .. } => (*at_ms,*second_at_ms),
+                _ => (e.at_ms(), e.at_ms()),
+            }
+        }));
         activity.extend(story.input_events.iter().map(|e| (e.start_ms, e.release_ms.unwrap_or(e.start_ms))));
         if !story.reduced_motion {
             activity.extend(story.camera.iter().map(|k| (k.at_ms as f64, k.at_ms as f64)));

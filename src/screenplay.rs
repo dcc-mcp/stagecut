@@ -105,6 +105,15 @@ impl Default for Button {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PointerModifier {
+    Ctrl,
+    Alt,
+    Shift,
+    Meta,
+}
+
 /// A point in full recording pixels, before zoom or output resizing.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -145,6 +154,8 @@ pub enum Event {
         position: Point,
         #[serde(default = "default_button")]
         button: Button,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<PointerModifier>,
     },
     DoubleClick {
         #[schemars(range(min = 0))]
@@ -152,11 +163,39 @@ pub enum Event {
         position: Point,
         #[serde(default = "default_button")]
         button: Button,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<PointerModifier>,
+        /// Measured gap between presses. Older projects use the animation default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 1))]
+        interval_ms: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        second_position: Option<Point>,
+    },
+    /// Stationary long press timed from button down.
+    Hold {
+        #[schemars(range(min = 0))]
+        source_ms: i64,
+        #[schemars(range(min = 1))]
+        duration_ms: u32,
+        position: Point,
+        #[serde(default = "default_button")]
+        button: Button,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<PointerModifier>,
     },
     Scroll {
         #[schemars(range(min = 0))]
         source_ms: i64,
         position: Point,
+        /// Signed line steps, positive right and down. Legacy positions omit both axes.
+        #[serde(default)]
+        delta_x: i32,
+        #[serde(default)]
+        delta_y: i32,
+        /// Native dispatch times relative to the first wheel detent.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        step_offsets_ms: Vec<u32>,
     },
     Drag {
         #[schemars(range(min = 0))]
@@ -165,6 +204,12 @@ pub enum Event {
         to: Point,
         #[serde(default = "default_button")]
         button: Button,
+        /// Source-time button down. Intermediate moves retain the measured path.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 0))]
+        press_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<PointerModifier>,
     },
     Shortcut {
         #[schemars(range(min = 0))]
@@ -198,10 +243,10 @@ impl Event {
                     press = Some((*source_ms, *position));
                     None
                 }
-                Self::Drag { from, .. } => press
-                    .take()
-                    .filter(|(_, pos)| pos == from)
-                    .map(|(at, _)| at),
+                Self::Drag { from, press_ms, .. } => {
+                    let preceding = press.take().filter(|(_, pos)| pos == from);
+                    press_ms.or_else(|| preceding.map(|(at, _)| at))
+                }
                 _ => {
                     press = None;
                     None
@@ -216,6 +261,7 @@ impl Event {
             Event::Move { source_ms, .. }
             | Event::Click { source_ms, .. }
             | Event::DoubleClick { source_ms, .. }
+            | Event::Hold { source_ms, .. }
             | Event::Scroll { source_ms, .. }
             | Event::Drag { source_ms, .. }
             | Event::Shortcut { source_ms, .. }
@@ -933,6 +979,9 @@ pub struct Style {
     pub cursor_style: CursorStyle,
     #[serde(default)]
     pub shortcut_style: ShortcutStyle,
+    /// Display mouse gestures alongside shortcuts in tutorial recordings.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mouse_badges: bool,
     #[serde(default = "default_accent")]
     #[schemars(regex(pattern = "^#[0-9a-fA-F]{6}$"))]
     pub accent: String,
@@ -981,6 +1030,7 @@ impl Default for Style {
         Self {
             cursor_style: CursorStyle::default(),
             shortcut_style: ShortcutStyle::default(),
+            mouse_badges: false,
             accent: default_accent(),
             cursor_size: default_cursor_size(),
             cursor_idle_ms: None,

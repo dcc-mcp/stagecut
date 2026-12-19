@@ -19,7 +19,7 @@ relative to this directory. The commands create new files and refuse to
 overwrite an existing edit.
 
 ~~~sh
-stagecut auto-camera source.json --focus-track focus.json --zoom 1.86 --response-ms 900 --dwell-ms 650 --spotlight -o camera.json --json
+stagecut auto-camera source.json --focus-track focus.json --zoom 1.86 --response-ms 900 --dwell-ms 650 -o camera.json --json
 stagecut auto-camera camera.json --focus-track lens.json --zoom 2.2 --dwell-ms 500 --magnifier -o directed.json --json
 stagecut validate directed.json --json
 stagecut lint directed.json --json
@@ -31,8 +31,10 @@ stagecut render compare.json -o compare.mp4 --json
 stagecut audit compare.mp4 --json
 ~~~
 
-The first pass writes seven keyframes and two spotlights. The second keeps
-those moves and adds one lens. Try changing the second rectangle in
+The first pass writes seven keyframes. The second keeps those moves and adds
+one lens. The archived video uses the earlier spotlight treatment. The current
+planner leaves both areas undimmed because their padded rectangles extend
+beyond the zoomed view. Try changing the second rectangle in
 [focus.json](focus.json) to follow a different branch. Coordinates and
 milliseconds refer to the original video. Add `--dry-run` and omit `-o`
 to preview a plan.

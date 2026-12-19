@@ -1,17 +1,22 @@
 //! Plan editable recording shots in story time, before cover-frame insertion.
+mod emphasis;
 mod idle;
 mod track;
 mod visual;
+mod wheel;
 mod workflow;
+pub use wheel::{WheelDecision, WheelEffect};
 
 use crate::model::{CompiledCameraKeyframe, MappedPointerEvent};
 use crate::scaling::Crop;
 use crate::screenplay::{
-    AutoCameraConfig, Camera, Magnifier, Overlay, Point, Rect, Redaction, Spotlight,
-    SpotlightShape, DEFAULT_CAMERA_RESPONSE_MS,
+    AutoCameraConfig, Camera, Magnifier, Overlay, Point, Rect, Redaction,
+    DEFAULT_CAMERA_RESPONSE_MS,
 };
 use serde::Serialize;
 
+pub(crate) use emphasis::default_limit as default_spotlight_limit;
+pub use emphasis::SpotlightDecision;
 pub use idle::detect_idle_clips;
 pub use workflow::{direct_recording, DirectorOptions, DirectorReport};
 
@@ -19,8 +24,8 @@ pub use workflow::{direct_recording, DirectorOptions, DirectorReport};
 /// change it causes so a navigation trigger frames the panel it opens.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum FocusMode {
-    #[default]
     Pointer,
+    #[default]
     Hybrid,
 }
 
@@ -33,6 +38,43 @@ const EXTREME_EDGE: f64 = 0.06;
 /// A corner band on both axes at once (e.g. a bottom-right button).
 const CORNER_MIN: f64 = 0.18;
 const CORNER_MAX: f64 = 0.82;
+/// A change this wide or tall needs the surrounding panel for context.
+const PANEL_SPAN: f64 = 0.35;
+
+#[derive(Debug, Clone, Copy)]
+struct ResultRegion {
+    center: Point,
+    observed_ms: i64,
+}
+
+/// Require a sustained run of distinct, visible samples. A long hold, an
+/// endpoint-only drag and a burst of queued events carry no such evidence.
+#[derive(Default)]
+struct ContinuousStroke {
+    previous: Option<(f64, Point)>,
+    start: f64,
+    count: usize,
+    sustained: bool,
+}
+
+impl ContinuousStroke {
+    fn observe(&mut self, at: f64, point: Point) {
+        if let Some((last, prev)) = self.previous {
+            if at <= last || (point.x - prev.x).hypot(point.y - prev.y) < 1.0 {
+                return;
+            }
+            if at - last > 100.0 {
+                self.count = 0;
+            }
+        }
+        if self.count == 0 {
+            self.start = at;
+        }
+        self.previous = Some((at, point));
+        self.count += 1;
+        self.sustained |= self.count >= 9 && at - self.start >= 600.0;
+    }
+}
 
 /// Bounds in source pixels. A click starts with zero area, a drag spans both endpoints.
 #[derive(Debug, Clone, Copy)]
@@ -41,8 +83,10 @@ struct Target {
     end: i64,
     min: Point,
     max: Point,
-    /// Optional upper zoom bound set by hybrid causal framing.
-    zoom_cap: Option<f64>,
+    result: Option<ResultRegion>,
+    split: bool,
+    panel: bool,
+    overview: bool,
 }
 
 impl Target {
@@ -64,18 +108,16 @@ impl Target {
                 end,
                 min,
                 max,
-                zoom_cap: None,
+                overview: false,
+                result: None,
+                split: false,
+                panel: false,
             })
     }
 
     /// True for a zero-area pointer click (as opposed to a drag or highlight).
     fn is_point(&self) -> bool {
         (self.max.x - self.min.x) < 1.0 && (self.max.y - self.min.y) < 1.0
-    }
-
-    fn with_zoom_cap(mut self, cap: f64) -> Self {
-        self.zoom_cap = Some(self.zoom_cap.map_or(cap, |v| v.min(cap)));
-        self
     }
 
     fn center(&self) -> Point {
@@ -86,20 +128,23 @@ impl Target {
     }
 
     fn merge(&mut self, other: Self) {
+        // Multiple actions no longer have a single unambiguous subject.
+        self.result = None;
+        self.split |= other.split;
+        self.panel |= other.panel;
         self.end = self.end.max(other.end);
         self.min.x = self.min.x.min(other.min.x);
         self.min.y = self.min.y.min(other.min.y);
         self.max.x = self.max.x.max(other.max.x);
         self.max.y = self.max.y.max(other.max.y);
-        // A merged shot contains multiple gestures, so keep the strictest bound.
-        self.zoom_cap = match (self.zoom_cap, other.zoom_cap) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        self.overview |= other.overview;
     }
 
     /// Reserve context around the entire gesture, including both ends of a slider.
     fn pose(&self, crop: Crop, max_zoom: f64) -> Pose {
+        if self.overview {
+            return Pose::HOME;
+        }
         let w = crop.width as f64;
         let h = crop.height as f64;
         let center = self.center();
@@ -114,10 +159,22 @@ impl Target {
                 || cy_norm > 1.0 - EXTREME_EDGE)
                 || ((cx_norm < CORNER_MIN || cx_norm > CORNER_MAX)
                     && (cy_norm < CORNER_MIN || cy_norm > CORNER_MAX)));
-        let limit = max_zoom
+        let mut limit = max_zoom
             .min(0.78 * w / (self.max.x - self.min.x).max(f64::MIN_POSITIVE))
-            .min(0.78 * h / (self.max.y - self.min.y).max(f64::MIN_POSITIVE))
-            .min(self.zoom_cap.unwrap_or(f64::INFINITY));
+            .min(0.78 * h / (self.max.y - self.min.y).max(f64::MIN_POSITIVE));
+        // A rapid handoff needs space for the labels around both pointer tips.
+        // Use the padded composition even when no spotlight will be rendered.
+        if self.panel {
+            // A measured pane already includes its content. Padding it like
+            // two isolated clicks would unnecessarily force an overview.
+            limit = limit.min(1.40);
+        } else if self.split {
+            let context = self.aperture(crop);
+            limit = limit
+                .min(1.40)
+                .min(0.78 * w / context.width)
+                .min(0.78 * h / context.height);
+        }
         let zoom = if near_edge {
             limit.min(EDGE_ZOOM_CAP)
         } else {
@@ -125,10 +182,32 @@ impl Target {
         }
         .max(1.0);
         let half = 0.5 / zoom;
+        // Aim at the result, retaining the trigger and a margin on both sides.
+        // The legal crop boundary wins when the action touches an edge.
+        let aim = self.result.map_or(center, |r| r.center);
+        let axis = |goal: f64, lo: f64, hi: f64, origin: u32, size: f64| {
+            let norm = |v: f64| (v - origin as f64) / size;
+            let margin = 0.80 * half;
+            let center = norm(goal)
+                .max(norm(hi) - margin)
+                .min(norm(lo) + margin)
+                .clamp(half, 1.0 - half);
+            // Keep an adjacent panel title or border intact when only a
+            // narrow strip of the workspace would otherwise be cropped.
+            if self.panel && (center - half).min(1. - half - center) <= 0.025 {
+                if center < 0.5 {
+                    half
+                } else {
+                    1. - half
+                }
+            } else {
+                center
+            }
+        };
         Pose {
             center: [
-                ((center.x - crop.x as f64) / w).clamp(half, 1.0 - half),
-                ((center.y - crop.y as f64) / h).clamp(half, 1.0 - half),
+                axis(aim.x, self.min.x, self.max.x, crop.x, w),
+                axis(aim.y, self.min.y, self.max.y, crop.y, h),
             ],
             zoom,
         }
@@ -151,6 +230,72 @@ impl Target {
             width: right - x,
             height: bottom - y,
         }
+    }
+
+    /// Anchor to the previous hold to prevent incremental drift. Switching
+    /// tabs in one pane should not cause a small zoom on every layout change.
+    fn stabilize(
+        &self,
+        proposed: Pose,
+        previous: &Self,
+        last: &CompiledCameraKeyframe,
+        crop: Crop,
+    ) -> Pose {
+        let same_panel = self.panel
+            && previous.panel
+            && self.result.zip(previous.result).is_some_and(|(a, b)| {
+                (a.center.x - b.center.x).abs() < 0.10 * crop.width as f64
+                    && (a.center.y - b.center.y).abs() < 0.10 * crop.height as f64
+            });
+        if last.zoom != proposed.zoom && !(same_panel && last.zoom < proposed.zoom) {
+            return proposed;
+        }
+
+        let fits = |min: f64, max: f64, origin: u32, size: u32, center: f64| {
+            let half = 0.5 / last.zoom;
+            let margin = (if same_panel { 0.04 } else { 0.20 }) / last.zoom;
+            let lo = center - half;
+            let hi = center + half;
+            // At a pinned crop edge there is no more context to reveal.
+            let left = if same_panel && lo <= 1e-9 {
+                0.
+            } else {
+                lo + margin
+            };
+            let right = if same_panel && hi >= 1. - 1e-9 {
+                1.
+            } else {
+                hi - margin
+            };
+            min >= origin as f64 + left * size as f64 && max <= origin as f64 + right * size as f64
+        };
+        if fits(
+            self.min.x,
+            self.max.x,
+            crop.x,
+            crop.width,
+            last.center_norm[0],
+        ) && fits(
+            self.min.y,
+            self.max.y,
+            crop.y,
+            crop.height,
+            last.center_norm[1],
+        ) {
+            Pose {
+                center: last.center_norm,
+                zoom: last.zoom,
+            }
+        } else {
+            proposed
+        }
+    }
+
+    fn separated_from(&self, other: &Self, crop: Crop) -> bool {
+        let a = self.center();
+        let b = other.center();
+        (a.x - b.x).abs() > crop.width as f64 * 0.25
+            || (a.y - b.y).abs() > crop.height as f64 * 0.25
     }
 }
 
@@ -187,6 +332,25 @@ pub struct Shot {
     pub center: Point,
     pub target: Point,
     pub focus: Rect,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_ms: Option<i64>,
+    pub framing: Framing,
+    pub spotlight: SpotlightDecision,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spotlight_window_ms: Option<[i64; 2]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Framing {
+    Action,
+    LocalResult,
+    Panel,
+    SplitView,
+    Overview,
+    Track,
+    Highlight,
+    VisualChange,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -209,8 +373,7 @@ pub(crate) struct CameraPlan {
 }
 
 impl CameraPlan {
-    // Split a short pan halfway between holds. Both effects use half-open
-    // intervals so the two apertures never stack on the same frame.
+    // Adjacent magnifiers share a half-open boundary during a short pan.
     fn effect_windows(&self, duration: i64) -> impl Iterator<Item = (&Shot, i64, i64)> {
         let mut previous_end = 0;
         self.shots.iter().enumerate().filter_map(move |(i, shot)| {
@@ -231,24 +394,10 @@ impl CameraPlan {
             .map(move |(s, start_ms, end_ms)| Magnifier {
                 start_ms,
                 end_ms,
-                center: (self.source != FocusSource::Pointer).then_some(s.target),
+                center: (!matches!(self.source, FocusSource::Pointer | FocusSource::Hybrid))
+                    .then_some(s.target),
                 zoom,
                 radius: 112.0,
-            })
-    }
-
-    fn spotlights(&self, duration: i64) -> impl Iterator<Item = Spotlight> + '_ {
-        self.effect_windows(duration)
-            .map(|(s, start_ms, end_ms)| Spotlight {
-                start_ms,
-                end_ms,
-                rect: s.focus,
-                shape: SpotlightShape::RoundedRect,
-                follow_cursor: false,
-                dim: 0.34,
-                blur: 0.0,
-                feather: 56.0,
-                vignette: 0.16,
             })
     }
 }
@@ -272,24 +421,102 @@ fn targets(
     for event in events {
         let at = (event.at_ms().round() as i64).clamp(0, duration);
         let target = match event {
-            MappedPointerEvent::Click { position, .. }
-            | MappedPointerEvent::DoubleClick { position, .. } => {
+            MappedPointerEvent::Click { position, .. } => {
                 if masked(*position, event.at_ms()) {
                     continue;
                 }
                 Target::new(at, at, *position, *position, crop)
             }
+            MappedPointerEvent::DoubleClick {
+                position,
+                second_at_ms,
+                second_position,
+                ..
+            } => {
+                if !masked(*second_position, *second_at_ms) {
+                    let second = (second_at_ms.round() as i64).min(duration);
+                    Target::new(second, second, *second_position, *second_position, crop)
+                } else if !masked(*position, event.at_ms()) {
+                    Target::new(at, at, *position, *position, crop)
+                } else {
+                    None
+                }
+            }
+            MappedPointerEvent::Hold {
+                position,
+                release_ms,
+                button,
+                ..
+            } => {
+                if masked(*position, event.at_ms()) {
+                    continue;
+                }
+                Target::new(
+                    at,
+                    (release_ms.round() as i64).min(duration),
+                    *position,
+                    *position,
+                    crop,
+                )
+                .map(|mut target| {
+                    target.overview = *button != crate::screenplay::Button::Left;
+                    target
+                })
+            }
             MappedPointerEvent::Drag {
-                from, to, press_ms, ..
+                from,
+                to,
+                press_ms,
+                button,
+                ..
             } => {
                 let press = press_ms.unwrap_or(event.at_ms() - 200.).max(0.);
                 let start = (press.round() as i64).min(at);
-                match (masked(*from, press), masked(*to, event.at_ms())) {
+                let mut bounds = match (masked(*from, press), masked(*to, event.at_ms())) {
                     (true, true) => None,
                     (true, false) => Target::new(at, at, *to, *to, crop),
                     (false, true) => Target::new(start, start, *from, *from, crop),
                     (false, false) => Target::new(start, at, *from, *to, crop),
+                };
+                if let Some(target) = &mut bounds {
+                    // A bent stroke may reach well beyond both endpoints.
+                    let mut stroke = ContinuousStroke::default();
+                    let first = events.partition_point(|e| e.at_ms() <= press);
+                    for sample in events[first..]
+                        .iter()
+                        .take_while(|e| e.at_ms() < event.at_ms())
+                    {
+                        if let MappedPointerEvent::Move {
+                            at_ms, position, ..
+                        } = sample
+                        {
+                            if !masked(*position, *at_ms) {
+                                if let Some(knot) =
+                                    Target::new(start, at, *position, *position, crop)
+                                {
+                                    stroke.observe(*at_ms, *position);
+                                    target.merge(knot);
+                                }
+                            }
+                        }
+                    }
+                    // A pan handle or sculpt brush can use the left button. Keep
+                    // context while the application is already moving continuously.
+                    target.overview =
+                        *button != crate::screenplay::Button::Left || stroke.sustained;
                 }
+                bounds
+            }
+            MappedPointerEvent::Scroll {
+                position,
+                delta_x,
+                delta_y,
+                ..
+            } if (*delta_x != 0 || *delta_y != 0) && !masked(*position, event.at_ms()) => {
+                Target::new(at, at, *position, *position, crop).map(|mut t| {
+                    t.overview = true;
+                    t
+                })
             }
             MappedPointerEvent::Move { .. } | MappedPointerEvent::Scroll { .. } => None,
         };
@@ -319,57 +546,29 @@ fn targets(
     (targets, FocusSource::Highlights)
 }
 
-/// Correlate each pointer click with the visual change it causes shortly after.
-/// A navigation trigger (tab, sidebar, toolbar button) typically produces a
-/// non-local change; when one is found, frame the union of click and result at a
-/// moderate zoom instead of zooming fully onto the tiny trigger. When no
-/// correlated change is found, keep the original click target unchanged.
-fn correlate_hybrid(clicks: Vec<Target>, changes: &[Target]) -> Vec<Target> {
-    const POST_CLICK_MS: i64 = 600;
-    const NEAR_MS: i64 = 200;
-    // Largest side of a change, used as a proxy for how much area it covers.
-    fn effective(c: &Target) -> f64 {
-        (c.max.x - c.min.x).max(c.max.y - c.min.y)
-    }
-    let mut result = Vec::with_capacity(clicks.len());
-    for click in clicks {
-        let c = click.center();
-        // Prefer the largest change in the post-click window that is both
-        // spatially distinct and has real area (not a cursor speck).
-        let caused = changes
-            .iter()
-            .filter(|ch| {
-                ch.start >= click.start - NEAR_MS && ch.start <= click.start + POST_CLICK_MS
-            })
-            .filter(|ch| effective(ch) > 24.0)
-            .max_by(|a, b| {
-                let sa = effective(a) as u64 + a.end.saturating_sub(a.start) as u64 / 100;
-                let sb = effective(b) as u64 + b.end.saturating_sub(b.start) as u64 / 100;
-                sa.cmp(&sb)
-            });
-        if let Some(ch) = caused {
-            let cc = ch.center();
-            let distance = (cc.x - c.x).hypot(cc.y - c.y);
-            let click_span = effective(&click).max(1.0);
-            // Non-local if the change is well away from the trigger, or is a
-            // substantially larger region around it.
-            let non_local = distance > 1.5 * click_span || effective(ch) > 3.0 * click_span;
-            if non_local {
-                let mut merged = click;
-                merged.merge(*ch);
-                // Generous union aperture, capped to a moderate zoom so the
-                // opened panel stays in frame alongside the trigger.
-                result.push(merged.with_zoom_cap(1.40));
-                continue;
-            }
-        }
-        result.push(click);
-    }
-    result
+/// Frame the response and keep its trigger visible. Distant panes must both
+/// remain readable, even if the result is small enough for a tight crop.
+fn frame_response(click: Target, change: Target, crop: Crop) -> Target {
+    let mut framed = click;
+    framed.merge(change);
+    framed.end = click.end;
+    framed.split = click.separated_from(&change, crop);
+    framed.panel = (change.max.x - change.min.x) >= PANEL_SPAN * crop.width as f64
+        || (change.max.y - change.min.y) >= PANEL_SPAN * crop.height as f64;
+    framed.result = Some(ResultRegion {
+        center: change.center(),
+        observed_ms: change.start,
+    });
+    framed
 }
 
-fn cluster(targets: Vec<Target>, cfg: &AutoCameraConfig, approach: i64) -> Vec<Target> {
+fn cluster(targets: Vec<Target>, cfg: &AutoCameraConfig, approach: i64, crop: Crop) -> Vec<Target> {
     let reset_gap = cfg.dwell_ms + cfg.return_ms + approach + 240;
+    // A pixel threshold chosen on a desktop must not swallow an entire
+    // smaller recording. Scale the tolerance down for thumbnails.
+    let deadzone = cfg
+        .deadzone_px
+        .min(0.15 * crop.width.min(crop.height) as f64);
     let mut groups: Vec<Target> = Vec::new();
     for t in targets {
         if let Some(prev) = groups.last_mut() {
@@ -378,11 +577,12 @@ fn cluster(targets: Vec<Target>, cfg: &AutoCameraConfig, approach: i64) -> Vec<T
             let b = prev.center();
             let distance = (a.x - b.x).hypot(a.y - b.y);
             // Very short gaps cannot support a useful pan. Widen the shot instead.
-            if gap < 240
-                || (gap <= cfg.cluster_ms && distance <= 2.2 * cfg.deadzone_px)
+            if gap < approach.clamp(240, 550)
+                || (gap <= cfg.cluster_ms && distance <= 2.2 * deadzone)
                 // Avoid a small corrective pan when there is no time to reset.
-                || (gap < reset_gap && distance <= cfg.deadzone_px)
+                || (gap < reset_gap && distance <= deadzone)
             {
+                prev.split |= prev.separated_from(&t, crop);
                 prev.merge(t);
                 continue;
             }
@@ -420,7 +620,7 @@ fn frame_targets(
     let mut plan = CameraPlan::default();
     let approach = response_ms.round().clamp(1.0, 5000.0) as i64;
     targets.sort_by_key(|t| t.start);
-    let groups = cluster(targets, cfg, approach);
+    let groups = cluster(targets, cfg, approach, crop);
     let Some(first) = groups.first() else {
         return plan;
     };
@@ -434,14 +634,22 @@ fn frame_targets(
         }
     }
     for (index, group) in groups.iter().enumerate() {
-        let pose = group.pose(crop, cfg.zoom.clamp(1.05, 6.0));
+        let mut pose = group.pose(crop, cfg.zoom.clamp(1.05, 6.0));
+        if let (Some(previous), Some(last)) =
+            (groups[..index].last(), keys.last().filter(|k| k.zoom > 1.))
+        {
+            pose = group.stabilize(pose, previous, last, crop);
+        }
         let arrive = if index == 0 && group.start < 150 {
             0
         } else {
             group.start
         };
         keys.push(pose.at(arrive));
-        let dwell = group.end.saturating_add(cfg.dwell_ms).min(duration);
+        let settled = group
+            .result
+            .map_or(group.end, |r| r.observed_ms.max(group.end));
+        let dwell = settled.saturating_add(cfg.dwell_ms).min(duration);
         let back = dwell.saturating_add(cfg.return_ms);
         let next = groups.get(index + 1);
         // Budget the next approach before emitting this hold. Between nearby actions
@@ -470,8 +678,21 @@ fn frame_targets(
                 x: crop.x as f64 + pose.center[0] * crop.width as f64,
                 y: crop.y as f64 + pose.center[1] * crop.height as f64,
             },
-            target: group.center(),
+            target: group.result.map_or_else(|| group.center(), |r| r.center),
             focus: group.aperture(crop),
+            result_ms: group.result.map(|r| r.observed_ms),
+            framing: match (source, group.result) {
+                (_, _) if pose.zoom == 1.0 => Framing::Overview,
+                (_, _) if group.split => Framing::SplitView,
+                (_, _) if group.panel => Framing::Panel,
+                (_, Some(_)) => Framing::LocalResult,
+                (FocusSource::Track, _) => Framing::Track,
+                (FocusSource::Highlights, _) => Framing::Highlight,
+                (FocusSource::VisualChange, _) => Framing::VisualChange,
+                _ => Framing::Action,
+            },
+            spotlight: SpotlightDecision::Off,
+            spotlight_window_ms: None,
         });
     }
     plan
@@ -521,7 +742,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fast_pans_share_one_effect_boundary_and_nearby_repeats_hold() {
+    fn fast_pans_share_one_lens_boundary_and_nearby_repeats_hold() {
         let crop = Crop {
             x: 0,
             y: 0,
@@ -533,19 +754,17 @@ mod tests {
             Target::new(at, at, p, p, crop).unwrap()
         };
         let plan = frame_targets(
-            vec![click(500, 100.), click(750, 800.), click(2350, 810.)],
+            vec![click(500, 100.), click(900, 800.), click(2350, 810.)],
             FocusSource::Pointer,
             crop,
             5000,
             &AutoCameraConfig::default(),
-            500.,
+            350.,
         );
-        let spots: Vec<_> = plan.spotlights(5000).collect();
-        assert_eq!(spots.len(), 2);
-        assert_eq!(spots[0].end_ms, spots[1].start_ms);
-        assert!((501..750).contains(&spots[0].end_ms));
-        assert!(spots[1].end_ms > 2350);
         let lenses: Vec<_> = plan.magnifiers(5000, 2.).collect();
+        assert_eq!(lenses.len(), 2);
+        assert!((501..1000).contains(&lenses[0].end_ms));
+        assert!(lenses[1].end_ms > 2350);
         assert_eq!(lenses[0].end_ms, lenses[1].start_ms);
     }
 
@@ -627,16 +846,85 @@ mod tests {
             crop,
         )
         .unwrap();
-        let result = correlate_hybrid(vec![click], &[opened]);
-        assert_eq!(result.len(), 1);
-        // The framing now covers both the trigger and the opened panel.
-        assert!(result[0].max.x >= 1350.);
-        assert!(result[0].max.y >= 760.);
-        assert_eq!(result[0].zoom_cap, Some(1.40));
+        let result = frame_response(click, opened, crop);
+        assert!(result.max.x >= 1350.);
+        assert!(result.max.y >= 760.);
+        assert_eq!(result.pose(crop, 1.65).zoom, 1.0);
+        assert!(result.split);
+    }
 
-        // No correlated change: the click target is preserved unchanged.
-        let alone = correlate_hybrid(vec![click], &[]);
-        assert_eq!(alone[0].zoom_cap, None);
-        assert_eq!(alone[0].min, click.min);
+    #[test]
+    fn switching_between_preview_tabs_holds_the_wider_view_without_dimming() {
+        let crop = Crop {
+            x: 0,
+            y: 82,
+            width: 1364,
+            height: 818,
+        };
+        let response = |at, point: Point, min, max| {
+            let trigger = Target::new(at, at, point, point, crop).unwrap();
+            let area = Target::new(at + 450, at + 450, min, max, crop).unwrap();
+            frame_response(trigger, area, crop)
+        };
+        let compare = response(
+            850,
+            Point { x: 712., y: 357. },
+            Point { x: 1023., y: 173. },
+            Point { x: 1350., y: 703. },
+        );
+        let tree = response(
+            3190,
+            Point { x: 1071., y: 147. },
+            Point { x: 1009., y: 173. },
+            Point { x: 1350., y: 642. },
+        );
+        let mut plan = frame_targets(
+            vec![compare, tree],
+            FocusSource::Hybrid,
+            crop,
+            5500,
+            &AutoCameraConfig::default(),
+            520.,
+        );
+        assert_eq!(plan.shots.len(), 2);
+        let first = &plan.shots[0];
+        assert_eq!(first.center, plan.shots[1].center);
+        assert_eq!(first.zoom, plan.shots[1].zoom);
+        assert!(first.center.x + 682. / first.zoom >= 1350.);
+        assert!(first.center.x - 682. / first.zoom <= 712.);
+        assert!(first.center.y - 409. / first.zoom <= 147.);
+        assert!(emphasis::select(
+            &mut plan.shots,
+            crop,
+            &crate::screenplay::Edit::default(),
+            2
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn rapid_handoff_keeps_the_labels_around_both_clicks_inside_the_crop() {
+        let crop = Crop {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 360,
+        };
+        let click = |at, x| {
+            let p = Point { x, y: 184. };
+            Target::new(at, at, p, p, crop).unwrap()
+        };
+        let plan = frame_targets(
+            vec![click(750, 117.), click(1010, 408.)],
+            FocusSource::Pointer,
+            crop,
+            5000,
+            &AutoCameraConfig::default(),
+            500.,
+        );
+        let shot = &plan.shots[0];
+        assert_eq!(shot.framing, Framing::SplitView);
+        assert!(shot.center.x - 320. / shot.zoom <= 35.);
+        assert!(shot.center.x + 320. / shot.zoom >= 470.);
     }
 }

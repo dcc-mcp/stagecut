@@ -3,7 +3,7 @@
 use anyhow::Result;
 use image::RgbaImage;
 
-use super::Target;
+use super::{frame_response, Target, PANEL_SPAN};
 use crate::media::VideoReader;
 use crate::model::CompiledStory;
 use crate::scaling::Crop;
@@ -20,6 +20,11 @@ struct Grid {
     width: usize,
     height: usize,
     excluded: Vec<bool>,
+}
+
+enum Change {
+    Region(Target),
+    Widespread,
 }
 
 impl Grid {
@@ -63,16 +68,76 @@ impl Grid {
         }
     }
 
-    fn change(&self, a: &RgbaImage, b: &RgbaImage, at: i64) -> Option<Target> {
-        let mut active: Vec<bool> = a
-            .pixels()
+    fn changed_cells(&self, a: &RgbaImage, b: &RgbaImage, threshold: u8) -> Vec<bool> {
+        a.pixels()
             .zip(b.pixels())
             .zip(&self.excluded)
-            .map(|((a, b), &masked)| !masked && (0..3).any(|c| a[c].abs_diff(b[c]) >= 28))
-            .collect();
+            .map(|((a, b), &masked)| !masked && (0..3).any(|c| a[c].abs_diff(b[c]) >= threshold))
+            .collect()
+    }
+
+    /// A tree, table or graph can change as one panel even when none of its
+    /// rows touch. Only use this weaker evidence with a known trigger. Trim
+    /// sparse outliers on each axis so a hover or caret cannot stretch a pane.
+    fn response(&self, a: &RgbaImage, b: &RgbaImage, at: i64) -> Option<Change> {
+        let active = self.changed_cells(a, b, 20);
+        let mut columns = vec![0usize; self.width];
+        let mut rows = vec![0usize; self.height];
+        let mut count = 0;
+        for (i, changed) in active.iter().enumerate() {
+            if *changed {
+                columns[i % self.width] += 1;
+                rows[i / self.width] += 1;
+                count += 1;
+            }
+        }
+        if count >= 24 && count * 50 >= active.len() {
+            let bounds = |bins: &[usize]| {
+                let mut total = 0;
+                let mut lo = 0;
+                let mut hi = bins.len();
+                for (index, n) in bins.iter().enumerate() {
+                    total += n;
+                    if total <= count / 50 {
+                        lo = index + 1;
+                    }
+                    if total >= count - count / 50 {
+                        hi = index + 1;
+                        break;
+                    }
+                }
+                (lo, hi)
+            };
+            let (x, right) = bounds(&columns);
+            let (y, bottom) = bounds(&rows);
+            let w = (right - x) as f64 / self.width as f64;
+            let h = (bottom - y) as f64 / self.height as f64;
+            if count * 4 > active.len() || (w >= 0.80 && h >= 0.65) {
+                return Some(Change::Widespread);
+            }
+            if w.max(h) >= PANEL_SPAN && w.min(h) >= 0.10 {
+                return Target::new(
+                    at,
+                    at,
+                    self.point(x, y),
+                    self.point(right, bottom),
+                    self.crop,
+                )
+                .map(Change::Region);
+            }
+        }
+        self.change(a, b, at)
+    }
+
+    fn change(&self, a: &RgbaImage, b: &RgbaImage, at: i64) -> Option<Change> {
+        let mut active = self.changed_cells(a, b, 28);
         let count = active.iter().filter(|&&v| v).count();
-        // Reject tiny cursor specks and full-frame fades, cuts and scrolling.
-        if count < 8 || count * 4 > active.len() {
+        // Widespread navigation needs the overview. A visual-only pass has
+        // no reason to create a shot from a fade, cut or scroll.
+        if count * 4 > active.len() {
+            return Some(Change::Widespread);
+        }
+        if count < 8 {
             return None;
         }
         let mut largest = 0;
@@ -128,6 +193,7 @@ impl Grid {
             self.point(right, bottom),
             self.crop,
         )
+        .map(Change::Region)
     }
 }
 
@@ -166,6 +232,52 @@ fn stabilize(changes: &[Target], crop: Crop, end_ms: f64) -> Vec<Target> {
     targets
 }
 
+/// Compare before/after samples for one action at a time. Sampling in source
+/// time keeps the response window stable across speed changes. Samples never
+/// cross a cut or borrow the following click's response.
+pub(super) fn correlate(story: &CompiledStory, actions: &mut [Target]) -> Result<()> {
+    let grid = Grid::new(story.crop, story.redactions.iter().map(|m| m.rect));
+    let mut reader = VideoReader::open(&story.source_path)?;
+    for i in 0..actions.len() {
+        let click = actions[i];
+        if click.overview || !click.is_point() || click.start != click.end {
+            continue;
+        }
+        let at = click.start as f64;
+        let index = story.clips.partition_point(|c| c.story_end_ms <= at);
+        let Some(clip) = story.clips.get(index) else {
+            continue;
+        };
+        let source = |t: f64| clip.source_start_ms as f64 + (t - clip.story_start_ms) * clip.speed;
+        let before = (source(at) - 60.).max(clip.source_start_ms as f64);
+        let mut after = (source(at) + 450.).min(clip.source_end_ms as f64 - 1.);
+        if let Some(next) = actions.get(i + 1) {
+            after = after.min(source(next.start as f64) - 60.);
+        }
+        if after - source(at) < 150. || before >= source(at) {
+            continue;
+        }
+        let a = grid.sample(reader.frame_at(before)?);
+        let b = grid.sample(reader.frame_at(after)?);
+        let observed = (at + (after - source(at)) / clip.speed).floor() as i64;
+        let change = match grid.response(&a, &b, observed) {
+            Some(Change::Region(region)) => region,
+            Some(Change::Widespread) => {
+                actions[i].overview = true;
+                continue;
+            }
+            None => continue,
+        };
+        let w = (change.max.x - change.min.x) / story.crop.width as f64;
+        let h = (change.max.y - change.min.y) / story.crop.height as f64;
+        // Ignore isolated pointer feedback, focus rings and thin status bars.
+        if w * h >= 0.006 && w.min(h) >= 0.045 {
+            actions[i] = frame_response(click, change, story.crop);
+        }
+    }
+    Ok(())
+}
+
 /// Sample only within each selected interval. Never compare the two sides of an edit.
 pub(super) fn detect(story: &CompiledStory) -> Result<Vec<Target>> {
     let grid = Grid::new(story.crop, story.redactions.iter().map(|m| m.rect));
@@ -178,7 +290,7 @@ pub(super) fn detect(story: &CompiledStory) -> Result<Vec<Target>> {
         while at < clip.source_end_ms {
             let current = grid.sample(reader.frame_at(at as f64)?);
             let story_ms = clip.story_start_ms + (at - clip.source_start_ms) as f64 / clip.speed;
-            if let Some(t) = grid.change(&prev, &current, story_ms.floor() as i64) {
+            if let Some(Change::Region(t)) = grid.change(&prev, &current, story_ms.floor() as i64) {
                 changes.push(t);
             }
             prev = current;
@@ -193,6 +305,53 @@ pub(super) fn detect(story: &CompiledStory) -> Result<Vec<Target>> {
 mod tests {
     use super::*;
     use image::Rgba;
+
+    #[test]
+    fn disconnected_rows_belong_to_one_pane_and_scattered_page_changes_stay_wide() {
+        let crop = Crop {
+            x: 0,
+            y: 0,
+            width: COLUMNS,
+            height: ROWS,
+        };
+        let grid = Grid::new(crop, std::iter::empty());
+        let base = RgbaImage::from_pixel(COLUMNS, ROWS, Rgba([12, 22, 37, 255]));
+        let mut changed = base.clone();
+        let bright = Rgba([89, 221, 177, 255]);
+        // A right-hand scene tree, separated rows and a stray hover on the left.
+        for y in (6..40).step_by(4) {
+            for x in 74..94 {
+                changed[(x, y)] = bright;
+            }
+        }
+        changed[(4, 20)] = bright;
+        assert!(grid.change(&base, &changed, 500).is_none());
+        let Some(Change::Region(pane)) = grid.response(&base, &changed, 500) else {
+            panic!("expected the full tree")
+        };
+        assert_eq!(pane.min, Point { x: 74., y: 6. });
+        assert_eq!(pane.max, Point { x: 94., y: 39. });
+        let masked = Grid::new(
+            crop,
+            [Rect {
+                x: 73.,
+                y: 5.,
+                width: 22.,
+                height: 35.,
+            }]
+            .into_iter(),
+        );
+        assert!(masked.response(&base, &changed, 500).is_none());
+        for y in (1..53).step_by(5) {
+            for x in (1..95).step_by(2) {
+                changed[(x, y)] = bright;
+            }
+        }
+        assert!(matches!(
+            grid.response(&base, &changed, 500),
+            Some(Change::Widespread)
+        ));
+    }
 
     #[test]
     fn repeated_change_keeps_its_own_arrival_time() {
@@ -238,7 +397,9 @@ mod tests {
         }
         let grid = Grid::new(crop, std::iter::empty());
         let detect = |g: &Grid, b: &RgbaImage| g.change(&g.sample(&a), &g.sample(b), 750);
-        let focus = detect(&grid, &b).unwrap();
+        let Change::Region(focus) = detect(&grid, &b).unwrap() else {
+            panic!("expected localized change")
+        };
         assert_eq!(focus.min, Point { x: 216., y: 74. });
         assert_eq!(focus.max, Point { x: 246., y: 106. });
         assert!(detect(
@@ -256,7 +417,10 @@ mod tests {
         )
         .is_none());
         assert!(detect(&grid, &a).is_none());
-        assert!(detect(&grid, &RgbaImage::from_pixel(384, 216, Rgba([210; 4]))).is_none());
+        assert!(matches!(
+            detect(&grid, &RgbaImage::from_pixel(384, 216, Rgba([210; 4]))),
+            Some(Change::Widespread)
+        ));
         let mut speck = a.clone();
         speck[(199, 130)] = Rgba([250; 4]);
         assert!(detect(&grid, &speck).is_none());

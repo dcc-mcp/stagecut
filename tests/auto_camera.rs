@@ -262,14 +262,19 @@ fn capture_report_to_editable_screenplay_supports_dry_run_and_relocation() {
     assert!(preview.output.is_none() && !dest.exists());
     let report = direct_recording(&input, Some(&dest), &opts).unwrap();
     assert_eq!(report.shots.len(), 2);
-    assert_eq!(report.added_spotlights, 2);
+    // Bare clicks have no isolated result to emphasize, even when requested.
+    assert_eq!(report.added_spotlights, 0);
+    assert!(report
+        .shots
+        .iter()
+        .all(|s| s.spotlight == stagecut::auto_camera::SpotlightDecision::NoIsolatedDetail));
     assert_eq!(report.keyframes, preview.keyframes);
     assert!(direct_recording(&input, Some(&dest), &opts).is_err());
     let sp = stagecut::screenplay::load_screenplay(&dest).unwrap();
     assert_eq!(sp.render.fps, 10);
     assert_eq!((sp.render.width, sp.render.height), (Some(160), Some(90)));
     assert_eq!(sp.edit.style.cursor_idle_ms, Some(750));
-    assert_eq!(sp.edit.spotlights.len(), 2);
+    assert!(sp.edit.spotlights.is_empty());
     assert!(!std::fs::read_to_string(&dest)
         .unwrap()
         .contains("private window title"));
@@ -330,21 +335,74 @@ fn spotlight_budget_and_replacement_flag_limit_and_reset_existing_spotlights() {
     });
     std::fs::write(&input, raw.to_string()).unwrap();
 
-    // Without a budget every shot gets a spotlight; with a budget the count
-    // is capped and a warning is emitted.
+    // Four confirmed, isolated controls. The duration allows at most two by default.
+    let track = dir.path().join("track.json");
+    let targets: Vec<_> = [1000, 9000, 17000, 25000]
+        .iter()
+        .map(|&at| {
+            json!({
+                "start_ms": at, "end_ms": at + 500,
+                "rect": {"x":70,"y":40,"width":12,"height":8}
+            })
+        })
+        .collect();
+    std::fs::write(&track, json!({"version":1,"targets":targets}).to_string()).unwrap();
     let full = dir.path().join("full.json");
     let full_report = direct_recording(
         &input,
         Some(&full),
         &DirectorOptions {
+            focus_track: Some(track.clone()),
             spotlight: true,
             ..Default::default()
         },
     )
     .unwrap();
-    assert!(full_report.added_spotlights >= 2);
+    assert_eq!(full_report.added_spotlights, 2);
+    let repeat = direct_recording(
+        &full,
+        None,
+        &DirectorOptions {
+            focus_track: Some(track.clone()),
+            replace_camera: true,
+            spotlight: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(repeat.added_spotlights, 0);
+    assert_eq!(
+        repeat.shots[0].spotlight,
+        stagecut::auto_camera::SpotlightDecision::TooClose
+    );
+    let clear = dir.path().join("clear.json");
+    let cleared = direct_recording(
+        &full,
+        Some(&clear),
+        &DirectorOptions {
+            spotlight: true,
+            replace_spotlights: true,
+            max_spotlights: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let camera_only = stagecut::screenplay::load_screenplay(&clear).unwrap();
+    assert_eq!(
+        (cleared.added_spotlights, cleared.removed_spotlights),
+        (0, 2)
+    );
+    assert!(camera_only.edit.spotlights.is_empty());
+    assert_eq!(
+        camera_only.edit.camera,
+        stagecut::screenplay::load_screenplay(&full)
+            .unwrap()
+            .edit
+            .camera
+    );
     let limited = dir.path().join("limited.json");
     let opts = DirectorOptions {
+        focus_track: Some(track.clone()),
         spotlight: true,
         max_spotlights: Some(1),
         ..Default::default()
@@ -358,12 +416,12 @@ fn spotlight_budget_and_replacement_flag_limit_and_reset_existing_spotlights() {
     let saved = stagecut::screenplay::load_screenplay(&limited).unwrap();
     assert_eq!(saved.edit.spotlights.len(), 1);
 
-    // Replacement: use the already-written screenplay from the full pass
-    // (which has 4 spotlights). Re-running with --replace-spotlights clears
-    // them and regenerates from the budget, so the final count equals budget.
+    // Replacement reports additions and removals separately, even on a net decrease.
     let with_existing = full.clone();
     let replaced = dir.path().join("replaced.json");
     let opts = DirectorOptions {
+        focus_track: Some(track),
+        replace_camera: true,
         spotlight: true,
         replace_spotlights: true,
         max_spotlights: Some(1),
@@ -378,8 +436,8 @@ fn spotlight_budget_and_replacement_flag_limit_and_reset_existing_spotlights() {
     let report = direct_recording(&with_existing, Some(&replaced), &opts).unwrap();
     let saved = stagecut::screenplay::load_screenplay(&replaced).unwrap();
     assert_eq!(saved.edit.spotlights.len(), 1);
-    // A clear removes more than it adds, so the net-added count saturates to 0.
-    assert_eq!(report.added_spotlights, 0);
+    assert_eq!(report.removed_spotlights, before_count);
+    assert_eq!(report.added_spotlights, 1);
 }
 
 #[test]
@@ -408,6 +466,230 @@ fn hybrid_focus_mode_is_accepted_and_reports_hybrid_source() {
         report.focus_source,
         stagecut::auto_camera::FocusSource::Hybrid
     );
+}
+
+#[test]
+fn wheel_bursts_keep_direction_boundaries_and_never_drive_a_second_zoom() {
+    use stagecut::auto_camera::WheelEffect;
+    if stagecut::ffmpeg_ffi::Ffmpeg::get().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    static_video(dir.path());
+    let input = dir.path().join("input.json");
+    let output = dir.path().join("out.json");
+    let wheel =
+        |at, dy| json!({"type":"scroll","source_ms":at,"position":{"x":80,"y":45},"delta_y":dy});
+    let sp = json!({"version":1,"recording":{"path":"raw.webm","events":[
+        wheel(900,-1),wheel(965,-2),wheel(1090,1),wheel(1350,1),
+        {"type":"scroll","source_ms":1600,"position":{"x":80,"y":45},"delta_y":2,"step_offsets_ms":[0,84]},
+        {"type":"scroll","source_ms":1720,"position":{"x":80,"y":45},"delta_x":1},
+        {"type":"scroll","source_ms":1950,"position":{"x":80,"y":45}}
+    ]},"edit":{"clips":[{"start_ms":0,"end_ms":1450},{"start_ms":1500,"end_ms":4000,"speed":2}]}});
+    std::fs::write(&input, sp.to_string()).unwrap();
+    let report = direct_recording(
+        &input,
+        Some(&output),
+        &DirectorOptions {
+            spotlight: true,
+            mouse_badges: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let axes: Vec<_> = report
+        .wheel
+        .iter()
+        .map(|w| (w.delta_x, w.delta_y))
+        .collect();
+    assert_eq!(axes, [(0, -3), (0, 2), (0, 2), (1, 0)]);
+    assert_eq!(report.wheel[2].start_ms, 1500.);
+    assert_eq!(report.wheel[2].end_ms, 1542.);
+    assert!(report
+        .wheel
+        .iter()
+        .all(|w| w.effect == WheelEffect::Unknown));
+    assert!(report.shots.iter().all(|s| s.zoom == 1.));
+    assert_eq!(report.added_spotlights, 0);
+    let saved = stagecut::screenplay::load_screenplay(&output).unwrap();
+    let compiled = CompiledStory::compile_auto(&saved, &output).unwrap();
+    assert_eq!(compiled.input_events[1].label, "Wheel Up x2");
+    assert_eq!(
+        compiled
+            .input_events
+            .iter()
+            .filter(|e| e.label == "Wheel Down x2")
+            .count(),
+        1
+    );
+    assert_eq!(
+        compiled.input_events.last().unwrap().label,
+        "Wheel Right x1"
+    );
+}
+
+#[test]
+fn multi_pane_responses_direct_the_camera_without_dimming_navigation() {
+    use stagecut::auto_camera::{FocusMode, Framing, SpotlightDecision};
+    use stagecut::media::{EncodeProfile, WebmEncoder};
+    if stagecut::ffmpeg_ffi::Ffmpeg::get().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = WebmEncoder::create(
+        &dir.path().join("panes.webm"),
+        320,
+        180,
+        10,
+        EncodeProfile::Offline,
+        None,
+    )
+    .unwrap();
+    let mut frame = image::RgbaImage::from_pixel(320, 180, image::Rgba([20, 35, 56, 255]));
+    for i in 0..120 {
+        // The first click opens a remote pane, the second is inert, the third
+        // changes a value locally and the fourth replaces the whole page.
+        match i {
+            12 => image::imageops::replace(
+                &mut frame,
+                &image::RgbaImage::from_pixel(40, 60, image::Rgba([87, 212, 243, 255])),
+                186,
+                60,
+            ),
+            62 => image::imageops::replace(
+                &mut frame,
+                &image::RgbaImage::from_pixel(32, 20, image::Rgba([89, 221, 177, 255])),
+                118,
+                78,
+            ),
+            92 => frame.fill(240),
+            _ => {}
+        }
+        writer.encode_rgba(&frame, i).unwrap();
+    }
+    writer.finish().unwrap();
+    let path = dir.path().join("panes.json");
+    let output = dir.path().join("out.json");
+    let mut doc = json!({"version":1, "recording":{"path":"panes.webm","events":[
+        click(1000,60,80),click(3500,100,120),click(6000,130,88),click(9000,145,90)
+    ]},"edit":{"clips":[{"start_ms":0,"end_ms":12000}]}});
+    std::fs::write(&path, doc.to_string()).unwrap();
+    let opts = DirectorOptions {
+        spotlight: true,
+        ..Default::default()
+    };
+    let report = direct_recording(&path, Some(&output), &opts).unwrap();
+    let shots = &report.shots;
+    assert_eq!(shots.len(), 4);
+    assert_eq!(shots[0].framing, Framing::SplitView);
+    assert!(shots[0].target.x > 200. && shots[0].zoom <= 1.4);
+    assert!(shots[0].center.x - 160. / shots[0].zoom <= 60.);
+    assert!(shots[0].center.x + 160. / shots[0].zoom >= 226.);
+    assert_eq!(shots[1].framing, Framing::Action);
+    assert_eq!(shots[2].framing, Framing::LocalResult);
+    assert_eq!(shots[2].spotlight, SpotlightDecision::Selected);
+    assert_eq!(shots[3].framing, Framing::Overview);
+    assert_eq!(shots[3].zoom, 1.);
+    assert_eq!(report.added_spotlights, 1);
+    let no_lights = direct_recording(&path, None, &DirectorOptions::default()).unwrap();
+    assert_eq!(no_lights.added_spotlights, 0);
+    assert!(no_lights
+        .shots
+        .iter()
+        .all(|s| s.spotlight == SpotlightDecision::Off));
+    let short = direct_recording(
+        &path,
+        None,
+        &DirectorOptions {
+            dwell_ms: Some(300),
+            spotlight: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(short.shots[2].spotlight, SpotlightDecision::TooBrief);
+    let saved = stagecut::screenplay::load_screenplay(&output).unwrap();
+    let light = &saved.edit.spotlights[0];
+    assert_eq!(
+        shots[2].spotlight_window_ms,
+        Some([light.start_ms, light.end_ms])
+    );
+    assert!(light.start_ms >= 6200 && light.end_ms <= shots[2].hold_until_ms);
+    assert_eq!((light.blur, light.vignette), (0., 0.));
+
+    let pointer = DirectorOptions {
+        focus_mode: FocusMode::Pointer,
+        ..opts
+    };
+    assert_eq!(
+        direct_recording(&path, None, &pointer)
+            .unwrap()
+            .added_spotlights,
+        0
+    );
+    // --visual must return the detected regions on an event-free input.
+    let visual = direct_recording(
+        &dir.path().join("panes.webm"),
+        None,
+        &DirectorOptions {
+            visual: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        visual.focus_source,
+        stagecut::auto_camera::FocusSource::VisualChange
+    );
+    assert!(!visual.shots.is_empty());
+    // A cut immediately after the click cannot lend its new pixels to that click.
+    doc["edit"]["clips"] = json!([{"start_ms":0,"end_ms":1100},{"start_ms":2000,"end_ms":12000}]);
+    doc["edit"]["redactions"] = json!([{"start_ms":0,"end_ms":11000,
+        "rect":{"x":115,"y":75,"width":42,"height":30}}]);
+    std::fs::write(&path, doc.to_string()).unwrap();
+    let protected = direct_recording(
+        &path,
+        None,
+        &DirectorOptions {
+            spotlight: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(protected.shots[0].framing, Framing::Action);
+    assert_eq!(protected.added_spotlights, 0);
+}
+
+#[test]
+fn stable_framing_keeps_nearby_clicks_in_place_and_moves_for_an_outlying_action() {
+    let mut doc = recording(json!([
+        click(800, 400, 300),
+        click(2350, 560, 300),
+        click(3940, 880, 300)
+    ]));
+    doc["edit"]["camera_auto"]["zoom"] = json!(1.6);
+    let story = compile(doc).unwrap();
+    let center = |t| evaluate_camera(&story.camera, t, false).center_norm;
+    assert_eq!(center(800.), center(2350.));
+    assert!(center(3940.)[0] > center(2350.)[0]);
+    assert_visible(&story, 3940., 880., 300.);
+}
+
+#[test]
+fn lint_flags_hand_authored_spotlight_runs_without_modifying_the_edit() {
+    let mut doc = recording(json!([]));
+    doc["edit"]["spotlights"] = json!([
+        {"start_ms":0,"end_ms":1200,"rect":{"x":50,"y":80,"width":130,"height":100}},
+        {"start_ms":1300,"end_ms":2600,"rect":{"x":650,"y":80,"width":130,"height":100}}
+    ]);
+    let story = compile(doc.clone()).unwrap();
+    let sp = serde_json::from_value(doc).unwrap();
+    let report = stagecut::qa::lint_screenplay(&story, &sp, None);
+    assert!(report
+        .issues
+        .iter()
+        .any(|i| i.code == "frequent_spotlights" && i.at_ms == 1300));
+    assert_eq!(story.spotlights.len(), 2);
 }
 
 #[test]
@@ -561,7 +843,10 @@ fn masked_drag_endpoints_do_not_direct_the_camera() {
     assert!(hidden.camera.iter().all(|k| k.zoom == 1.0));
     data["edit"]["redactions"][1]["end_ms"] = json!(1800);
     let visible = compile(data).unwrap();
-    assert!(visible.camera.iter().any(|k| k.at_ms == 1800 && k.zoom > 2.0));
+    assert!(visible
+        .camera
+        .iter()
+        .any(|k| k.at_ms == 1800 && k.zoom > 2.0));
     assert_visible(&visible, 1800., 820., 420.);
 }
 
@@ -602,6 +887,28 @@ fn rapid_far_apart_actions_share_a_wider_shot() {
     for ms in [1000.0, 1045.0, 1090.0] {
         assert_visible(&s, ms, 170.0, 200.0);
         assert_visible(&s, ms, 840.0, 460.0);
+    }
+}
+
+#[test]
+fn continuous_viewport_strokes_hold_the_overview_but_idle_drags_still_frame() {
+    for (step, expected_overview) in [(45, true), (20, false), (140, false)] {
+        let mut events = vec![json!({"type":"move","source_ms":800,"position":{"x":200,"y":210}})];
+        for i in 1..=18 {
+            events.push(json!({"type":"move","source_ms":800 + i * step,
+                "position":{"x":200 + i * 9, "y":210 + i * 3}}));
+        }
+        events.push(
+            json!({"type":"drag","button":"left","press_ms":800,"source_ms":3400,
+            "from":{"x":200,"y":210},"to":{"x":380,"y":270}}),
+        );
+        let story = compile(recording(Value::Array(events))).unwrap();
+        for at in [800., 1200., 2900., 3400.] {
+            assert_eq!(
+                evaluate_camera(&story.camera, at, false).zoom == 1.,
+                expected_overview
+            );
+        }
     }
 }
 

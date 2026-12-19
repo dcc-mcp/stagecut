@@ -54,6 +54,7 @@ pub(super) fn parse(text: &str, fps: u32) -> Option<Manifest> {
         .pointer
         .into_iter()
         .map(|e| Pointer {
+            modifiers: Vec::new(),
             epoch_seconds: e.time_ms as f64 / 1000.,
             x: e.x,
             y: e.y,

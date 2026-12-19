@@ -15,6 +15,8 @@ use crate::screenplay::{
     Audio, Clip, Edit, FitMode, Recording, Render, Scene, Screenplay, MAX_FPS,
 };
 
+mod input;
+
 const SCHEMA: &str = "dcc-cua-recorded-frame-v1";
 
 #[derive(Deserialize)]
@@ -33,6 +35,7 @@ struct Manifest {
 
 #[derive(Deserialize)]
 struct Mapping {
+    input_timeline: Option<input::Metadata>,
     schema: String,
     path: PathBuf,
     sha256: String,
@@ -85,6 +88,9 @@ pub struct ImportReport {
     pub duration_ms: i64,
     pub render_fps: u32,
     pub mapping_verified: bool,
+    pub input_verified: bool,
+    pub input_actions: usize,
+    pub input_samples: usize,
     pub media_sha256: Vec<String>,
     pub warnings: Vec<&'static str>,
 }
@@ -269,6 +275,12 @@ pub fn import_showcase(path: &Path, output: Option<&Path>) -> Result<ImportRepor
         .as_ref()
         .map(|meta| FrameMap::open(dir, meta))
         .transpose()?;
+    let mut timeline = manifest
+        .capture_provenance
+        .as_ref()
+        .and_then(|m| m.input_timeline.as_ref())
+        .map(|meta| input::Timeline::open(dir, meta))
+        .transpose()?;
     let mut paths = BTreeSet::new();
     let mut hashes = Vec::new();
     let mut edit = Edit::default();
@@ -292,6 +304,7 @@ pub fn import_showcase(path: &Path, output: Option<&Path>) -> Result<ImportRepor
         );
         let mut reader = VideoReader::open(&file)?;
         let mut last = None;
+        let mut events = Vec::new();
         for local_index in 0..s.frames {
             let (pts, frame) = reader
                 .next_sequential()?
@@ -305,6 +318,13 @@ pub fn import_showcase(path: &Path, output: Option<&Path>) -> Result<ImportRepor
             );
             if let Some(map) = &mut mapping {
                 map.check(index, s, local_index, pts)?;
+                if let Some(inputs) = &mut timeline {
+                    if local_index == 0 {
+                        events = inputs.segment(s, &map.buffer)?;
+                    } else {
+                        inputs.verify_frame(&map.buffer, pts)?;
+                    }
+                }
             }
             last = Some(pts);
             index += 1;
@@ -320,6 +340,10 @@ pub fn import_showcase(path: &Path, output: Option<&Path>) -> Result<ImportRepor
             &file
         };
         let source = Recording {
+            platform: timeline
+                .as_ref()
+                .map(|_| crate::screenplay::Platform::Windows),
+            events,
             path: name.to_str().context("Non-UTF-8 segment path")?.to_owned(),
             ..Default::default()
         };
@@ -354,6 +378,12 @@ pub fn import_showcase(path: &Path, output: Option<&Path>) -> Result<ImportRepor
         }
     }
     let mut warnings = Vec::new();
+    if let Some(inputs) = &timeline {
+        inputs.finish()?;
+        if manifest.segments.len() > 1 {
+            warnings.push("Native input is retained per source. Direct each recording separately to render its gestures.");
+        }
+    }
     if let (Some(map), Some(meta)) = (mapping, manifest.capture_provenance.as_ref()) {
         map.finish(&manifest, meta)?;
     } else {
@@ -385,6 +415,9 @@ pub fn import_showcase(path: &Path, output: Option<&Path>) -> Result<ImportRepor
     Ok(ImportReport {
         output: output.map(Path::to_owned),
         segments: manifest.segments.len(),
+        input_verified: timeline.is_some(),
+        input_actions: timeline.as_ref().map_or(0, |t| t.records),
+        input_samples: timeline.as_ref().map_or(0, |t| t.samples),
         frames: index,
         duration_ms: manifest.duration_ms,
         render_fps: manifest.fps,

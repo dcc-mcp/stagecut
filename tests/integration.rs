@@ -346,6 +346,11 @@ fn e2e_render_with_audio_frame_and_encode_capture() {
     let encoded_cap = dir.path().join("captured.webm");
     let cap_res = encode_capture(&manifest_path, &encoded_cap, 24).expect("encode-capture");
     assert_eq!(cap_res.capture.frames, 48);
+    let sidecar: serde_json::Value =
+        serde_json::from_slice(&fs::read(encoded_cap.with_extension("json")).unwrap()).unwrap();
+    assert_eq!(sidecar["capture"]["runtime"]["current_version"], env!("STAGECUT_BUILD_VERSION"));
+    assert_eq!(sidecar["capture"]["runtime"], serde_json::to_value(&cap_res.capture.runtime).unwrap());
+    assert!(sidecar["recording"].get("runtime").is_none());
     assert_eq!(cap_res.recording.events.len(), 2);
     assert!(encoded_cap.with_extension("json").is_file());
 

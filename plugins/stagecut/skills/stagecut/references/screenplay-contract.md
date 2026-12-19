@@ -67,8 +67,8 @@ events with verified input from your own recording.
 
 - Omit `render` for a 1280×720 canvas at 30 fps, with footage centered at its original aspect ratio. For an explicit canvas, supply an even `render.width` and optionally an even `render.height`. Set `render.fit: true` to fit footage inside explicit dimensions.
 - `edit.clips` use recording time. Camera keyframes, captions, highlights, redactions, graphics, and narration use edited story time. The example’s 2-second clip at `2×` contributes 1 second, so a source click at 7200 ms appears at story time 6200 ms.
-- `recording.events` use `source_ms` and full recording pixels. Recorded `click`, `double_click`, and `drag` events automatically render expanding click ripples and drag trails unless `edit.style.reduced_motion` is true. Consecutive dense `move` events (<=110ms apart) follow a continuous 1:1 Catmull-Rom spline for smooth drags; sparse jumps use spring easing. Camera centers, highlight rectangles, spotlight rectangles and redaction rectangles also use full recording pixels. Camera keyframes interpolate with smooth ease-in-out S-curve motion and geometric zoom (`cubic-bezier(0.32, 0.0, 0.16, 1.0)`).
-- `edit.style.caption_position` (`auto` default, `bottom`, or `top`; or per-caption `position`) avoids covering active spotlights/highlights by lifting overlapping captions to the top edge automatically. `edit.style.caption_theme` (`auto` default, `dark`, or `light`) adapts pill contrast to dark vs light underlying UI frames. `edit.style.caption_scale` (`0.6..=1.6`, default `1.0`) scales the proportional 16:9 adaptive font budget.
+- `recording.events` use `source_ms` and full recording pixels. Clicks pulse at their recorded positions. Dense moves use time-aware monotone cubic interpolation. Sparse travel follows a shallow arc with a smooth start and stop. Held drags use the actual sampled path. Camera centers, highlight rectangles, spotlight rectangles and redaction rectangles also use full recording pixels. Camera keyframes interpolate with smooth ease-in-out S-curve motion and geometric zoom (`cubic-bezier(0.32, 0.0, 0.16, 1.0)`).
+- `edit.style.caption_position` (`auto` default, `bottom`, or `top`; or per-caption `position`) selects one edge per landscape caption using projected click, lens, highlight and spotlight bounds. `edit.style.caption_theme` (`auto` default, `dark`, or `light`) adapts pill contrast to dark vs light underlying UI frames. `edit.style.caption_scale` (`0.6..=1.6`, default `1.0`) scales the proportional 16:9 adaptive font budget.
 - `edit.cover.at_ms` selects the frame prepended to the export. A cover at 0 works for an opening fade. Use `stagecut frame` to export a separate still for a thumbnail.
 - Set `edit.audio.source_track` to keep audio from one zero-based source track. Source audio requires contiguous clips at speed 1. Use `--narration` for timed audio cues with cuts or speed changes. MP4 encodes audio as AAC and WebM uses Opus. [Narration and graphics](narration-and-graphics.md)
 - Validate with `stagecut validate screenplay.json --json` and inspect review frames before rendering. [Tool demo production](tool-demo-production.md)
@@ -91,9 +91,9 @@ Set `blur` alongside `source` to soften the wallpaper. It defaults to 24 for vid
 
 Each entry in `edit.spotlights` needs a `rect` and a story interval from `start_ms` (inclusive) to `end_ms` (exclusive). Use `shape: "rounded_rect"` (default) for panels or `"ellipse"` for a subject. Set `follow_cursor: true` to center the rectangle on the rendered pointer. This requires a recorded pointer event in a retained clip.
 
-- Use spotlights **sparingly** (2–4 key focal beats per 30–60s video) and pair bottom/edge targets with `camera` pan/zoom so the spotlighted panel sits cleanly in frame.
-- `dim` removes a fraction of background brightness (0–1, default **0.32**). Recommended gentle range: `0.24–0.34`, or `0` with positive `blur` to defocus without darkening.
-- `blur` (0–64, default 0; recommended `4–6`) and `feather` (0–256, default **48**) control background softness and the outer transition. Both scale with the shorter edge of the fitted recording relative to 720 px.
+- Start without dimming. For a hard-to-find local result, try a short hold after the camera settles. Keep both sides of a comparison, navigation or handoff legible. Review [recording direction](recording-director.md).
+- `dim` removes a fraction of background brightness (0–1, default **0.32**). The automatic selector uses `0.20` with no blur or vignette.
+- `blur` (0–64, default 0) and `feather` (0–256, default **48**) control background softness and the outer transition. Both scale with the shorter edge of the fitted recording relative to 720 px.
 - `vignette` (0–1, default 0) darkens the corners progressively while protecting the focus area. Set `marker: true` on a smaller `edit.highlights` rectangle to sweep translucent yellow over a word and underline it. [Generate these tracks from a storyboard](storyboards.md).
 - Overlapping intervals keep all visible focus areas clear and share the strongest active dim and blur. Cues fade in and out unless `edit.style.reduced_motion` is enabled. Graphics, captions, cursor cues and insets remain sharp.
 
@@ -111,7 +111,39 @@ Set `edit.style.cursor_style` to `arrow` (default), `hand`, or `auto` to switch 
 ]
 ```
 
-Omit `duration_ms` for a tap. Held intervals use recording time and follow trims and playback speed. On Windows, `stagecut record --window WINDOW_ID --show-pointer --show-keys --duration-ms 10000 -o ./raw.mp4` samples pointer moves/clicks/double-clicks/drags in window client pixels (~12 ms cadence) alongside W/A/S/D, arrows, Space and Ctrl+F (~8 ms cadence) during capture. Copy the resulting sidecar's `recording` object into the screenplay. Both options are off by default. Enable them only during an intended demonstration and stop before entering private text. The video continues in the background. Both key and pointer sampling pause whenever the target loses focus and end/cancel active holds; keys or mouse buttons already down when focus returns are ignored until released and pressed again.
+Omit `duration_ms` for a tap. Held intervals use recording time and follow trims and playback speed. On Windows, `stagecut record --window WINDOW_ID --show-pointer --show-keys --duration-ms 10000 -o ./raw.mp4` samples pointer moves, clicks, double clicks, holds and drags in window client pixels (~12 ms cadence) alongside W/A/S/D, arrows, Space and Ctrl+F (~8 ms cadence) during capture. Copy the resulting sidecar's `recording` object into the screenplay. Both options are off by default. Enable them only during an intended demonstration and stop before entering private text. The video continues in the background. Both key and pointer sampling pause whenever the target loses focus and end/cancel active holds; keys or mouse buttons already down when focus returns are ignored until released and pressed again.
+
+### Mouse gestures
+
+Choose `left` (default), `middle`, `right`, `back` or `forward` for `button`.
+Set `edit.style.mouse_badges` to true or bake with `auto-camera --mouse-badges`
+to show the action. Use `shortcut_style: "keycaps"` for simultaneous keys.
+Optional mouse modifiers are `ctrl`, `shift`, `alt` and `meta`. Set the
+recording platform for platform-specific names.
+
+| Event | Recording clock |
+| --- | --- |
+| `click` | `source_ms` is button down. |
+| `double_click` | `source_ms` is the first press. Add a positive `interval_ms` and optional `second_position`. A legacy pair without timing uses a 120 ms playback gap. |
+| `hold` | `source_ms` is button down. `duration_ms` gives the measured stationary hold. |
+| `drag` | `press_ms` is button down, `source_ms` is release. Preserve intermediate `move` samples. Older recordings may have only a matching press-origin move. |
+
+For example, this test sequence pauses, moves away, then returns to its origin.
+
+~~~json
+[
+  {"type":"move","source_ms":300,"position":{"x":140,"y":80}},
+  {"type":"move","source_ms":650,"position":{"x":140,"y":80}},
+  {"type":"move","source_ms":980,"position":{"x":410,"y":250}},
+  {"type":"drag","button":"middle","modifiers":["alt"],"press_ms":300,"source_ms":1300,
+   "from":{"x":140,"y":80},"to":{"x":140,"y":80}}
+]
+~~~
+
+The camera keeps the whole viewport for middle and right drags. Left drags
+include intermediate positions when framing the stroke. Trimming a timed pair
+down to one click keeps just that tap. Trims split holds and sampled drags at
+clip boundaries. Keep original event times when changing clip speed.
 
 ## Redactions and local filters
 
@@ -150,7 +182,7 @@ For `stagecut annotate`, the same `redactions` array accepts plain rectangles fo
 - **Vibe Motion Post-Processing (`scene.vibe` on `clip`, `image`, `diagram`)**: `float_3d` (2.5D tilt drift), `beat_pulse` + `bpm` (beat-locked zoom thump), `light_leak`, `chromatic_aberration`, `particles` (`dust` / `stars` / `embers` / `snow`), and `kinetic_title` (`word_pop` / `slide_up` / `glitch_split` / `type_reveal`). See [Vibe Motion](vibe-motion.md).
 - **Automated TTS Narration (`stagecut narrate`)**: Synthesizes per-scene `voiceover` or `edit.captions` via neural Edge TTS (`edge-tts` / `uvx edge-tts`) or offline `SystemTts`, auto-expands scene durations to fit spoken audio, syncs `edit.captions`, and outputs standard `Narration` v1 + `.srt` tracks.
 - **Timed Overlay Cards (`edit.cards`)**: Overlay `lower_third`, `vlog_stamp`, `code_card`, or `diff_card` at `[start_ms, end_ms]` over any recording or scene.
-- **Auto-Camera** uses `edit.camera_auto` when the explicit camera is empty. The planner frames clicks and drag endpoints, falls back to highlights and joins close shots without a reset. See [recording direction](recording-director.md) for `edit.magnifiers`, `edit.style.cursor_idle_ms`, `readout` cards and external focus tracks.
+- **Auto-Camera** uses `edit.camera_auto` when the explicit camera is empty. The planner frames clicks and sampled left drags, falls back to highlights and joins close shots without a reset. See [recording direction](recording-director.md) for `edit.magnifiers`, `edit.style.cursor_idle_ms`, `readout` cards and external focus tracks.
 - **Scene cameras** use optional source-pixel `crop` and flat, scene-local `camera` arrays on clip scenes. A compare source may set `play: true` to advance from `at_ms` with the scene clock, plus `crop` and `fit_mode`. Default sources hold a frame.
 - **Procedural SFX & Ducked BGM (`edit.sound`)**: Configure `sfx: {"clicks":true,"keystrokes":true,"transitions":true,"gain":0.45}` and `bgm: {"path":"music.mp3","gain":0.4,"duck_db":-14.0,"loop_audio":true,"fade_in_ms":300,"fade_out_ms":500}` (automatically ducks BGM during `--narration` speech).
 

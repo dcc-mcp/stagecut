@@ -34,6 +34,8 @@ struct Shot {
     zoom: Option<f64>,
     padding: Option<f64>,
     focus: Option<Rect>,
+    #[serde(default)]
+    spotlight: bool,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +67,7 @@ struct Aim {
     focus: Rect,
     zoom: Option<f64>,
     marker: bool,
+    spotlight: bool,
 }
 
 fn pad(rect: Rect, amount: f64, dims: Dimensions) -> Rect {
@@ -159,6 +162,7 @@ fn locate(shot: &Shot, dims: Dimensions, image: Option<&RgbaImage>) -> Result<Ai
         center,
         focus: shot.focus.unwrap_or_else(|| pad(target, pad_px, dims)),
         zoom: shot.zoom,
+        spotlight: shot.spotlight,
         marker,
     })
 }
@@ -260,17 +264,19 @@ pub fn process(board_path: &Path, apply: Option<(&Path, &Path)>) -> Result<serde
                 step: None,
                 arrow: None,
             });
-            sp.edit.spotlights.push(Spotlight {
-                start_ms: a.start_ms,
-                end_ms: a.end_ms,
-                rect: a.focus,
-                shape: SpotlightShape::RoundedRect,
-                follow_cursor: false,
-                dim: 0.32,
-                blur: 3.0,
-                feather: 88.0,
-                vignette: 0.36,
-            });
+            if a.spotlight {
+                sp.edit.spotlights.push(Spotlight {
+                    start_ms: a.start_ms,
+                    end_ms: a.end_ms,
+                    rect: a.focus,
+                    shape: SpotlightShape::RoundedRect,
+                    follow_cursor: false,
+                    dim: 0.20,
+                    blur: 0.0,
+                    feather: 56.0,
+                    vignette: 0.0,
+                });
+            }
             if let Some(zoom) = a.zoom {
                 let ease = ((a.end_ms - a.start_ms) / 4).min(360);
                 ensure!(ease > 0, "camera shot too short");

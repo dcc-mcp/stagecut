@@ -1,5 +1,5 @@
 mod cua;
-mod update;
+use stagecut::update;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -152,11 +152,11 @@ enum Command {
         #[arg(long)]
         system_audio: bool,
 
-        /// Include WASD, arrows, Space and Ctrl+F press durations (Windows window only)
+        /// Include WASD, arrows, Space, Ctrl+F and Ctrl/Alt/Shift modifiers on keys and mouse gestures
         #[arg(long, requires = "window")]
         show_keys: bool,
 
-        /// Record pointer moves, clicks, double-clicks, and drags in window coordinates (Windows window only)
+        /// Record moves, clicks, double-clicks, holds and drag paths across five mouse buttons (Windows window only)
         #[arg(long, requires = "window")]
         show_pointer: bool,
 
@@ -362,7 +362,10 @@ enum Command {
         /// Fade the rendered cursor after 200–60000 idle milliseconds
         #[arg(long)]
         cursor_idle_ms: Option<u32>,
-        /// Add soft, timed spotlights over the action areas
+        /// Display recorded mouse buttons, gestures and available modifiers with shortcut feedback
+        #[arg(long)]
+        mouse_badges: bool,
+        /// Allow sparse emphasis on isolated details. May select zero shots
         #[arg(long)]
         spotlight: bool,
         /// Keep the overview and add a local detail lens instead of a camera track
@@ -371,8 +374,8 @@ enum Command {
         /// Analyze local pixel changes if there are no visible clicks, drags or highlights
         #[arg(long, conflicts_with = "focus_track")]
         visual: bool,
-        /// Choose pointer clicks alone or correlate them with the visual changes they cause
-        #[arg(long, value_enum, default_value_t = stagecut::auto_camera::FocusMode::Pointer)]
+        /// Frame clicks with their visible results, or skip video analysis with pointer
+        #[arg(long, value_enum, default_value_t)]
         focus_mode: stagecut::auto_camera::FocusMode,
         /// Use external target rectangles in source pixels and source milliseconds
         #[arg(long)]
@@ -380,11 +383,11 @@ enum Command {
         /// Replace explicit camera keyframes when a new track can be built
         #[arg(long)]
         replace_camera: bool,
-        /// Replace existing spotlights instead of appending to them
-        #[arg(long)]
+        /// Clear existing spotlights before selecting new ones
+        #[arg(long, requires = "spotlight")]
         replace_spotlights: bool,
-        /// Keep at most this many auto-generated spotlights, choosing the most significant beats
-        #[arg(long)]
+        /// Upper limit, never a quota (default one per started 15 seconds, up to four)
+        #[arg(long, requires = "spotlight")]
         max_spotlights: Option<usize>,
         /// Accelerate low-change gaps in the selected clips of a silent edit
         #[arg(long)]
@@ -773,6 +776,7 @@ enum PolicyAction {
 
 #[derive(Serialize)]
 struct DoctorReport {
+    runtime: update::RuntimeInfo,
     capture_environment: stagecut::record::CaptureEnvironment,
     ffmpeg_configuration: String,
     ffmpeg_license: String,
@@ -892,6 +896,7 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
         Command::Doctor => {
             let ff = Ffmpeg::get()?;
             let report = DoctorReport {
+                runtime: update::runtime_info(),
                 capture_environment: stagecut::record::detect_capture_environment(),
                 ffmpeg_configuration: ff.configuration(),
                 ffmpeg_license: ff.license(),
@@ -1076,11 +1081,11 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
         }
         Command::AutoCamera {
             input, output, dry_run: _, zoom, dwell_ms, response_ms,
-            cursor_idle_ms, spotlight, magnifier, visual, focus_mode, focus_track,
+            cursor_idle_ms, mouse_badges, spotlight, magnifier, visual, focus_mode, focus_track,
             replace_camera, replace_spotlights, max_spotlights, trim_idle,
         } => {
             let options = DirectorOptions {
-                zoom, dwell_ms, response_ms, cursor_idle_ms, spotlight, magnifier, visual,
+                zoom, dwell_ms, response_ms, cursor_idle_ms, mouse_badges, spotlight, magnifier, visual,
                 focus_mode, focus_track, replace_camera, replace_spotlights, max_spotlights,
                 trim_idle,
             };
@@ -1536,7 +1541,12 @@ fn main() -> ExitCode {
     } else {
         None
     };
-    if !json_err {
+    let recording = matches!(&cli.command, Command::Record { .. } | Command::EncodeCapture { .. });
+    if json_err && matches!(&cli.command, Command::Record { list: false, .. }) {
+        eprintln!("{}", serde_json::json!({"stagecut_runtime": update::runtime_info()}));
+    } else if recording && !json_err {
+        eprintln!("{}", update::runtime_info());
+    } else if !json_err {
         update::report_notice(cached_update.as_ref(), false);
     }
     match run(cli, cached_update.as_ref()) {

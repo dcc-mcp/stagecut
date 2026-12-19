@@ -124,6 +124,7 @@ pub struct RecordRecordingMeta {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RecordCaptureMeta {
+    pub runtime: crate::update::RuntimeInfo,
     pub audio_streams: usize,
     pub backend: String,
     pub capture_mode: String,
@@ -230,7 +231,9 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
     }
     if req.list {
         let listing = list_sources(req.request_permission)?;
-        return Ok(serde_json::to_value(listing)?);
+        let mut report = serde_json::to_value(listing)?;
+        report["runtime"] = serde_json::to_value(crate::update::runtime_info())?;
+        return Ok(report);
     }
 
     if req.system_audio && !cfg!(target_os = "macos") {
@@ -471,7 +474,7 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
         .show_pointer
         .then(|| {
             window_owner
-                .map(|owner| windows::PointerSampler::start(owner, rec_start, enc_w, enc_h))
+                .map(|owner| windows::PointerSampler::start(owner, rec_start, enc_w, enc_h, req.show_keys))
         })
         .flatten();
 
@@ -653,6 +656,7 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
             events,
         },
         capture: RecordCaptureMeta {
+            runtime: crate::update::runtime_info(),
             backend: listing.backend,
             capture_mode: capture_mode.to_string(),
             source,

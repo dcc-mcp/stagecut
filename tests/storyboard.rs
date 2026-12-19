@@ -115,7 +115,13 @@ fn apply_preserves_input_and_compiles_camera_without_overwriting() {
     let out = stagecut::screenplay::load_screenplay(&output).unwrap();
     assert_eq!(out.edit.camera[2].zoom, 1.7);
     assert_eq!(out.edit.camera[2].center.x, 520.0);
-    assert_eq!(out.edit.spotlights.len(), 1);
+    assert!(out.edit.spotlights.is_empty());
+    let mut explicit: Value = serde_json::from_slice(&fs::read(&board).unwrap()).unwrap();
+    explicit["shots"][0]["spotlight"] = json!(true);
+    fs::write(&board, explicit.to_string()).unwrap();
+    let lit = dir.path().join("lit.json");
+    process(&board, Some((&sp, &lit))).unwrap();
+    assert_eq!(stagecut::screenplay::load_screenplay(&lit).unwrap().edit.spotlights.len(), 1);
     assert_eq!(out.edit.highlights.len(), 1);
     assert_eq!(out.recording.events.len(), 1);
     assert!(process(&board, Some((&sp, &output))).is_err());

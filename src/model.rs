@@ -1,3 +1,4 @@
+mod gestures;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -65,11 +66,22 @@ pub enum MappedPointerEvent {
         source_ms: i64,
         position: Point,
         button: Button,
+        second_at_ms: f64,
+        second_position: Point,
+    },
+    Hold {
+        at_ms: f64,
+        source_ms: i64,
+        position: Point,
+        button: Button,
+        release_ms: f64,
     },
     Scroll {
         at_ms: f64,
         source_ms: i64,
         position: Point,
+        delta_x: i32,
+        delta_y: i32,
     },
     Drag {
         at_ms: f64,
@@ -89,6 +101,7 @@ impl MappedPointerEvent {
             MappedPointerEvent::Move { at_ms, .. }
             | MappedPointerEvent::Click { at_ms, .. }
             | MappedPointerEvent::DoubleClick { at_ms, .. }
+            | MappedPointerEvent::Hold { at_ms, .. }
             | MappedPointerEvent::Scroll { at_ms, .. }
             | MappedPointerEvent::Drag { at_ms, .. } => *at_ms,
         }
@@ -99,6 +112,7 @@ impl MappedPointerEvent {
             MappedPointerEvent::Move { position, .. }
             | MappedPointerEvent::Click { position, .. }
             | MappedPointerEvent::DoubleClick { position, .. }
+            | MappedPointerEvent::Hold { position, .. }
             | MappedPointerEvent::Scroll { position, .. } => *position,
             MappedPointerEvent::Drag { to, .. } => *to,
         }
@@ -114,6 +128,8 @@ pub struct MappedInputEvent {
     pub keys: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub second_at_ms: Option<f64>,
     pub action: String,
     pub at_ms: i64,
     pub label: String,
@@ -630,6 +646,11 @@ impl CompiledStory {
             }
             prev_event_ms = Some(ms);
 
+            let mut gestures = gestures::Projection {
+                clips: &clips, events: &screenplay.recording.events,
+                platform: screenplay.recording.platform, badges: screenplay.edit.style.mouse_badges,
+                pointer: &mut pointer_events, input: &mut input_events,
+            };
             match ev {
                 Event::Move { position, .. } => {
                     validate_point(*position, src_w, src_h)?;
@@ -641,48 +662,61 @@ impl CompiledStory {
                         });
                     }
                 }
-                Event::Click {
-                    position, button, ..
-                } => {
+                Event::Click { position, button, modifiers, .. } => {
                     validate_point(*position, src_w, src_h)?;
-                    if let Some(at_ms) = map_source_to_story(&clips, ms) {
-                        pointer_events.push(MappedPointerEvent::Click {
-                            at_ms,
-                            source_ms: ms,
-                            position: *position,
-                            button: *button,
-                        });
-                    }
+                    gestures.click(ms, *position, *button, modifiers);
                 }
-                Event::DoubleClick {
-                    position, button, ..
-                } => {
+                Event::DoubleClick { position, button, modifiers, interval_ms, second_position, .. } => {
                     validate_point(*position, src_w, src_h)?;
-                    if let Some(at_ms) = map_source_to_story(&clips, ms) {
-                        pointer_events.push(MappedPointerEvent::DoubleClick {
-                            at_ms,
-                            source_ms: ms,
-                            position: *position,
-                            button: *button,
-                        });
-                    }
+                    let second = if let Some(gap) = interval_ms {
+                        let t = ms.saturating_add(i64::from(*gap));
+                        if *gap == 0 || t as f64 > src_dur + 1.0 {
+                            bail!("double_click.interval_ms must be positive and inside the recording");
+                        }
+                        let point = second_position.unwrap_or(*position);
+                        validate_point(point, src_w, src_h)?;
+                        Some((t,point))
+                    } else {
+                        if second_position.is_some() { bail!("second_position requires interval_ms"); }
+                        None
+                    };
+                    gestures.double(ms,*position,*button,modifiers,second);
                 }
-                Event::Scroll { position, .. } => {
+                Event::Hold { position, button, duration_ms, modifiers, .. } => {
                     validate_point(*position, src_w, src_h)?;
-                    if let Some(at_ms) = map_source_to_story(&clips, ms) {
-                        pointer_events.push(MappedPointerEvent::Scroll {
-                            at_ms,
-                            source_ms: ms,
-                            position: *position,
-                        });
+                    let end = ms.saturating_add(i64::from(*duration_ms));
+                    if *duration_ms == 0 || end as f64 > src_dur + 1.0 {
+                        bail!("hold.duration_ms must be positive and inside the recording");
                     }
+                    gestures.hold(ms,end,*position,*button,modifiers);
+                }
+                Event::Scroll { position, delta_x, delta_y, step_offsets_ms, .. } => {
+                    if (*delta_x != 0 && *delta_y != 0) || delta_x.unsigned_abs() > 120 || delta_y.unsigned_abs() > 120 {
+                        bail!("scroll requires at most 120 line steps on one axis");
+                    }
+                    validate_point(*position, src_w, src_h)?;
+                    let count = delta_x.unsigned_abs() + delta_y.unsigned_abs();
+                    if !step_offsets_ms.is_empty() && (step_offsets_ms.len() != count as usize
+                        || step_offsets_ms[0] != 0 || !step_offsets_ms.is_sorted()
+                        || ms.saturating_add(i64::from(*step_offsets_ms.last().unwrap())) as f64 > src_dur + 1.) {
+                        bail!("scroll.step_offsets_ms must start at zero and match the ordered detents inside the recording");
+                    }
+                    gestures.wheel(ms,*position,*delta_x,*delta_y,step_offsets_ms);
                 }
                 Event::Drag {
-                    from, to, button, ..
+                    from, to, button, press_ms, modifiers, ..
                 } => {
                     validate_point(*from, src_w, src_h)?;
                     validate_point(*to, src_w, src_h)?;
-                    if let Some(at_ms) = map_source_to_story(&clips, ms) {
+                    if let Some(press) = press_ms {
+                        if !(0..ms).contains(press) {
+                            bail!("drag.press_ms must be non-negative and precede release");
+                        }
+                        gestures.drag(*press, ms, *from, *to, *button, modifiers);
+                    } else if let Some(at_ms) = map_source_to_story(&clips, ms) {
+                        let start = drag_start.and_then(|t| map_source_to_story(&clips,t))
+                            .unwrap_or((at_ms - 200.).max(0.));
+                        gestures.badge(drag_start.unwrap_or(ms),start,*button,modifiers,gestures::Cue::Drag(at_ms));
                         pointer_events.push(MappedPointerEvent::Drag {
                             at_ms,
                             source_ms: ms,
@@ -716,6 +750,7 @@ impl CompiledStory {
                     let mut press = |source_ms, start_ms: f64, release_ms| {
                         input_events.push(MappedInputEvent {
                             keys: keys.clone(),
+                            second_at_ms: None,
                             start_ms,
                             release_ms,
                             action: "press_key".to_string(),
@@ -761,6 +796,7 @@ impl CompiledStory {
                     if let Some(at_ms) = map_source_to_story(&clips, ms) {
                         input_events.push(MappedInputEvent {
                             keys: Vec::new(),
+                            second_at_ms: None,
                             start_ms: at_ms,
                             release_ms: None,
                             action: "type_text".to_string(),
@@ -773,6 +809,7 @@ impl CompiledStory {
             }
         }
 
+        pointer_events.sort_by(|a,b| a.at_ms().total_cmp(&b.at_ms()));
         input_events.sort_by(|a, b| a.start_ms.total_cmp(&b.start_ms));
         if pointer_events.is_empty() && screenplay.edit.spotlights.iter().any(|s| s.follow_cursor) {
             bail!("edit.spotlights: follow_cursor requires a pointer event in the edited clips");

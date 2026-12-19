@@ -152,7 +152,7 @@ stagecut template instantiate tpl_styleframe_dcc_reveal -o ./reveal.otiod \
 
 - **Declarative JSON Screenplays (`stagecut render`, `stagecut frame`, `stagecut schema`)**:
   - Multi-clip trimming, speed ramps (`speed > 1` with fast-forward badge), cover frame selection, and optional source audio trimming.
-  - Smooth Catmull-Rom bicubic zoom/pan camera curves, **linked live Picture-in-Picture insets (`edit.insets`)** mirroring a secondary live region (e.g. 3D viewport while zoomed into parameters), cubic-bezier cursor animation with original geometric dart pointer and click rings, highlight callouts, frosted-glass or solid privacy masks, OS-aware keyboard shortcut pills, and **broadcast-standard balanced multi-line adaptive captions**.
+  - Smooth pan and zoom with bicubic resampling, **linked live Picture-in-Picture insets (`edit.insets`)** mirroring a secondary live region (e.g. 3D viewport while zoomed into parameters), time-aware cursor animation with a geometric dart pointer and click rings, highlight callouts, frosted-glass or solid privacy masks, OS-aware keyboard shortcut pills, and **broadcast-standard balanced multi-line adaptive captions**.
   - Timed image and PNG-sequence graphics, recorded dialogue, Edge TTS or local Piper, and multilingual UTF-8 subtitle sidecars.
 - **Native Screen / Window Capture & CDP Browser Capture (`stagecut record`, `stagecut screenshot`, `stagecut encode-capture`)**:
   - Background Windows Graphics Capture for individual windows, GDI for monitors, Linux X11 and macOS CoreGraphics.
@@ -175,26 +175,30 @@ controls in place and keep the viewport visible.
 
 ~~~sh
 stagecut auto-camera recording.json --dry-run --json
-stagecut auto-camera recording.json --spotlight --cursor-idle-ms 850 -o directed.json
+stagecut auto-camera recording.json --cursor-idle-ms 850 -o directed.json
 stagecut auto-camera examples/desktop.json --visual --dry-run --json
 stagecut import-cua take/showcase.manifest.json -o take/base.json --json
 stagecut template templates/wind-comparison.json --json
 ~~~
 
-Automatic framing skips clicks, double-clicks and drag endpoints inside an
-active recording redaction. The original pointer track remains editable. Nearby repeat actions
-share a hold when the camera has no time to pull back. During a fast pan the
-generated spotlights and magnifiers hand off without overlapping each other.
-When narration extends a scene, masks and focus cues move with its timeline.
-Terminal events keep their original typing speed.
+The CLI defaults to `--focus-mode hybrid`. It compares the area that changed after
+a click with the trigger, stopping before the next action or edit. A remote response
+keeps both panes visible. Changes across disconnected rows in a tree or table
+can frame a whole panel. Switching tabs within the same pane reuses the view
+when the next result fits. A large page change returns to the overview.
+Use `--focus-mode pointer` for an event-only pass.
+Automatic framing ignores masked clicks and drag endpoints and leaves events intact.
+The in-render `edit.camera_auto` planner uses events and highlights without decoding
+the video a second time.
 
-For multi-pane interfaces, `--focus-mode hybrid` correlates each click with the
-visual change it causes, so a navigation click frames the panel it opens instead
-of zooming onto the trigger. Clicks at a viewport corner or hard against an edge
-stay near the overview. Pan and zoom interpolate in a clamp-free coordinate so
-edge-aligned shots travel in a straight line. Use `--max-spotlights <N>` to keep
-only the most significant beats and `--replace-spotlights` to reset an existing
-set instead of appending.
+Start with **no spotlight**. Only try `--spotlight --dry-run --json` when a small
+result still gets lost. Check each shot's `framing`, `target`, `result_ms` (if
+detected) and `spotlight` decision. A plain click, navigation between panes or a
+lens needs no extra dimming. The default allowance is one per started 15 seconds,
+up to four, and may yield zero. Existing lights count toward the allowance.
+`--max-spotlights N` sets a ceiling. To remove an old track in a new edit, use
+`--spotlight --replace-spotlights --max-spotlights 0`. Storyboard shots
+need `"spotlight": true` to request dimming.
 
 In a scripted terminal, end a `type` step with `\n` to press Enter. Both
 `\n` and `\r\n` take one keystroke and put the next output at column one.
@@ -233,7 +237,25 @@ See [framing, spotlights and masks](plugins/stagecut/skills/stagecut/references/
 
 ## Turn marked screenshots into a shot list
 
-`stagecut storyboard board.json --json` locates a box, arrow tip or keyword in each reference screenshot. Review the proposed targets, capture the actual steps and run `stagecut storyboard board.json --screenplay base.json -o tutorial.json` to add timed spotlights, highlights and optional camera moves. Windows OCR can also locate words directly in the recording. [Storyboard guide](plugins/stagecut/skills/stagecut/references/storyboards.md)
+`stagecut storyboard board.json --json` locates a box, arrow tip or keyword in each reference screenshot. Review the proposed targets, capture the actual steps and run `stagecut storyboard board.json --screenplay base.json -o tutorial.json` to add highlights, optional per-shot spotlights and camera moves. Windows OCR can also locate words directly in the recording. [Storyboard guide](plugins/stagecut/skills/stagecut/references/storyboards.md)
+
+## Record and replay mouse gestures
+
+On a Windows window recording, `--show-pointer` records left, middle, right,
+back and forward button gestures. Add `--show-keys` for tutorial keyboard
+controls and Ctrl/Alt/Shift modifiers. Both require a focused target. Keep
+input capture off when entering private information.
+
+~~~sh
+stagecut record --window WINDOW_ID --show-pointer --show-keys --duration-ms 12000 -o take.mp4 --json
+stagecut auto-camera take.json --mouse-badges --cursor-idle-ms 750 -o tutorial.json --json
+~~~
+
+Mouse badges are opt-in. For overlapping input, choose `"shortcut_style": "keycaps"`.
+A middle or right drag keeps the overview. A left drag frames the sampled
+path, including turns and returns. Double clicks retain the gap between
+presses. The cursor follows recorded positions, with interpolated travel where
+the recording has only sparse events.
 
 Use `cursor_style: "auto"` and `shortcut_style: "keycaps"` under `edit.style` for pointing-hand presses, double-click feedback and held keys. [Input events and Windows recording](plugins/stagecut/skills/stagecut/references/screenplay-contract.md#hand-cursor-and-shortcut-display)
 
@@ -334,6 +356,15 @@ Choose a structure for the audience and destination with the [PR, showcase, and 
 ## Update StageCut
 
 An explicit `stagecut update check --json` also reports `outdated_skills` when the CLI matches the latest stable release. In that case `stagecut update apply` repairs only older, matching official Skill installations using checksum-verified archives. It leaves the CLI and shared libraries unchanged. Check `skills_refreshed` and `reload_required` separately from the runtime's `updated` flag. The normal cached check avoids scanning agent directories.
+
+At recording startup the terminal shows the StageCut build and cached release
+status. In JSON mode `record` emits a `stagecut_runtime` line on stderr and
+keeps stdout for the final report. Look for `runtime` in `doctor` and
+`record --list`, or `capture.runtime` in `record` and `encode-capture`
+reports and their adjacent JSON files. The video stays clean.
+`update_available` is null when checks are disabled, unknown or the platform
+package is unverified. Only a newer version with a matching checksum entry
+sets it to true.
 
 Ordinary StageCut commands report a cached update notice on stderr. The initial check and periodic refresh run in the background. Query `stagecut --version` for the current version, or run `stagecut update check --json` for a fresh check (`--check` / `--apply` remain supported as compatibility aliases).
 
