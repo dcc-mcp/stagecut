@@ -28,7 +28,17 @@ jobs:
 
       - name: Install Linux X11 test dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y xvfb
+        run: sudo apt-get update && sudo apt-get install -y xvfb ffmpeg
+
+      - name: Set up vx for codec regressions
+        if: runner.os == 'Linux'
+        uses: loonghao/vx@b642d13c7df30fba2f90bb4b3a71b880553e9dab
+
+      - name: Test lossy audit cadence and static holds
+        if: runner.os == 'Linux'
+        env:
+          STAGECUT_TEST_FFMPEG: ffmpeg
+        run: vx cargo test --locked --lib audit::motion_tests::lossy_codecs_preserve_cadence_and_static_holds -- --ignored
 
       - name: Build and test (Windows / macOS)
         if: runner.os != 'Linux'

@@ -10,6 +10,8 @@
 //! - ITU-R BS.1770-4 / EBU R128 integrated loudness (LUFS), sample peak, clipping, and silence gaps
 
 mod regions;
+#[cfg(test)]
+mod motion_tests;
 pub use regions::{MotionRegion, RegionMotion};
 
 use std::path::Path;
@@ -26,9 +28,10 @@ const GRID_W: usize = 64;
 const GRID_H: usize = 36;
 const HIST_BINS_PER_CH: usize = 8;
 const DUP_MAD_THRESHOLD: f32 = 0.45;
-// A small moving object can be lost in the full-frame average. Require every
-// sampled cell to remain close as well, allowing minor codec noise.
-const DUP_LOCAL_MOTION_THRESHOLD: f32 = 2.0;
+// Ignore weak codec residuals and isolated hot pixels. A one-pixel translation
+// of a 16x24 pointer changes at least 32 pixels along its opposing edges.
+const LOCAL_PIXEL_DELTA: u8 = 64;
+const LOCAL_CHANGED_PIXELS: usize = 16;
 const FREEZE_MIN_MS: f64 = 3500.0;
 const ACTIVE_FREEZE_SPLIT_MS: f64 = 1500.0;
 
@@ -125,31 +128,16 @@ impl FrameSignature {
 
         let total = (GRID_W * GRID_H) as f64;
         for gy in 0..GRID_H {
-            let y0 = gy * h / GRID_H;
-            let y1 = ((gy + 1) * h / GRID_H).max(y0 + 1).min(h);
+            let sy = ((gy * 2 + 1) * h) / (GRID_H * 2);
+            let sy = sy.min(h - 1);
+            let row_off = sy * w * 4;
             for gx in 0..GRID_W {
-                let x0 = gx * w / GRID_W;
-                let x1 = ((gx + 1) * w / GRID_W).max(x0 + 1).min(w);
-                let mut r = 0.0_f32;
-                let mut g = 0.0_f32;
-                let mut b = 0.0_f32;
-                let mut samples = 0.0_f32;
-                // Average a small regular grid inside each cell. This removes the
-                // alignment aliasing of a single point while keeping signatures compact.
-                for sy in 0..8 {
-                    let y = (y0 + ((sy * 2 + 1) * (y1 - y0)) / 16).min(y1 - 1);
-                    for sx in 0..8 {
-                        let x = (x0 + ((sx * 2 + 1) * (x1 - x0)) / 16).min(x1 - 1);
-                        let idx = (y * w + x) * 4;
-                        r += raw[idx] as f32;
-                        g += raw[idx + 1] as f32;
-                        b += raw[idx + 2] as f32;
-                        samples += 1.0;
-                    }
-                }
-                r /= samples;
-                g /= samples;
-                b /= samples;
+                let sx = ((gx * 2 + 1) * w) / (GRID_W * 2);
+                let sx = sx.min(w - 1);
+                let idx = row_off + sx * 4;
+                let r = raw[idx] as f32;
+                let g = raw[idx + 1] as f32;
+                let b = raw[idx + 2] as f32;
                 let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
                 luma[gy * GRID_W + gx] = y;
 
@@ -207,14 +195,6 @@ impl FrameSignature {
         acc / (GRID_W * GRID_H) as f32
     }
 
-    pub(crate) fn local_motion(&self, other: &Self) -> f32 {
-        self.luma
-            .iter()
-            .zip(other.luma.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f32, f32::max)
-    }
-
     pub(crate) fn hist_l1(&self, other: &Self) -> f32 {
         let mut acc = 0.0_f32;
         for (a, b) in self.hist.iter().zip(other.hist.iter()) {
@@ -230,6 +210,7 @@ pub struct VideoFrameAnalyzer {
     total_frames: usize,
     prev2: Option<FrameSignature>,
     prev1: Option<FrameSignature>,
+    previous_frame: Option<RgbaImage>,
     pts_list: Vec<f64>,
     is_dup: Vec<bool>,
     mads: Vec<f32>,
@@ -246,6 +227,7 @@ impl VideoFrameAnalyzer {
             total_frames: 0,
             prev2: None,
             prev1: None,
+            previous_frame: None,
             pts_list: Vec::new(),
             is_dup: Vec::new(),
             mads: Vec::new(),
@@ -259,6 +241,42 @@ impl VideoFrameAnalyzer {
     pub fn push_frame(&mut self, pts_ms: f64, img: &RgbaImage) {
         let sig = FrameSignature::extract(pts_ms, img);
         self.push_signature(sig);
+        // Only inspect pixels when the compact signature would call this a
+        // duplicate. Keep this audit-only evidence out of shared shot signatures.
+        if self.is_dup.last() == Some(&true) {
+            if let Some(previous) = &self.previous_frame {
+                if Self::has_local_motion(previous, img) {
+                    *self.is_dup.last_mut().unwrap() = false;
+                }
+            }
+        }
+        match &mut self.previous_frame {
+            Some(previous) if previous.dimensions() == img.dimensions() => {
+                previous.as_mut().copy_from_slice(img.as_raw());
+            }
+            Some(previous) => *previous = img.clone(),
+            None => self.previous_frame = Some(img.clone()),
+        }
+    }
+
+    fn has_local_motion(previous: &RgbaImage, current: &RgbaImage) -> bool {
+        if previous.dimensions() != current.dimensions() {
+            return true;
+        }
+        let mut changed = 0;
+        for (a, b) in previous.as_raw().chunks_exact(4).zip(current.as_raw().chunks_exact(4)) {
+            // Integer Rec. 601 luma avoids a second full-resolution allocation.
+            let luma = |p: &[u8]| {
+                ((77 * p[0] as u32 + 150 * p[1] as u32 + 29 * p[2] as u32) >> 8) as u8
+            };
+            if luma(a).abs_diff(luma(b)) >= LOCAL_PIXEL_DELTA {
+                changed += 1;
+                if changed >= LOCAL_CHANGED_PIXELS {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub(crate) fn push_signature(&mut self, sig: FrameSignature) {
@@ -269,9 +287,8 @@ impl VideoFrameAnalyzer {
 
         if let Some(p1) = &self.prev1 {
             let mad = p1.luma_mad(&sig);
-            let local_motion = p1.local_motion(&sig);
             let hl1 = p1.hist_l1(&sig);
-            let dup = mad < DUP_MAD_THRESHOLD && local_motion < DUP_LOCAL_MOTION_THRESHOLD;
+            let dup = mad < DUP_MAD_THRESHOLD;
             self.is_dup.push(dup);
             self.mads.push(mad);
 
@@ -897,22 +914,23 @@ mod tests {
         img
     }
 
-    fn solid_moving_rect(w: u32, h: u32, x_pos: u32, rect_w: u32, rect_h: u32) -> RgbaImage {
-        let mut img = RgbaImage::from_pixel(w, h, Rgba([37, 39, 45, 255]));
-        let y0 = (h - rect_h) / 2;
+    fn paint_rect(img: &mut RgbaImage, x_pos: u32, rect_w: u32, rect_h: u32, color: Rgba<u8>) {
+        let y0 = (img.height() - rect_h) / 2;
         for y in y0..y0 + rect_h {
-            for x in x_pos..(x_pos + rect_w).min(w) {
-                img.put_pixel(x, y, Rgba([240, 240, 240, 255]));
+            for x in x_pos..(x_pos + rect_w).min(img.width()) {
+                img.put_pixel(x, y, color);
             }
         }
-        img
     }
 
     fn assert_continuous_motion_is_not_a_duplicate(rect_w: u32, rect_h: u32) {
         let mut analyzer = VideoFrameAnalyzer::new(60.0);
+        let mut frame = RgbaImage::from_pixel(1920, 1080, Rgba([37, 39, 45, 255]));
         for f in 0..240u32 {
             let pts_ms = f as f64 * (1000.0 / 60.0);
-            analyzer.push_frame(pts_ms, &solid_moving_rect(1920, 1080, 192 + f * 6, rect_w, rect_h));
+            paint_rect(&mut frame, 192 + f * 6, rect_w, rect_h, Rgba([240, 240, 240, 255]));
+            analyzer.push_frame(pts_ms, &frame);
+            paint_rect(&mut frame, 192 + f * 6, rect_w, rect_h, Rgba([37, 39, 45, 255]));
         }
         let (metrics, issues) = analyzer.finalize(4000.0);
         assert_eq!(metrics.unique_frames, 240, "every moving frame must be unique: {metrics:?}");
@@ -939,8 +957,8 @@ mod tests {
         let first = FrameSignature::extract(0.0, &base);
         let repeated = FrameSignature::extract(1.0, &base);
         let moved = FrameSignature::extract(2.0, &changed);
-        assert_eq!(first.local_motion(&repeated), 0.0);
-        assert!(first.local_motion(&moved) > DUP_LOCAL_MOTION_THRESHOLD);
+        assert_eq!(first.luma_mad(&repeated), 0.0);
+        assert!(first.luma_mad(&moved) > DUP_MAD_THRESHOLD);
     }
 
     #[test]
