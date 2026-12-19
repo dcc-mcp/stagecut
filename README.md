@@ -93,6 +93,15 @@ Then record and render a part-by-part rig capability showcase with StageCut:
 
 </details>
 
+### Pure Computer-Use Architectural Modeling Showcase (Antigravity + Gemini Neon Extra High + DCC-CUA + StageCut)
+
+Recorded inside **Google Antigravity** with **Gemini Neon (Extra High)** invoking **[DCC-CUA](https://github.com/dcc-mcp/dcc-cua)** + **StageCut** (`stagecut`) on a live **Blender 5.1.1** window: **100% pure Computer Use** (zero `bpy` scripts, zero `dcc-mcp-blender` plugin calls) constructing **126 beveled curved Edit-Mode architectural meshes** (`157,330` vertices / `311,964` triangles, `0` errors) followed by 360° orbit and wireframe topology verification — framed and rendered by StageCut with a `dusk` Studio Backdrop, smooth camera pan/zoom, restrained spotlights, and adaptive captions:
+
+| Pure Computer-Use Modeling & 360° Check (Animated Preview) | StageCut Dusk Backdrop Frame & Multi-Angle Reference Check |
+| :---: | :---: |
+| [![Pure Computer-Use Blender 5.1.1 architecture demo rendered with StageCut](assets/showcase/blender-architecture-pure-cua.gif)](assets/showcase/blender-architecture-pure-cua.mp4) | [![360-degree Blender viewport detail verification against reference](assets/showcase/blender-architecture-pure-cua-360.webp)](assets/showcase/blender-architecture-pure-cua-360.webp) |
+| [**▶ Watch Full StageCut MP4 (720p, 43 s)**](assets/showcase/blender-architecture-pure-cua.mp4) | Studio Backdrop (`dusk`) · camera pan/zoom · restrained spotlights · [DCC-CUA](https://github.com/dcc-mcp/dcc-cua) · [DCC Buddy for Blender](https://github.com/dcc-mcp/dcc-mcp-blender) · [PNG thumbnail](assets/showcase/blender-architecture-pure-cua-thumb.png) |
+
 ## Supported Features & Capabilities
 
 StageCut combines deterministic software/DCC demo recording with non-linear editing, 3D LUT color science, stylized shaders, and audio-first explainer composition in a single Rust binary:
