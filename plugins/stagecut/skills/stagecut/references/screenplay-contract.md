@@ -166,7 +166,7 @@ For `stagecut annotate`, the same `redactions` array accepts plain rectangles fo
 
 - **Social & Platform Presets (`render.preset`)**: `"youtube"` (`1920×1080`), `"douyin"` / `"tiktok"` / `"shorts"` (`1080×1920`), `"square"` (`1080×1080`), `"pr"` (`1280×720`). Omit `render.width` and `render.height` to inherit preset dimensions. Optional `render.loop_crossfade_ms` creates seamless loop tails for `.gif` exports.
 - **Adaptive & Styled Captions (`edit.style`)**:
-  - `caption_position`: `"bottom"` (default), `"top"`, or `"auto"` (lifts above bottom spotlights/insets on 16:9 and clears the bottom 22% Douyin/TikTok UI zone on 9:16).
+  - `caption_position`: `"auto"` (default when omitted), `"bottom"` (explicit bottom placement), or `"top"` (explicit top placement; auto lifts above bottom spotlights/insets on 16:9 and clears the bottom 22% Douyin/TikTok UI zone on 9:16).
   - `caption_theme`: `"dark"`, `"light"`, or `"auto"` (samples local luma behind the pill).
   - `caption_style`: `"pill"` (default), `"karaoke"` (progressive token highlight), or `"bold_pop"` (high-contrast centered outlined captions for 9:16 social shorts).
   - `caption_scale` (`0.6..=1.8`), `font_path` (custom TTF/OTF prepended to embedded DejaVu Sans + system CJK fallback). Explicit `\n` breaks in `Caption.text` are preserved for bilingual stacked captions (e.g. `"打开插件面板\nOpen the plugin panel"`).

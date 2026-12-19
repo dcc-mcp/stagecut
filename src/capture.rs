@@ -374,6 +374,7 @@ fn normalize_events(
 ) -> Result<Vec<Value>> {
     let mut gestures = Gestures::new(Thresholds::default().scaled(scale_x, scale_y));
     let mut released = None;
+    let mut pre_origin_press = None;
     let mut prev_ts = f64::NEG_INFINITY;
 
     for ev in events {
@@ -389,6 +390,11 @@ fn normalize_events(
             bail!("Event after capture stop");
         }
         if ev.epoch_seconds < origin {
+            if ev.kind == "pointerdown" {
+                if let Some(button) = ev.button.and_then(|n| match n { 0 => Some(Button::Left), 1 => Some(Button::Middle), 2 => Some(Button::Right), 3 => Some(Button::Back), 4 => Some(Button::Forward), _ => None }) {
+                    pre_origin_press = Some((button, Point { x: ev.x * scale_x, y: ev.y * scale_y }, ev.modifiers.clone()));
+                }
+            }
             continue;
         }
 
@@ -429,14 +435,15 @@ fn normalize_events(
                         gestures.down(source_ms, pos, button, ev.modifiers.clone());
                     }
                     "pointerup" => {
+                        if let Some((pending, origin_pos, modifiers)) = pre_origin_press.take() { gestures.down(0, origin_pos, pending, modifiers); }
                         gestures.up(source_ms, pos, button, true);
-                        released = Some((source_ms, button));
+                        released = Some((source_ms, button, pos));
                     }
                     _ => {
                         // Some legacy manifests also include the browser's click echo.
                         if !released
                             .take()
-                            .is_some_and(|(ms, b)| b == button && source_ms - ms <= 100)
+                            .is_some_and(|(ms, b, p)| b == button && source_ms - ms <= 100 && (p.x - pos.x).hypot(p.y - pos.y) <= 1.0)
                         {
                             gestures.click(source_ms, pos, button, ev.modifiers.clone());
                         }

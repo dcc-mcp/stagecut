@@ -394,7 +394,7 @@ impl CameraPlan {
             .map(move |(s, start_ms, end_ms)| Magnifier {
                 start_ms,
                 end_ms,
-                center: (!matches!(self.source, FocusSource::Pointer | FocusSource::Hybrid))
+                center: (!matches!(self.source, FocusSource::Pointer) || s.result_ms.is_some())
                     .then_some(s.target),
                 zoom,
                 radius: 112.0,
@@ -435,7 +435,9 @@ fn targets(
             } => {
                 if !masked(*second_position, *second_at_ms) {
                     let second = (second_at_ms.round() as i64).min(duration);
-                    Target::new(second, second, *second_position, *second_position, crop)
+                    Target::new(second, second, *second_position, *second_position, crop).or_else(|| {
+                        (!masked(*position, event.at_ms())).then(|| Target::new(at, at, *position, *position, crop)).flatten()
+                    })
                 } else if !masked(*position, event.at_ms()) {
                     Target::new(at, at, *position, *position, crop)
                 } else {
@@ -478,6 +480,15 @@ fn targets(
                     (false, true) => Target::new(start, start, *from, *from, crop),
                     (false, false) => Target::new(start, at, *from, *to, crop),
                 };
+                if bounds.is_none() {
+                    for sample in events.iter().filter_map(|e| match e {
+                        MappedPointerEvent::Move { at_ms, position, .. } if *at_ms >= press && *at_ms < event.at_ms() && !masked(*position, *at_ms) => Some(*position),
+                        _ => None,
+                    }) {
+                        bounds = Target::new(start, at, sample, sample, crop);
+                        if bounds.is_some() { break; }
+                    }
+                }
                 if let Some(target) = &mut bounds {
                     // A bent stroke may reach well beyond both endpoints.
                     let mut stroke = ContinuousStroke::default();
@@ -657,7 +668,7 @@ fn frame_targets(
         let home_until = next.map(|n| n.start - approach);
         let reset = home_until.map_or(back <= duration, |until| until - back >= 240);
         let hold = match next {
-            Some(n) if !reset => n.start - approach.min((n.start - group.end) * 2 / 3),
+            Some(n) if !reset => n.start - approach.min((n.start - settled) * 2 / 3),
             None if !reset => duration,
             _ => dwell,
         };

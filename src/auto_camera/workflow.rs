@@ -154,7 +154,7 @@ fn choose_plan(
             story.story_duration_ms.floor() as i64,
         )
     };
-    if track.is_none() && selected.is_empty() && options.visual {
+    if track.is_none() && selected.iter().all(|t| t.overview) && options.visual {
         selected = visual::detect(story)?;
         source = FocusSource::VisualChange;
     } else if source == FocusSource::Pointer
@@ -276,7 +276,7 @@ pub fn direct_recording(
     if options.spotlight {
         spotlight_limit = options
             .max_spotlights
-            .unwrap_or_else(|| emphasis::default_limit(duration));
+            .unwrap_or_else(|| emphasis::default_limit(story.story_duration_ms.ceil() as i64));
         let skip_emphasis =
             camera_kept || story.reduced_motion || options.magnifier || plan.shots.is_empty();
         if options.replace_spotlights && (!skip_emphasis || spotlight_limit == 0) {

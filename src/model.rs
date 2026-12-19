@@ -1799,6 +1799,14 @@ fn map_source_to_story(clips: &[ClipSegment], source_ms: i64) -> Option<f64> {
     None
 }
 
+pub(super) fn map_source_to_story_with_clip(clips: &[ClipSegment], source_ms: i64) -> Option<(f64, usize)> {
+    clips.iter().enumerate().find_map(|(idx, c)| {
+        let last = idx + 1 == clips.len();
+        (source_ms >= c.source_start_ms && (source_ms < c.source_end_ms || (last && source_ms == c.source_end_ms)))
+            .then_some((c.story_start_ms + (source_ms - c.source_start_ms) as f64 / c.speed, idx))
+    })
+}
+
 pub fn format_shortcut(platform: Platform, modifiers: &[String], key: &str) -> String {
     join_keys(platform, &shortcut_keys(platform, modifiers, key))
 }

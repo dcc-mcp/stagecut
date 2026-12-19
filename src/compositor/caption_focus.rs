@@ -98,10 +98,11 @@ fn focus_for(story: &CompiledStory, track: &CursorTrack, cap: &Caption) -> Capti
     }
     for lens in &story.magnifiers {
         for ms in samples(lens.start_ms, lens.end_ms) {
+            let active: Vec<_> = story.magnifiers.iter().filter(|cue| cue.start_ms as f64 <= ms && ms < cue.end_ms as f64).copied().collect();
             if let Some(lens) = Lens::at(
                 (region.width, region.height),
                 view_at(ms),
-                &story.magnifiers,
+                &active,
                 track,
                 ms,
                 story.reduced_motion,
@@ -124,12 +125,15 @@ fn focus_for(story: &CompiledStory, track: &CursorTrack, cap: &Caption) -> Capti
         ) {
             continue;
         }
-        let p = event.position();
-        let [x, y] = view_at(event.at_ms())
-            .positioned_in(region)
-            .map_point(p.x, p.y);
         let pad = region.width.min(region.height) as f32 * 0.045;
-        rects.push([x as f32 - pad, y as f32 - pad, 2. * pad, 2. * pad]);
+        let mut add = |at: f64, p: crate::screenplay::Point| {
+            if at >= cap.start_ms as f64 && at < cap.end_ms as f64 {
+                let [x, y] = view_at(at).positioned_in(region).map_point(p.x, p.y);
+                rects.push([x as f32 - pad, y as f32 - pad, 2. * pad, 2. * pad]);
+            }
+        };
+        add(event.at_ms(), event.position());
+        if let MappedPointerEvent::DoubleClick { second_at_ms, second_position, .. } = event { add(*second_at_ms, *second_position); }
     }
     CaptionFocus {
         bottom_reserved,

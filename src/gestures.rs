@@ -87,9 +87,6 @@ impl Gestures {
         if self.pressed(button) {
             return;
         }
-        if self.is_down() {
-            self.last_click = None;
-        }
         self.move_to(at, pos);
         self.presses.push(Press {
             button,
@@ -138,7 +135,7 @@ impl Gestures {
         self.move_to(at, pos);
         let press = self.presses.remove(index);
         let elapsed = at - press.at;
-        if press.dragging && elapsed > 0 {
+        if press.dragging {
             self.last_click = None;
             self.events.push(Event::Drag {
                 source_ms: at,

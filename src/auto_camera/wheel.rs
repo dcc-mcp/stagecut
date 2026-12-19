@@ -127,18 +127,17 @@ fn classify(story: &CompiledStory, groups: &mut [WheelDecision]) -> Result<()> {
         let following = story
             .pointer_events
             .partition_point(|e| e.at_ms() <= g.end_ms);
-        if let Some(next) = story.pointer_events[following..]
-            .iter()
-            .find(|e| !matches!(e, MappedPointerEvent::Move { .. }))
-        {
-            after =
-                after.min(g.last + ((next.at_ms() - g.end_ms) * clip.speed).round() as i64 - 50);
+        if let Some(next) = story.pointer_events[following..].iter()
+            .filter(|e| !matches!(e, MappedPointerEvent::Move { .. }))
+            .flat_map(|e| { let mut ts = vec![e.at_ms()]; if let MappedPointerEvent::DoubleClick { second_at_ms, .. } = e { ts.push(*second_at_ms); } if let MappedPointerEvent::Drag { press_ms: Some(t), .. } = e { ts.push(*t); } ts })
+            .filter(|t| *t > g.end_ms).min_by(f64::total_cmp) {
+            after = after.min(g.last + ((next - g.end_ms) * clip.speed).round() as i64 - 50);
         }
         // Never match a privacy mask or compare across an edit.
         if before >= g.first
             || after <= g.last
             || story.redactions.iter().any(|m| {
-                (m.start_ms as f64) < g.end_ms + (after - g.last) as f64 / clip.speed
+                (m.start_ms as f64) <= g.end_ms + (after - g.last) as f64 / clip.speed
                     && (m.end_ms as f64) > g.start_ms - 50. / clip.speed
             })
         {

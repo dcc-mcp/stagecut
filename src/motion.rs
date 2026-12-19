@@ -480,7 +480,7 @@ impl CursorTrack {
         if self.reduced_motion {
             return None;
         }
-        let press = self.pressed_at(at_ms).filter(|p| p.drag)?;
+        let press = self.presses.iter().find(|p| p.drag && p.start <= at_ms && at_ms < p.end)?;
         Some(DragSegment {
             from: press.origin,
             to: current_pos,
@@ -549,7 +549,9 @@ fn continuous_segment(knots: &[Waypoint], index: usize) -> SegmentMotion {
         if adjacent * delta <= 0. {
             0.
         } else {
-            2. * delta * adjacent / (delta + adjacent)
+            let small = delta.abs().min(adjacent.abs());
+            let ratio = small / delta.abs().max(adjacent.abs());
+            2. * small / (1. + ratio) * delta.signum()
         }
     };
     SegmentMotion::Continuous {

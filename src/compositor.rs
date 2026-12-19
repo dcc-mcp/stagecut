@@ -53,7 +53,6 @@ pub(crate) struct CachedBase {
 pub struct Compositor {
     cursor_sprite: RgbaImage,
     cursor_track: CursorTrack,
-    caption_focus: Vec<caption_focus::CaptionFocus>,
     wallpaper: Option<RgbaImage>,
     pub(crate) fonts: FontChain,
 }
@@ -66,7 +65,6 @@ impl Compositor {
             .unwrap_or_else(|_| FontChain::default_ui().clone());
         Self {
             cursor_sprite,
-            caption_focus: caption_focus::plan(story, &cursor_track),
             cursor_track,
             wallpaper: story.backdrop.as_ref().and_then(|bg| bg.prepare(story.output_region)),
             fonts,
@@ -311,7 +309,7 @@ impl Compositor {
             if let Some(drag) = self.cursor_track.active_drag_at(story_ms, sample.position) {
                 draw_drag_segment(&mut out, view, drag, self.cursor_track.trail_at(story_ms), story.accent_rgb, scale_ui);
             }
-            if let Some(button) = self.cursor_track.held_button_at(story_ms) {
+            if let Some(button) = self.cursor_track.held_button_at(story_ms).filter(|_| !story.reduced_motion) {
                 draw_click_ripple(&mut out, view, ClickRipple {
                     position: sample.position, progress: 0.14, button, secondary: false,
                 }, story.accent_rgb, scale_ui);
@@ -426,6 +424,7 @@ impl Compositor {
         scale_ui: f32,
         src_work: Option<&RgbaImage>,
     ) -> RgbaImage {
+        let caption_focus = caption_focus::plan(story, &self.cursor_track);
         let has_chapters = !story.chapters.is_empty();
         let has_top_chapters =
             has_chapters && story.chapter_bar_position == crate::screenplay::ChapterBarPosition::Top;
@@ -520,7 +519,7 @@ impl Compositor {
                 CaptionPosition::Bottom => bottom_cand,
                 CaptionPosition::Top => top_cand,
                 CaptionPosition::Auto => {
-                    if !is_portrait && self.caption_focus[index].prefer_top(&top_cand, &bottom_cand) {
+                    if !is_portrait && caption_focus[index].prefer_top(&top_cand, &bottom_cand) {
                         top_cand
                     } else {
                         bottom_cand

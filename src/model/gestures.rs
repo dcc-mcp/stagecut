@@ -1,6 +1,6 @@
 //! Project input evidence from the recording clock into the edited timeline.
 use super::{
-    join_keys, map_source_to_story, normalize_modifier, Button, ClipSegment, Event,
+    join_keys, map_source_to_story, map_source_to_story_with_clip, normalize_modifier, Button, ClipSegment, Event,
     MappedInputEvent, MappedPointerEvent as Pointer, Platform, Point,
 };
 use crate::screenplay::PointerModifier;
@@ -44,7 +44,7 @@ impl Projection<'_> {
             offsets
         } {
             let source_ms = ms + i64::from(offset);
-            let Some(at_ms) = map_source_to_story(self.clips, source_ms) else {
+            let Some((at_ms, clip)) = map_source_to_story_with_clip(self.clips, source_ms) else {
                 continue;
             };
             self.pointer.push(Pointer::Scroll {
@@ -55,7 +55,6 @@ impl Projection<'_> {
                 delta_y,
             });
             if self.badges && steps > 0 {
-                let clip = self.clips.partition_point(|c| c.source_end_ms <= source_ms);
                 retained.push((clip, source_ms, at_ms));
             }
         }
