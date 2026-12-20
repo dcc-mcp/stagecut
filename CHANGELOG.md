@@ -4,6 +4,28 @@
 
 StageCut turns marked screenshots and keywords into timed spotlights, camera moves and highlights. The walkthrough shows desktop framing, double-click feedback and shortcut keys using edited Chrome capture frames.
 
+## [0.12.0](https://github.com/dcc-mcp/stagecut/compare/v0.11.1...v0.12.0) (2026-12-20)
+
+
+### Features
+
+* summarize DCC-CUA transport timing offline ([eb6d01c](https://github.com/dcc-mcp/stagecut/commit/eb6d01c0edb46553420e1f0e19400594cd1b1f6a))
+
+
+### Bug Fixes
+
+* **audit:** detect continuous motion in small screen regions ([4db4152](https://github.com/dcc-mcp/stagecut/commit/4db4152153173ff8229ff6dbb97353771fe08bbe))
+* **audit:** detect continuous motion in small screen regions ([53086b1](https://github.com/dcc-mcp/stagecut/commit/53086b1a96bcb4af2d1afa08aae5dc7f7962e55a))
+* **audit:** isolate pixel motion checks and tolerate codec residuals ([4199677](https://github.com/dcc-mcp/stagecut/commit/419967763373edcffb228c9d7780ac58d465e986))
+
+
+### Documentation
+
+* **showcase:** add Antigravity + Gemini Neon Extra High pure Computer-Use Blender showcase ([170a8e1](https://github.com/dcc-mcp/stagecut/commit/170a8e137b6a2e2c37911291f3c077f90a998e1f))
+* **showcase:** add pure Computer-Use Blender architecture showcase (Antigravity + Gemini Neon Extra High + DCC-CUA + StageCut) ([86b9153](https://github.com/dcc-mcp/stagecut/commit/86b9153ca3f55e36c44fd09b19b7e250f5caf932))
+* **showcase:** fix pure CUA section placement ([8e76a60](https://github.com/dcc-mcp/stagecut/commit/8e76a603d6173fdddfccae87f50fddc048a4bead))
+* **showcase:** restore Voxy feature section placement ([2903449](https://github.com/dcc-mcp/stagecut/commit/2903449fd73cd459f6aa03da52b98df8d88f84f2))
+
 ## [0.11.1](https://github.com/dcc-mcp/stagecut/compare/v0.11.0...v0.11.1) (2026-12-19)
 
 
