@@ -10,6 +10,8 @@
 //! - ITU-R BS.1770-4 / EBU R128 integrated loudness (LUFS), sample peak, clipping, and silence gaps
 
 mod regions;
+#[cfg(test)]
+mod motion_tests;
 pub use regions::{MotionRegion, RegionMotion};
 
 use std::path::Path;
@@ -26,6 +28,10 @@ const GRID_W: usize = 64;
 const GRID_H: usize = 36;
 const HIST_BINS_PER_CH: usize = 8;
 const DUP_MAD_THRESHOLD: f32 = 0.45;
+// Ignore weak codec residuals and isolated hot pixels. A one-pixel translation
+// of a 16x24 pointer changes at least 32 pixels along its opposing edges.
+const LOCAL_PIXEL_DELTA: u8 = 64;
+const LOCAL_CHANGED_PIXELS: usize = 16;
 const FREEZE_MIN_MS: f64 = 3500.0;
 const ACTIVE_FREEZE_SPLIT_MS: f64 = 1500.0;
 
@@ -204,6 +210,7 @@ pub struct VideoFrameAnalyzer {
     total_frames: usize,
     prev2: Option<FrameSignature>,
     prev1: Option<FrameSignature>,
+    previous_frame: Option<RgbaImage>,
     pts_list: Vec<f64>,
     is_dup: Vec<bool>,
     mads: Vec<f32>,
@@ -220,6 +227,7 @@ impl VideoFrameAnalyzer {
             total_frames: 0,
             prev2: None,
             prev1: None,
+            previous_frame: None,
             pts_list: Vec::new(),
             is_dup: Vec::new(),
             mads: Vec::new(),
@@ -233,6 +241,42 @@ impl VideoFrameAnalyzer {
     pub fn push_frame(&mut self, pts_ms: f64, img: &RgbaImage) {
         let sig = FrameSignature::extract(pts_ms, img);
         self.push_signature(sig);
+        // Only inspect pixels when the compact signature would call this a
+        // duplicate. Keep this audit-only evidence out of shared shot signatures.
+        if self.is_dup.last() == Some(&true) {
+            if let Some(previous) = &self.previous_frame {
+                if Self::has_local_motion(previous, img) {
+                    *self.is_dup.last_mut().unwrap() = false;
+                }
+            }
+        }
+        match &mut self.previous_frame {
+            Some(previous) if previous.dimensions() == img.dimensions() => {
+                previous.as_mut().copy_from_slice(img.as_raw());
+            }
+            Some(previous) => *previous = img.clone(),
+            None => self.previous_frame = Some(img.clone()),
+        }
+    }
+
+    fn has_local_motion(previous: &RgbaImage, current: &RgbaImage) -> bool {
+        if previous.dimensions() != current.dimensions() {
+            return true;
+        }
+        let mut changed = 0;
+        for (a, b) in previous.as_raw().chunks_exact(4).zip(current.as_raw().chunks_exact(4)) {
+            // Integer Rec. 601 luma avoids a second full-resolution allocation.
+            let luma = |p: &[u8]| {
+                ((77 * p[0] as u32 + 150 * p[1] as u32 + 29 * p[2] as u32) >> 8) as u8
+            };
+            if luma(a).abs_diff(luma(b)) >= LOCAL_PIXEL_DELTA {
+                changed += 1;
+                if changed >= LOCAL_CHANGED_PIXELS {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub(crate) fn push_signature(&mut self, sig: FrameSignature) {
@@ -868,6 +912,53 @@ mod tests {
             }
         }
         img
+    }
+
+    fn paint_rect(img: &mut RgbaImage, x_pos: u32, rect_w: u32, rect_h: u32, color: Rgba<u8>) {
+        let y0 = (img.height() - rect_h) / 2;
+        for y in y0..y0 + rect_h {
+            for x in x_pos..(x_pos + rect_w).min(img.width()) {
+                img.put_pixel(x, y, color);
+            }
+        }
+    }
+
+    fn assert_continuous_motion_is_not_a_duplicate(rect_w: u32, rect_h: u32) {
+        let mut analyzer = VideoFrameAnalyzer::new(60.0);
+        let mut frame = RgbaImage::from_pixel(1920, 1080, Rgba([37, 39, 45, 255]));
+        for f in 0..240u32 {
+            let pts_ms = f as f64 * (1000.0 / 60.0);
+            paint_rect(&mut frame, 192 + f * 6, rect_w, rect_h, Rgba([240, 240, 240, 255]));
+            analyzer.push_frame(pts_ms, &frame);
+            paint_rect(&mut frame, 192 + f * 6, rect_w, rect_h, Rgba([37, 39, 45, 255]));
+        }
+        let (metrics, issues) = analyzer.finalize(4000.0);
+        assert_eq!(metrics.unique_frames, 240, "every moving frame must be unique: {metrics:?}");
+        assert!(metrics.freeze_segments.is_empty(), "continuous motion must not look frozen: {metrics:?}");
+        assert!(!metrics.cadence_mismatch, "continuous motion must not look like 2:3 cadence: {metrics:?}");
+        assert!(!issues.iter().any(|issue| issue.code == "cadence_mismatch"));
+    }
+
+    #[test]
+    fn issue_50_small_continuous_motion_is_not_a_freeze() {
+        assert_continuous_motion_is_not_a_duplicate(30, 36);
+    }
+
+    #[test]
+    fn issue_50_medium_continuous_motion_is_not_a_cadence_mismatch() {
+        assert_continuous_motion_is_not_a_duplicate(290, 390);
+    }
+
+    #[test]
+    fn sub_grid_images_preserve_static_and_local_motion_signatures() {
+        let base = RgbaImage::from_pixel(2, 1, Rgba([40, 40, 40, 255]));
+        let mut changed = base.clone();
+        changed.put_pixel(1, 0, Rgba([240, 240, 240, 255]));
+        let first = FrameSignature::extract(0.0, &base);
+        let repeated = FrameSignature::extract(1.0, &base);
+        let moved = FrameSignature::extract(2.0, &changed);
+        assert_eq!(first.luma_mad(&repeated), 0.0);
+        assert!(first.luma_mad(&moved) > DUP_MAD_THRESHOLD);
     }
 
     #[test]
