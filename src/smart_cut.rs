@@ -42,6 +42,8 @@ pub struct SmartCutPlan {
     pub fps: u32,
     pub source_duration_ms: i64,
     pub story_duration_ms: f64,
+    /// Source milliseconds removed by the cuts; differs from `source_duration_ms - story_duration_ms`
+    /// when input clips use speed != 1.0.
     pub saved_ms: f64,
     pub cuts: Vec<Cut>,
     pub ranges: Vec<RangeMap>,
@@ -59,6 +61,7 @@ pub struct SmartCutReport {
     pub output: Option<PathBuf>,
     pub source_duration_ms: i64,
     pub story_duration_ms: f64,
+    /// Source milliseconds removed by the cuts.
     pub saved_ms: f64,
     pub cut_count: usize,
     pub range_count: usize,
@@ -313,7 +316,7 @@ fn detect_idle(
     Ok(merge_spans(idle))
 }
 
-/// Append a suffix to the file name, preserving any existing extension.
+/// Insert a suffix before the final extension: `<stem>.json` -> `<stem>.<suffix>.json`.
 fn appended_path(path: &Path, suffix: &str) -> PathBuf {
     let name = path
         .file_name()
@@ -324,6 +327,39 @@ fn appended_path(path: &Path, suffix: &str) -> PathBuf {
         _ => (name.as_str(), String::new()),
     };
     path.with_file_name(format!("{stem}.{suffix}{ext}"))
+}
+
+/// Derive the sibling plan path `<stem>.smart-cut.json` from an output screenplay.
+/// Outputs already ending in `.smart-cut.json` get an additional suffix so the
+/// plan can never replace the screenplay itself.
+fn plan_path_for(output: &Path) -> PathBuf {
+    let name = output
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "output.json".into());
+    let stem = name
+        .strip_suffix(".smart-cut.json")
+        .or_else(|| name.strip_suffix(".json"))
+        .unwrap_or(&name);
+    let suffix = if name.ends_with(".smart-cut.json") {
+        ".smart-cut.smart-cut.json"
+    } else {
+        ".smart-cut.json"
+    };
+    output.with_file_name(format!("{stem}{suffix}"))
+}
+
+/// Create a unique temporary sibling path for atomic replacement.
+fn temp_path_for(path: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let mut counter = 0u32;
+    loop {
+        let candidate = appended_path(path, &format!("tmp-{pid}-{counter}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        counter += 1;
+    }
 }
 
 fn beat_near(value: i64, beats: &[i64], tolerance: i64) -> Option<i64> {
@@ -700,23 +736,25 @@ pub fn apply_plan(
         let ms = ev.source_ms();
         !plan.cuts.iter().any(|c| ms >= c.start_ms && ms < c.end_ms)
     });
-    // A redaction entirely inside a cut has no retained source frames; dropping
-    // it avoids a zero-length mask that the engine would reject.
+    // A redaction is dropped only when none of its source frames survive a cut.
+    // Any retained overlap stays covered, with floor/ceil outward rounding around
+    // the cut boundary so no retained source frame loses its mask.
     out.edit.redactions = masks
         .into_iter()
         .filter_map(|mut mask| {
             let a = story.story_to_source_ms((mask.start_ms as f64).clamp(0.0, story.story_duration_ms));
             let b = story.story_to_source_ms((mask.end_ms as f64).clamp(0.0, story.story_duration_ms));
-            if b - a <= 1e-6
-                || plan
-                    .cuts
-                    .iter()
-                    .any(|c| (c.start_ms as f64) < b && a < (c.end_ms as f64))
-            {
-                return None;
-            }
-            mask.start_ms = story_time(&plan.ranges, a).floor() as i64;
-            mask.end_ms = story_time(&plan.ranges, b).ceil() as i64;
+            let overlaps: Vec<&RangeMap> = plan
+                .ranges
+                .iter()
+                .filter(|r| a < r.source_end_ms as f64 && (r.source_start_ms as f64) < b)
+                .collect();
+            let first = overlaps.first()?;
+            let last = overlaps.last()?;
+            let kept_start = a.max(first.source_start_ms as f64);
+            let kept_end = b.min(last.source_end_ms as f64);
+            mask.start_ms = story_time(&plan.ranges, kept_start).floor() as i64;
+            mask.end_ms = story_time(&plan.ranges, kept_end).ceil() as i64;
             (mask.end_ms > mask.start_ms).then_some(mask)
         })
         .collect();
@@ -779,17 +817,25 @@ pub fn run(
         // touching the destination file.
         CompiledStory::compile_auto(&edited, output)
             .with_context(|| format!("Validate edited screenplay at {}", output.display()))?;
-        let plan_path = appended_path(output, "smart-cut.json");
+        let plan_path = plan_path_for(output);
+        ensure!(plan_path != *output, "Plan path must differ from the output screenplay");
         let plan_json = serde_json::to_string_pretty(&plan)?;
-        let temp_output = appended_path(output, "tmp");
-        let temp_plan = appended_path(&plan_path, "tmp");
-        fs::write(&temp_output, json).with_context(|| format!("Write {}", temp_output.display()))?;
-        fs::rename(&temp_output, output)
-            .with_context(|| format!("Replace {}", output.display()))?;
-        fs::write(&temp_plan, plan_json)
-            .with_context(|| format!("Write {}", temp_plan.display()))?;
-        fs::rename(&temp_plan, &plan_path)
-            .with_context(|| format!("Replace {}", plan_path.display()))?;
+        let temp_output = temp_path_for(output);
+        let temp_plan = temp_path_for(&plan_path);
+        let write_result = (|| -> Result<()> {
+            fs::write(&temp_output, json).with_context(|| format!("Write {}", temp_output.display()))?;
+            fs::write(&temp_plan, plan_json).with_context(|| format!("Write {}", temp_plan.display()))?;
+            fs::rename(&temp_output, output)
+                .with_context(|| format!("Replace {}", output.display()))?;
+            fs::rename(&temp_plan, &plan_path)
+                .with_context(|| format!("Replace {}", plan_path.display()))?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temp_output);
+            let _ = fs::remove_file(&temp_plan);
+        }
+        write_result?;
     }
     Ok((report, plan))
 }
@@ -1012,29 +1058,29 @@ mod tests {
         assert!((check.story_duration_ms - 2_500.0).abs() < 1e-6);
     }
 
+    fn redaction(start_ms: i64, end_ms: i64) -> crate::screenplay::Redaction {
+        crate::screenplay::Redaction {
+            start_ms,
+            end_ms,
+            rect: crate::screenplay::Rect { x: 10.0, y: 10.0, width: 50.0, height: 50.0 },
+            label: None,
+            style: None,
+            strength: None,
+        }
+    }
+
     #[test]
-    fn remapped_cues_and_redactions_stay_valid_across_cuts() {
+    fn redactions_inside_cuts_are_dropped_but_cross_cut_coverage_is_preserved() {
         let mut sp = base(vec![
             Event::Click { source_ms: 1_000, position: Point { x: 10.0, y: 10.0 }, button: Default::default(), modifiers: vec![] },
             Event::Click { source_ms: 15_000, position: Point { x: 20.0, y: 20.0 }, button: Default::default(), modifiers: vec![] },
         ]);
-        let rect = crate::screenplay::Rect { x: 10.0, y: 10.0, width: 50.0, height: 50.0 };
-        sp.edit.redactions.push(crate::screenplay::Redaction {
-            start_ms: 4_800,
-            end_ms: 5_500,
-            rect,
-            label: None,
-            style: None,
-            strength: None,
-        });
-        sp.edit.redactions.push(crate::screenplay::Redaction {
-            start_ms: 7_000,
-            end_ms: 9_000,
-            rect,
-            label: None,
-            style: None,
-            strength: None,
-        });
+        // Entirely inside the removed [5_000, 6_400) interval: no retained frames.
+        sp.edit.redactions.push(redaction(5_200, 6_000));
+        // Partially overlaps the cut: [4_800, 5_000) survives and must stay masked.
+        sp.edit.redactions.push(redaction(4_800, 5_500));
+        // Spans the whole cut: both sides must stay continuously covered.
+        sp.edit.redactions.push(redaction(3_000, 9_000));
         sp.edit.captions.push(crate::screenplay::Caption {
             start_ms: 7_000,
             end_ms: 9_000,
@@ -1044,21 +1090,38 @@ mod tests {
         let story = compiled(&sp);
         let plan = plan_with_cut(5_000, 6_400, 20_000);
         let edited = apply_plan(&sp, &story, &plan, 20_000).unwrap();
-        assert_eq!(edited.edit.redactions.len(), 1);
-        assert_eq!(edited.edit.redactions[0].start_ms, 5_600);
-        assert_eq!(edited.edit.redactions[0].end_ms, 7_600);
+        assert_eq!(edited.edit.redactions.len(), 2);
+        assert_eq!(edited.edit.redactions[0].start_ms, 4_800);
+        assert_eq!(edited.edit.redactions[0].end_ms, 5_000);
+        assert_eq!(edited.edit.redactions[1].start_ms, 3_000);
+        assert_eq!(edited.edit.redactions[1].end_ms, 7_600);
         assert_eq!(edited.edit.captions[0].start_ms, 5_600);
         assert_eq!(edited.edit.captions[0].end_ms, 7_600);
         let check = compiled(&edited);
         assert!((check.story_to_source_ms(5_600.0) - 7_000.0).abs() < 1e-6);
+        // Every retained source frame inside [3_000, 9_000) is covered by the long mask.
+        for source in (3_000..9_000).step_by(100) {
+            if (5_000..6_400).contains(&source) {
+                continue;
+            }
+            let story_ms = story_time(&plan.ranges, source as f64).floor() as i64;
+            assert!(story_ms >= 3_000 && story_ms < 7_600, "uncovered source {source}");
+        }
     }
 
     #[test]
-    fn appended_path_never_replaces_the_input() {
-        assert_eq!(appended_path(Path::new("out.json"), "smart-cut.json"), Path::new("out.smart-cut.json.json"));
+    fn plan_path_never_replaces_the_input() {
         assert_eq!(
-            appended_path(Path::new("out.smart-cut.json"), "smart-cut.json"),
-            Path::new("out.smart-cut.smart-cut.json.json")
+            plan_path_for(Path::new("out.json")),
+            Path::new("out.smart-cut.json")
+        );
+        assert_eq!(
+            plan_path_for(Path::new("out.smart-cut.json")),
+            Path::new("out.smart-cut.smart-cut.json")
+        );
+        assert_eq!(
+            temp_path_for(Path::new("out.json")).extension().unwrap(),
+            "json"
         );
     }
 

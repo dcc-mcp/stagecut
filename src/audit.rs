@@ -460,7 +460,7 @@ impl VideoFrameAnalyzer {
                 let span = self.pts_list[idx - 1] + frame_step_ms - self.pts_list[start];
                 if span >= SCENE_HOLD_SPLIT_MS {
                     cut_points.push(start);
-                    cut_points.push(idx.min(self.total_frames - 1));
+                    cut_points.push(idx);
                 }
             } else {
                 idx += 1;
@@ -494,6 +494,10 @@ impl VideoFrameAnalyzer {
             } else {
                 (self.pts_list[b - 1] + frame_step_ms).round() as i64
             };
+            // Static holds are intentional waits, not dropped motion frames;
+            // suppress per-scene cadence_mismatch for them while keeping the
+            // global metric unchanged.
+            let static_hold = b > a && (active == 0 || dup * 10 >= active * 9);
             scene_cadence.push(SceneCadence {
                 start_ms,
                 end_ms,
@@ -501,10 +505,11 @@ impl VideoFrameAnalyzer {
                 active_frames: active,
                 active_duplicates: dup,
                 effective_motion_fps: (fps * 100.0).round() / 100.0,
-                cadence_mismatch: active >= 15
+                cadence_mismatch: !static_hold
+                    && active >= 15
                     && dup as f64 / active as f64 >= 0.22
                     && fps < self.container_fps * 0.80,
-                static_hold: b > a && (active == 0 || dup * 10 >= active * 9),
+                static_hold,
             });
         }
 
@@ -1113,6 +1118,28 @@ mod tests {
                 assert!(!scene.cadence_mismatch, "motion scene must not be flagged: {scene:?}");
             }
         }
+    }
+
+    #[test]
+    fn scene_cadence_trailing_static_hold_is_not_flagged_or_split_into_one_frame() {
+        let mut analyzer = VideoFrameAnalyzer::new(60.0);
+        let motion = solid_moving_box(320, 180, 20, [22, 30, 46]);
+        for f in 0..60 {
+            let pts_ms = f as f64 * (1000.0 / 60.0);
+            let frame = solid_moving_box(320, 180, 20 + (f as u32) * 4, [22, 30, 46]);
+            analyzer.push_frame(pts_ms, &frame);
+        }
+        // 1s deliberate hold at the end of the clip.
+        for f in 60..120 {
+            analyzer.push_frame(f as f64 * (1000.0 / 60.0), &motion);
+        }
+        let (metrics, _) = analyzer.finalize(2000.0);
+        assert_eq!(metrics.scene_cadence.len(), 2, "{metrics:?}");
+        assert!(!metrics.scene_cadence[0].static_hold);
+        assert!(!metrics.scene_cadence[0].cadence_mismatch);
+        assert!(metrics.scene_cadence[1].static_hold);
+        assert!(!metrics.scene_cadence[1].cadence_mismatch);
+        assert!(metrics.scene_cadence[1].duration_ms >= 950);
     }
 
     #[test]
