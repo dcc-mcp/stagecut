@@ -453,12 +453,8 @@ fn graphic_binding(
     let scale_x = f64::from(region.width) / f64::from(info.width);
     let scale_y = f64::from(region.height) / f64::from(info.height);
     let rect = Crop {
-        x: ((f64::from(roi_x) * scale_x).round() as u32)
-            .max(0)
-            .min(canvas_w.saturating_sub(1)),
-        y: ((f64::from(roi_y) * scale_y).round() as u32)
-            .max(0)
-            .min(canvas_h.saturating_sub(1)),
+        x: ((f64::from(roi_x) * scale_x).round() as u32).min(canvas_w.saturating_sub(1)),
+        y: ((f64::from(roi_y) * scale_y).round() as u32).min(canvas_h.saturating_sub(1)),
         width: ((f64::from(roi_w) * scale_x).round() as u32)
             .max(1)
             .min(canvas_w),

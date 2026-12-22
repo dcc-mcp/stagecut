@@ -1,16 +1,16 @@
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 use image::{Rgba, RgbaImage};
 use serde_json::{json, Value};
+use stagecut::ffmpeg_ffi::Ffmpeg;
 use stagecut::matting::{generate_matte, resolve_matte_source, MatteInput};
 use stagecut::media::{EncodeProfile, WebmEncoder};
 use stagecut::screenplay::{MattingConfig, Screenplay};
 use tempfile::TempDir;
 
 fn ffmpeg_available() -> bool {
-    Command::new("ffmpeg").arg("-version").output().is_ok()
+    Ffmpeg::get().is_ok()
 }
 
 fn make_source_video(path: &Path, w: u32, h: u32, fps: u32, frames: usize) {
