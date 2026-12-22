@@ -246,6 +246,7 @@ pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
     let screenplay = Screenplay {
         version: 1,
         recording: Recording::default(),
+        matting: None,
         edit: Edit {
             crop: None,
             backdrop: None,

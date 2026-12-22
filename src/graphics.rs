@@ -76,7 +76,7 @@ impl GraphicLayer {
     }
 }
 
-fn sequence_frames(dir: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn sequence_frames(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut numbered = Vec::new();
     for entry in
         fs::read_dir(dir).with_context(|| format!("Read PNG sequence {}", dir.display()))?

@@ -392,6 +392,7 @@ pub fn import_showcase(path: &Path, output: Option<&Path>) -> Result<ImportRepor
     let sp = Screenplay {
         version: 1,
         recording,
+        matting: None,
         edit,
         render: Render::for_recording(manifest.width, manifest.height, manifest.fps),
     };

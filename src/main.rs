@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
@@ -22,6 +22,7 @@ use stagecut::library::{
     delete_library_item, find_library_item, list_library_entries, resolve_template_spec,
     save_library_item_from_file, LibraryKind, LibraryScope,
 };
+use stagecut::matting::{generate_matte, MatteInput};
 use stagecut::media::beats::detect_beats;
 use stagecut::media::{
     available_video_formats, inspect_video, is_video_path, render_screenplay_range, render_with_encoder, render_single_frame,
@@ -531,6 +532,48 @@ enum Command {
         inputs: Vec<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
+    },
+
+    /// Generate an opt-in RGBA presenter cutout from an alpha sequence or local ONNX sidecar
+    Matte {
+        screenplay: PathBuf,
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+        /// Named `edit.sources` key, or empty for the primary recording
+        #[arg(long, default_value = "")]
+        source: String,
+        /// Presenter ROI in source pixels as `x,y,width,height`
+        #[arg(long)]
+        roi: String,
+        /// Existing numbered RGBA PNG directory carrying alpha
+        #[arg(long, conflicts_with_all = ["onnx_program", "onnx_model"])]
+        alpha_sequence: Option<PathBuf>,
+        /// Authorized local ONNX segmentation runner accepting `<model> <w> <h>` and raw RGBA on stdin
+        #[arg(long, requires = "onnx_model")]
+        onnx_program: Option<PathBuf>,
+        /// Local ONNX model file (opt-in; never downloaded)
+        #[arg(long, requires = "onnx_program")]
+        onnx_model: Option<PathBuf>,
+        /// Extra arguments forwarded to the ONNX sidecar
+        #[arg(long, requires = "onnx_program")]
+        onnx_arg: Vec<String>,
+        /// Minimum mean alpha before a frame falls back (0..=1)
+        #[arg(long)]
+        min_confidence: Option<f64>,
+        /// Matte edge feather radius in source pixels (0..=32)
+        #[arg(long)]
+        feather: Option<f32>,
+        /// Maximum tolerated fallback frame ratio (0..=1)
+        #[arg(long)]
+        max_fallback_ratio: Option<f64>,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Duration to matte in milliseconds (defaults to the source duration)
+        #[arg(long)]
+        duration_ms: Option<i64>,
+        /// Write an editable screenplay with the generated layer bound under `edit.graphics`
+        #[arg(long)]
+        out_screenplay: Option<PathBuf>,
     },
 
     /// Print the AI-friendly self-describing EffectManifest & plugin protocol registry
@@ -1287,6 +1330,94 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
         Command::Project { action } => run_project_action(action, compact)?,
         Command::Library { action } => run_library_action(action, compact)?,
         Command::Lut { action } => run_lut_action(action, compact)?,
+        Command::Matte {
+            screenplay,
+            output,
+            source,
+            roi,
+            alpha_sequence,
+            onnx_program,
+            onnx_model,
+            onnx_arg,
+            min_confidence,
+            feather,
+            max_fallback_ratio,
+            fps,
+            duration_ms,
+            out_screenplay,
+        } => {
+            let sp = load_screenplay(&screenplay)?;
+            let root = screenplay.parent().unwrap_or_else(|| std::path::Path::new("."));
+            let mut config = sp
+                .matting
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Screenplay requires an explicit `matting` block"))?;
+            if !source.is_empty() {
+                config.source = source;
+            }
+            if let Some(value) = min_confidence {
+                config.min_confidence = value;
+            }
+            if let Some(value) = feather {
+                config.feather = value;
+            }
+            if let Some(value) = max_fallback_ratio {
+                config.max_fallback_ratio = value;
+            }
+            let parts: Vec<f64> = roi
+                .split(',')
+                .map(|s| s.trim().parse::<f64>().with_context(|| format!("Parse roi `{roi}`")))
+                .collect::<Result<_>>()?;
+            if parts.len() != 4 {
+                bail!("roi must be `x,y,width,height` in source pixels");
+            }
+            config.roi = stagecut::screenplay::Rect {
+                x: parts[0],
+                y: parts[1],
+                width: parts[2],
+                height: parts[3],
+            };
+            let video = if config.source.trim().is_empty() {
+                let primary = sp.recording.path.trim();
+                if primary.is_empty() {
+                    bail!("Screenplay requires recording.path or matting.source");
+                }
+                let p = root.join(primary);
+                if !p.is_file() {
+                    bail!("Primary recording does not exist: {}", p.display());
+                }
+                p
+            } else {
+                root.join(config.source.trim())
+            };
+            let info = stagecut::media::inspect_video(&video)?;
+            let duration = duration_ms.unwrap_or_else(|| info.duration_ms.round() as i64);
+            let input = match (alpha_sequence, onnx_program, onnx_model) {
+                (Some(directory), None, None) => MatteInput::AlphaSequence { directory },
+                (None, Some(program), Some(model)) => MatteInput::OnnxSidecar {
+                    program,
+                    model,
+                    args: onnx_arg,
+                },
+                _ => bail!("Provide either --alpha-sequence or --onnx-program with --onnx-model"),
+            };
+            let report = generate_matte(
+                &screenplay,
+                &config,
+                input,
+                &output,
+                duration,
+                fps,
+            )?;
+            if let Some(target) = out_screenplay {
+                let mut edited = sp;
+                edited.matting = Some(config);
+                let json = serde_json::to_string_pretty(&edited)?;
+                std::fs::write(&target, json)
+                    .with_context(|| format!("Write {}", target.display()))?;
+            }
+            emit_json(&report, compact)?;
+        }
         Command::Registry => {
             let reg = effect_manifest_registry();
             emit_json(&reg, compact)?;

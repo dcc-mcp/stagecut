@@ -238,6 +238,7 @@ pub struct CompiledWatermark {
 pub struct CompiledStory {
     pub(crate) luts: crate::effects::lut::LutTrack,
     pub root: PathBuf,
+    pub matting: Option<crate::screenplay::MattingConfig>,
     pub(crate) graphics: Vec<GraphicLayer>,
     pub(crate) backdrop: Option<CompiledBackdrop>,
     pub watermark: Option<CompiledWatermark>,
@@ -312,6 +313,7 @@ pub struct ValidateReport {
     pub fast_forward: Vec<FastForwardInterval>,
     pub input_events: Vec<MappedInputEvent>,
     pub redactions: usize,
+    pub matting: usize,
     pub source: String,
 }
 
@@ -865,6 +867,7 @@ impl CompiledStory {
         Ok(Self {
             luts: crate::effects::lut::LutTrack::compile(&screenplay.edit.luts, &root, story_duration_ms)?,
             root,
+            matting: screenplay.matting.clone(),
             graphics,
             backdrop,
             watermark,
@@ -1413,6 +1416,7 @@ impl CompiledStory {
         Ok(Self {
             luts: crate::effects::lut::LutTrack::compile(&screenplay.edit.luts, &root, story_duration_ms)?,
             root,
+            matting: screenplay.matting.clone(),
             graphics,
             backdrop,
             watermark,
@@ -1523,6 +1527,7 @@ impl CompiledStory {
             fast_forward: self.fast_forward.clone(),
             input_events: self.input_events.clone(),
             redactions: self.redactions.len(),
+            matting: usize::from(self.matting.is_some()),
             source: self.source_path.to_string_lossy().into_owned(),
         }
     }
@@ -1738,6 +1743,9 @@ mod tests {
 }
 
 fn validate_common_v2(screenplay: &Screenplay, root: &Path, story_dur: f64) -> Result<()> {
+    if let Some(matting) = screenplay.matting.as_ref() {
+        matting.validate(root).context("matting")?;
+    }
     if let Some(delay) = screenplay.edit.style.cursor_idle_ms {
         if !(200..=60000).contains(&delay) {
             bail!("edit.style.cursor_idle_ms must be in 200..=60000");

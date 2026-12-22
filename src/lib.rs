@@ -14,6 +14,7 @@ pub mod fonts;
 mod graphics;
 mod gestures;
 pub mod library;
+pub mod matting;
 pub mod media;
 pub mod model;
 pub mod motion;

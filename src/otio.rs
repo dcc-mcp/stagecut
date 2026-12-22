@@ -1695,6 +1695,7 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
     Ok(Screenplay {
         version: 1,
         recording: Recording::default(),
+        matting: None,
         edit: Edit {
             crop: None,
             backdrop: global_backdrop,

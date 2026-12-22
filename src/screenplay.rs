@@ -49,9 +49,82 @@ pub struct Screenplay {
     #[serde(default)]
     pub recording: Recording,
     pub edit: Edit,
+    /// Optional local subject matting pass for a presenter ROI; never enabled implicitly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matting: Option<MattingConfig>,
     /// Omit for the 1280 × 720 sharing canvas at 30 fps.
     #[serde(default)]
     pub render: Render,
+}
+
+/// Opt-in foreground cutout from a recorded presenter ROI. The generated RGBA
+/// matte/video is bound explicitly under `edit.graphics`; this block records the
+/// source, ROI, confidence gate, and fallback policy used to produce it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MattingConfig {
+    /// Named `edit.sources` key, or empty for the primary `recording.path`.
+    #[serde(default)]
+    pub source: String,
+    /// Presenter region in source video pixels.
+    pub roi: Rect,
+    /// Minimum segmentation mean alpha required to accept a frame (0..=1).
+    #[serde(default = "default_min_confidence")]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub min_confidence: f64,
+    /// Feather radius applied to the matte edge in source pixels (0..=32).
+    #[serde(default = "default_matte_feather")]
+    #[schemars(range(min = 0.0, max = 32.0))]
+    pub feather: f32,
+    /// Fraction of low-confidence frames above which matting refuses to emit output.
+    #[serde(default = "default_max_fallback_ratio")]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub max_fallback_ratio: f64,
+}
+
+fn default_min_confidence() -> f64 { 0.45 }
+fn default_matte_feather() -> f32 { 2.0 }
+fn default_max_fallback_ratio() -> f64 { 0.20 }
+
+impl MattingConfig {
+    pub fn validate(&self, root: &Path) -> Result<()> {
+        if !(0.0..=1.0).contains(&self.min_confidence) {
+            bail!("matting.min_confidence must be in 0..=1");
+        }
+        if !(0.0..=32.0).contains(&self.feather) {
+            bail!("matting.feather must be in 0..=32");
+        }
+        if !(0.0..=1.0).contains(&self.max_fallback_ratio) {
+            bail!("matting.max_fallback_ratio must be in 0..=1");
+        }
+        if self.roi.width <= 0.0 || self.roi.height <= 0.0 {
+            bail!("matting.roi must have positive width and height");
+        }
+        if let Some(info) = self.source_info(root)? {
+            let w = info.width as f64;
+            let h = info.height as f64;
+            if self.roi.x < 0.0
+                || self.roi.y < 0.0
+                || self.roi.x + self.roi.width > w
+                || self.roi.y + self.roi.height > h
+            {
+                bail!("matting.roi must fit inside the source video ({w:.0}x{h:.0})");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn source_info(&self, root: &Path) -> Result<Option<crate::media::VideoInfo>> {
+        let source = self.source.trim();
+        if source.is_empty() {
+            return Ok(None);
+        }
+        let p = root.join(source);
+        if !p.is_file() {
+            bail!("matting.source does not exist: {}", p.display());
+        }
+        crate::media::inspect_video(&p).map(Some)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
