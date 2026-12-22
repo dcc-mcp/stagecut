@@ -1561,19 +1561,6 @@ pub fn render_with_encoder(
             eprintln!("Warning: audio polish skipped because no audio track was prepared");
         }
     }
-    // Audio polish operates on interleaved stereo; upmix mono after polishing
-    // so downstream encoding receives a consistent stereo stream.
-    if polish_enabled {
-        if let Some((pcm, ch @ 1)) = prepared_audio.as_mut() {
-            let mut stereo = Vec::with_capacity(pcm.len() * 2);
-            for s in pcm.iter() {
-                stereo.push(*s);
-                stereo.push(*s);
-            }
-            *pcm = stereo;
-            *ch = 2;
-        }
-    }
     let audio_channels = prepared_audio.as_ref().map(|(_, ch)| *ch);
     let compositor = Compositor::new(story);
     let mut graphics = Graphics::new(&story.graphics);
