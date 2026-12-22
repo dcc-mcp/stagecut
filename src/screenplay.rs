@@ -303,6 +303,10 @@ pub struct Edit {
     /// Keep one source audio track across the edit. Omit for silent output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<Audio>,
+    /// Optional deterministic audio polish for promotional copies.
+    /// Off by default so evidence-mode renders stay sample-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_polish: Option<crate::media::audio_polish::AudioPolishConfig>,
     /// Composed story frame used as the first encoded frame. Must be within story duration.
     #[serde(default)]
     pub cover: Cover,

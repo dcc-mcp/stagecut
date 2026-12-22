@@ -251,6 +251,7 @@ pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
             backdrop: None,
             clips: Vec::new(),
             audio: None,
+            audio_polish: None,
             cover: Cover {
                 at_ms: (cur_story_ms / 3).min(cur_story_ms.saturating_sub(1)),
             },

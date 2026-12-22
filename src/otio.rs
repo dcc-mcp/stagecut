@@ -1700,6 +1700,7 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
             backdrop: global_backdrop,
             clips: Vec::new(),
             audio: None,
+            audio_polish: None,
             cover: clamped_cover,
             camera: Vec::new(),
             captions,

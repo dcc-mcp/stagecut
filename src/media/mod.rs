@@ -2,6 +2,7 @@
 //! screenplay rendering, single-frame extraction, and post-render verification.
 
 pub mod audio;
+pub mod audio_polish;
 pub mod beats;
 pub mod gif;
 pub(crate) mod narration;
@@ -1474,10 +1475,15 @@ pub fn render_with_encoder(
             || s.sfx.is_some_and(|fx| fx.gain > 1e-4 && (fx.clicks || fx.keystrokes || fx.transitions))
     });
 
-    let prepared_audio = if !scene_has_audio
+    let polish_enabled = story
+        .audio_polish
+        .as_ref()
+        .is_some_and(|cfg| cfg.mode != crate::media::audio_polish::AudioPolishMode::Off);
+    let mut prepared_audio = if !scene_has_audio
         && !source_audio_present
         && !narration_has_audio
         && !soundscape_present
+        && !polish_enabled
     {
         None
     } else {
@@ -1533,6 +1539,28 @@ pub fn render_with_encoder(
             }
         }
     };
+    if polish_enabled {
+        if let Some((pcm, ch)) = prepared_audio.as_mut() {
+            let result = match *ch {
+                1 => crate::media::audio_polish::polish_mono_pcm(
+                    pcm,
+                    story.audio_polish.as_ref(),
+                ),
+                2 => crate::media::audio_polish::polish_mixed_pcm(
+                    pcm,
+                    story.audio_polish.as_ref(),
+                ),
+                other => Err(anyhow::anyhow!(
+                    "unsupported channel count {other} for audio polish"
+                )),
+            };
+            if let Err(err) = result {
+                eprintln!("Warning: audio polish skipped: {err}");
+            }
+        } else {
+            eprintln!("Warning: audio polish skipped because no audio track was prepared");
+        }
+    }
     let audio_channels = prepared_audio.as_ref().map(|(_, ch)| *ch);
     let compositor = Compositor::new(story);
     let mut graphics = Graphics::new(&story.graphics);

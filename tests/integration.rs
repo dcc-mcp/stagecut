@@ -1270,3 +1270,73 @@ fn top_right_watermark_clears_fast_forward_pill_with_bottom_chapters() {
     }
     assert!(logo_hits > 0, "watermark logo must remain visible");
 }
+
+#[test]
+fn mono_audio_polish_preserves_mono_channel_count_and_loudness_end_to_end() {
+    if !ffmpeg_available() {
+        eprintln!("Skipping FFmpeg E2E test: set STAGECUT_FFMPEG_DIR to FFmpeg 8.1 shared libraries to enable");
+        return;
+    }
+
+    use stagecut::audit::audit_video;
+    use stagecut::media::audio::verify_rendered_audio;
+    use stagecut::media::audio_polish::{AudioPolishConfig, AudioPolishMode};
+
+    let dir = TempDir::new().expect("tempdir");
+    let src = dir.path().join("mono_source.webm");
+    let fps = 24;
+    let frames = 120;
+    let total_samples = ((frames as f64) * 48_000.0 / (fps as f64)).round() as usize;
+    let mut enc = WebmEncoder::create(&src, 160, 90, fps, EncodeProfile::Offline, Some(1))
+        .expect("create mono WebmEncoder");
+    for i in 0..frames {
+        enc.encode_rgba(&make_gradient_frame(160, 90, (i as u32) * 3), i as i64)
+            .expect("encode frame");
+    }
+    let mut mono = Vec::with_capacity(total_samples);
+    for s in 0..total_samples {
+        let t = s as f32 / 48_000.0;
+        mono.push((TAU * 440.0 * t).sin() * 0.05);
+    }
+    enc.push_audio_samples(&mono).expect("push mono audio");
+    enc.finish().expect("finish mono source");
+
+    let info = inspect_video(&src).expect("inspect mono source");
+    let sp_path = dir.path().join("mono_polish.json");
+    let sp: Screenplay = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "recording": { "path": "mono_source.webm" },
+        "edit": {
+            "clips": [{ "start_ms": 0, "end_ms": 4000, "speed": 1.0 }],
+            "audio": { "source_track": 0 },
+            "audio_polish": {
+                "mode": "gentle",
+                "true_peak_dbtp": -3.0
+            }
+        },
+        "render": { "width": 160, "height": 90, "fps": 24 }
+    }))
+    .unwrap();
+    fs::write(&sp_path, serde_json::to_string_pretty(&sp).unwrap()).unwrap();
+    let story = CompiledStory::compile(&sp, &sp_path, &info).expect("compile mono polish story");
+    assert_eq!(story.audio_source_track, Some(0));
+    assert_eq!(
+        story.audio_polish,
+        Some(AudioPolishConfig {
+            mode: AudioPolishMode::Gentle,
+            true_peak_dbtp: -3.0,
+            ..Default::default()
+        })
+    );
+
+    let out = dir.path().join("mono_polished.webm");
+    render_screenplay(&story, &out).expect("render mono polish");
+    verify_rendered_audio(&out, Some(1), None).expect("rendered audio must stay mono");
+
+    let report = audit_video(&out).expect("audit mono polish render");
+    let audio = report.audio.expect("audio audit metrics");
+    assert_eq!(audio.channels, 1);
+    let peak_db = audio.sample_peak_dbfs;
+    assert!((peak_db + 3.0).abs() < 1.0, "expected ~-3 dBFS peak, got {peak_db}");
+    assert_eq!(audio.clipped_samples, 0);
+}
