@@ -1541,14 +1541,37 @@ pub fn render_with_encoder(
     };
     if polish_enabled {
         if let Some((pcm, ch)) = prepared_audio.as_mut() {
-            if *ch == 2 {
-                if let Err(err) = crate::media::audio_polish::polish_mixed_pcm(
+            let result = match *ch {
+                1 => crate::media::audio_polish::polish_mono_pcm(
                     pcm,
                     story.audio_polish.as_ref(),
-                ) {
-                    eprintln!("Warning: audio polish skipped: {err}");
-                }
+                ),
+                2 => crate::media::audio_polish::polish_mixed_pcm(
+                    pcm,
+                    story.audio_polish.as_ref(),
+                ),
+                other => Err(anyhow::anyhow!(
+                    "unsupported channel count {other} for audio polish"
+                )),
+            };
+            if let Err(err) = result {
+                eprintln!("Warning: audio polish skipped: {err}");
             }
+        } else {
+            eprintln!("Warning: audio polish skipped because no audio track was prepared");
+        }
+    }
+    // Audio polish operates on interleaved stereo; upmix mono after polishing
+    // so downstream encoding receives a consistent stereo stream.
+    if polish_enabled {
+        if let Some((pcm, ch @ 1)) = prepared_audio.as_mut() {
+            let mut stereo = Vec::with_capacity(pcm.len() * 2);
+            for s in pcm.iter() {
+                stereo.push(*s);
+                stereo.push(*s);
+            }
+            *pcm = stereo;
+            *ch = 2;
         }
     }
     let audio_channels = prepared_audio.as_ref().map(|(_, ch)| *ch);

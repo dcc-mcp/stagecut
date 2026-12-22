@@ -1715,6 +1715,28 @@ fn validate_overlays(
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::audio_polish::{AudioPolishConfig, AudioPolishMode};
+    use crate::screenplay::Screenplay;
+
+    #[test]
+    fn validate_common_rejects_invalid_audio_polish_config() {
+        let mut sp: Screenplay = serde_json::from_value(
+            crate::screenplay::checked_example_screenplay(),
+        )
+        .unwrap();
+        sp.edit.audio_polish = Some(AudioPolishConfig {
+            mode: AudioPolishMode::Gentle,
+            true_peak_dbtp: 1.0,
+            ..Default::default()
+        });
+        let err = validate_common_v2(&sp, Path::new("."), 1000.0).unwrap_err();
+        assert!(err.to_string().contains("audio_polish"), "{err}");
+    }
+}
+
 fn validate_common_v2(screenplay: &Screenplay, root: &Path, story_dur: f64) -> Result<()> {
     if let Some(delay) = screenplay.edit.style.cursor_idle_ms {
         if !(200..=60000).contains(&delay) {
@@ -1741,6 +1763,9 @@ fn validate_common_v2(screenplay: &Screenplay, root: &Path, story_dur: f64) -> R
         if c.start_ms < 0 || c.end_ms <= c.start_ms || (c.end_ms as f64) > story_dur + 1.0 {
             bail!("edit.cards[{i}] must be non-empty and within story duration");
         }
+    }
+    if let Some(polish) = screenplay.edit.audio_polish.as_ref() {
+        polish.validate().context("edit.audio_polish")?;
     }
     if let Some(sfx) = screenplay.edit.sound.as_ref().and_then(|s| s.sfx) {
         if !(0.0..=2.0).contains(&sfx.gain) {
