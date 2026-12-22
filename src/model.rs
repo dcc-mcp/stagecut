@@ -15,9 +15,9 @@ use crate::screenplay::{
     parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, CaptionPosition,
     CaptionStyle, CaptionTheme, CardSpec, Chapter, ChapterBarPosition, ClipTransition, ColorGrade,
     CompareMode, CompareSide, Cover, CursorStyle, DiagramSpec, Event, FitMode, Inset, KenBurnsSpec,
-    Magnifier, Overlay, Platform, Point, Rect, Redaction, RedactionStyle, RenderPreset, Scene, Screenplay,
-    ShortcutStyle, SoundConfig, SpeedRamp, Spotlight, TimedCard, TransitionSpec, TypingDisplay,
-    VibeMotion, Watermark, WatermarkPosition, MAX_ZOOM,
+    Magnifier, Overlay, Platform, Point, Recording, Rect, Redaction, RedactionStyle, RenderPreset,
+    Scene, Screenplay, ShortcutStyle, SoundConfig, SpeedRamp, Spotlight, TimedCard, TransitionSpec,
+    TypingDisplay, VibeMotion, Watermark, WatermarkPosition, MAX_ZOOM,
 };
 use crate::terminal::TerminalRenderer;
 
@@ -436,7 +436,10 @@ impl CompiledStory {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let backdrop = screenplay.edit.backdrop.as_ref()
+        let backdrop = screenplay
+            .edit
+            .backdrop
+            .as_ref()
             .map(|spec| CompiledBackdrop::compile(spec, &root, output_width, output_height))
             .transpose()
             .context("edit.backdrop")?;
@@ -448,7 +451,12 @@ impl CompiledStory {
         let mut output_region = if render.effective_fit() || has_chapters {
             fitted_region(crop, output_width - 2 * pad, avail_h - 2 * pad - chrome_hdr)
         } else {
-            Crop { x: 0, y: 0, width: output_width, height: avail_h }
+            Crop {
+                x: 0,
+                y: 0,
+                width: output_width,
+                height: avail_h,
+            }
         };
         output_region.x += pad;
         output_region.y += y_offset + pad + chrome_hdr;
@@ -595,7 +603,13 @@ impl CompiledStory {
         if let Some(cfg) = &screenplay.edit.camera_auto {
             cfg.validate()?;
         }
-        let camera = compile_camera(&screenplay.edit.camera, src_w, src_h, crop, story_duration_ms)?;
+        let camera = compile_camera(
+            &screenplay.edit.camera,
+            src_w,
+            src_h,
+            crop,
+            story_duration_ms,
+        )?;
 
         // Captions
         for cap in &screenplay.edit.captions {
@@ -650,9 +664,12 @@ impl CompiledStory {
             prev_event_ms = Some(ms);
 
             let mut gestures = gestures::Projection {
-                clips: &clips, events: &screenplay.recording.events,
-                platform: screenplay.recording.platform, badges: screenplay.edit.style.mouse_badges,
-                pointer: &mut pointer_events, input: &mut input_events,
+                clips: &clips,
+                events: &screenplay.recording.events,
+                platform: screenplay.recording.platform,
+                badges: screenplay.edit.style.mouse_badges,
+                pointer: &mut pointer_events,
+                input: &mut input_events,
             };
             match ev {
                 Event::Move { position, .. } => {
@@ -665,11 +682,23 @@ impl CompiledStory {
                         });
                     }
                 }
-                Event::Click { position, button, modifiers, .. } => {
+                Event::Click {
+                    position,
+                    button,
+                    modifiers,
+                    ..
+                } => {
                     validate_point(*position, src_w, src_h)?;
                     gestures.click(ms, *position, *button, modifiers);
                 }
-                Event::DoubleClick { position, button, modifiers, interval_ms, second_position, .. } => {
+                Event::DoubleClick {
+                    position,
+                    button,
+                    modifiers,
+                    interval_ms,
+                    second_position,
+                    ..
+                } => {
                     validate_point(*position, src_w, src_h)?;
                     let second = if let Some(gap) = interval_ms {
                         let t = ms.saturating_add(i64::from(*gap));
@@ -678,36 +707,63 @@ impl CompiledStory {
                         }
                         let point = second_position.unwrap_or(*position);
                         validate_point(point, src_w, src_h)?;
-                        Some((t,point))
+                        Some((t, point))
                     } else {
-                        if second_position.is_some() { bail!("second_position requires interval_ms"); }
+                        if second_position.is_some() {
+                            bail!("second_position requires interval_ms");
+                        }
                         None
                     };
-                    gestures.double(ms,*position,*button,modifiers,second);
+                    gestures.double(ms, *position, *button, modifiers, second);
                 }
-                Event::Hold { position, button, duration_ms, modifiers, .. } => {
+                Event::Hold {
+                    position,
+                    button,
+                    duration_ms,
+                    modifiers,
+                    ..
+                } => {
                     validate_point(*position, src_w, src_h)?;
                     let end = ms.saturating_add(i64::from(*duration_ms));
                     if *duration_ms == 0 || end as f64 > src_dur + 1.0 {
                         bail!("hold.duration_ms must be positive and inside the recording");
                     }
-                    gestures.hold(ms,end,*position,*button,modifiers);
+                    gestures.hold(ms, end, *position, *button, modifiers);
                 }
-                Event::Scroll { position, delta_x, delta_y, step_offsets_ms, .. } => {
-                    if (*delta_x != 0 && *delta_y != 0) || delta_x.unsigned_abs() > 120 || delta_y.unsigned_abs() > 120 {
+                Event::Scroll {
+                    position,
+                    delta_x,
+                    delta_y,
+                    step_offsets_ms,
+                    ..
+                } => {
+                    if (*delta_x != 0 && *delta_y != 0)
+                        || delta_x.unsigned_abs() > 120
+                        || delta_y.unsigned_abs() > 120
+                    {
                         bail!("scroll requires at most 120 line steps on one axis");
                     }
                     validate_point(*position, src_w, src_h)?;
                     let count = delta_x.unsigned_abs() + delta_y.unsigned_abs();
-                    if !step_offsets_ms.is_empty() && (step_offsets_ms.len() != count as usize
-                        || step_offsets_ms[0] != 0 || !step_offsets_ms.is_sorted()
-                        || ms.saturating_add(i64::from(*step_offsets_ms.last().unwrap())) as f64 > src_dur + 1.) {
+                    if !step_offsets_ms.is_empty()
+                        && (step_offsets_ms.len() != count as usize
+                            || step_offsets_ms[0] != 0
+                            || !step_offsets_ms.is_sorted()
+                            || ms.saturating_add(i64::from(*step_offsets_ms.last().unwrap()))
+                                as f64
+                                > src_dur + 1.)
+                    {
                         bail!("scroll.step_offsets_ms must start at zero and match the ordered detents inside the recording");
                     }
-                    gestures.wheel(ms,*position,*delta_x,*delta_y,step_offsets_ms);
+                    gestures.wheel(ms, *position, *delta_x, *delta_y, step_offsets_ms);
                 }
                 Event::Drag {
-                    from, to, button, press_ms, modifiers, ..
+                    from,
+                    to,
+                    button,
+                    press_ms,
+                    modifiers,
+                    ..
                 } => {
                     validate_point(*from, src_w, src_h)?;
                     validate_point(*to, src_w, src_h)?;
@@ -717,9 +773,16 @@ impl CompiledStory {
                         }
                         gestures.drag(*press, ms, *from, *to, *button, modifiers);
                     } else if let Some(at_ms) = map_source_to_story(&clips, ms) {
-                        let start = drag_start.and_then(|t| map_source_to_story(&clips,t))
+                        let start = drag_start
+                            .and_then(|t| map_source_to_story(&clips, t))
                             .unwrap_or((at_ms - 200.).max(0.));
-                        gestures.badge(drag_start.unwrap_or(ms),start,*button,modifiers,gestures::Cue::Drag(at_ms));
+                        gestures.badge(
+                            drag_start.unwrap_or(ms),
+                            start,
+                            *button,
+                            modifiers,
+                            gestures::Cue::Drag(at_ms),
+                        );
                         pointer_events.push(MappedPointerEvent::Drag {
                             at_ms,
                             source_ms: ms,
@@ -735,7 +798,12 @@ impl CompiledStory {
                         });
                     }
                 }
-                Event::Shortcut { key, modifiers, duration_ms, .. } => {
+                Event::Shortcut {
+                    key,
+                    modifiers,
+                    duration_ms,
+                    ..
+                } => {
                     if key.trim().is_empty() {
                         bail!("Shortcut key is empty");
                     }
@@ -766,9 +834,14 @@ impl CompiledStory {
                         // Split held intervals at cuts. A tap can also land on the final endpoint.
                         for clip in &clips {
                             let start = ms.max(clip.source_start_ms);
-                            let end = ms.saturating_add(i64::from(*duration)).min(clip.source_end_ms);
+                            let end = ms
+                                .saturating_add(i64::from(*duration))
+                                .min(clip.source_end_ms);
                             if start < end {
-                                let map = |t| clip.story_start_ms + (t - clip.source_start_ms) as f64 / clip.speed;
+                                let map = |t| {
+                                    clip.story_start_ms
+                                        + (t - clip.source_start_ms) as f64 / clip.speed
+                                };
                                 press(start, map(start), Some(map(end)));
                             }
                         }
@@ -812,12 +885,18 @@ impl CompiledStory {
             }
         }
 
-        pointer_events.sort_by(|a,b| a.at_ms().total_cmp(&b.at_ms()));
+        pointer_events.sort_by(|a, b| a.at_ms().total_cmp(&b.at_ms()));
         input_events.sort_by(|a, b| a.start_ms.total_cmp(&b.start_ms));
         if pointer_events.is_empty() && screenplay.edit.spotlights.iter().any(|s| s.follow_cursor) {
             bail!("edit.spotlights: follow_cursor requires a pointer event in the edited clips");
         }
-        if pointer_events.is_empty() && screenplay.edit.magnifiers.iter().any(|m| m.center.is_none()) {
+        if pointer_events.is_empty()
+            && screenplay
+                .edit
+                .magnifiers
+                .iter()
+                .any(|m| m.center.is_none())
+        {
             bail!("edit.magnifiers: provide center or a pointer event in the edited clips");
         }
         let graphics = screenplay
@@ -837,12 +916,23 @@ impl CompiledStory {
         };
 
         // Optional auto-camera if explicit camera keyframes were omitted
-        let camera = screenplay.edit.camera_auto.as_ref()
+        let camera = screenplay
+            .edit
+            .camera_auto
+            .as_ref()
             .filter(|cfg| cfg.enabled && screenplay.edit.camera.is_empty())
-            .map(|cfg| crate::auto_camera::plan_camera(
-                &pointer_events, &screenplay.edit.highlights, &screenplay.edit.redactions, crop,
-                story_duration_ms, cfg, camera_response_ms,
-            ).keyframes)
+            .map(|cfg| {
+                crate::auto_camera::plan_camera(
+                    &pointer_events,
+                    &screenplay.edit.highlights,
+                    &screenplay.edit.redactions,
+                    crop,
+                    story_duration_ms,
+                    cfg,
+                    camera_response_ms,
+                )
+                .keyframes
+            })
             .filter(|track| !track.is_empty())
             .unwrap_or(camera);
 
@@ -855,17 +945,17 @@ impl CompiledStory {
                 bail!("edit.clip_transitions[{i}].duration_ms must be in 50..=3000");
             }
         }
-        validate_common_v2(
-            screenplay,
-            &root,
-            story_duration_ms,
-        )?;
+        validate_common_v2(screenplay, &root, story_duration_ms)?;
 
         let compiled_color =
             compile_color_grade(screenplay.edit.color.as_ref(), &root).context("edit.color")?;
 
         Ok(Self {
-            luts: crate::effects::lut::LutTrack::compile(&screenplay.edit.luts, &root, story_duration_ms)?,
+            luts: crate::effects::lut::LutTrack::compile(
+                &screenplay.edit.luts,
+                &root,
+                story_duration_ms,
+            )?,
             root,
             matting: screenplay.matting.clone(),
             graphics,
@@ -1039,7 +1129,10 @@ impl CompiledStory {
                     };
                     let seg_dur = (*end_ms - *start_ms) as f64 / eff_speed;
                     let bounds = crop.unwrap_or(Crop {
-                        x: 0, y: 0, width: src.info.width, height: src.info.height,
+                        x: 0,
+                        y: 0,
+                        width: src.info.width,
+                        height: src.info.height,
                     });
                     if !bounds.fits(src.info.width, src.info.height) {
                         bail!("edit.scenes[{i}].crop must be inside '{source}'");
@@ -1047,7 +1140,9 @@ impl CompiledStory {
                     let track = if camera.is_empty() {
                         Vec::new()
                     } else {
-                        if ken_burns.is_some() || camera.iter().any(|k| k.tilt_x != 0.0 || k.tilt_y != 0.0) {
+                        if ken_burns.is_some()
+                            || camera.iter().any(|k| k.tilt_x != 0.0 || k.tilt_y != 0.0)
+                        {
                             bail!("edit.scenes[{i}].camera needs flat keyframes without ken_burns");
                         }
                         compile_camera(camera, src.info.width, src.info.height, bounds, seg_dur)
@@ -1117,7 +1212,8 @@ impl CompiledStory {
                     if *duration_ms < 100 {
                         bail!("edit.scenes[{i}]: card duration_ms must be >= 100");
                     }
-                    crate::cards::readout::validate(card).with_context(|| format!("edit.scenes[{i}].card"))?;
+                    crate::cards::readout::validate(card)
+                        .with_context(|| format!("edit.scenes[{i}].card"))?;
                     (
                         *duration_ms as f64,
                         *transition_in,
@@ -1153,8 +1249,14 @@ impl CompiledStory {
                     if *duration_ms < 100 {
                         bail!("edit.scenes[{i}]: compare duration_ms must be >= 100");
                     }
-                    let pane_width = if *mode == CompareMode::SideBySide { output_width / 2 } else { output_width };
-                    let compile_side = |side: &CompareSide, side_name: &str| -> Result<CompiledCompareSide> {
+                    let pane_width = if *mode == CompareMode::SideBySide {
+                        output_width / 2
+                    } else {
+                        output_width
+                    };
+                    let compile_side = |side: &CompareSide,
+                                        side_name: &str|
+                     -> Result<CompiledCompareSide> {
                         match side {
                             CompareSide::Source {
                                 source,
@@ -1172,8 +1274,11 @@ impl CompiledStory {
                                     )
                                 })?;
                                 let duration = src.info.duration_ms;
-                                if *at_ms < 0 || *at_ms as f64 >= duration ||
-                                    (*play && *at_ms as f64 + *duration_ms as f64 > duration + 1.0) {
+                                if *at_ms < 0
+                                    || *at_ms as f64 >= duration
+                                    || (*play
+                                        && *at_ms as f64 + *duration_ms as f64 > duration + 1.0)
+                                {
                                     bail!("edit.scenes[{i}].{side_name}: comparison interval exceeds source '{source}'");
                                 }
                                 if crop.is_some_and(|c| !c.fits(src.info.width, src.info.height)) {
@@ -1181,10 +1286,20 @@ impl CompiledStory {
                                 }
                                 let cb = backdrop
                                     .as_ref()
-                                    .map(|b| CompiledBackdrop::compile(b, &root, pane_width, output_height))
+                                    .map(|b| {
+                                        CompiledBackdrop::compile(
+                                            b,
+                                            &root,
+                                            pane_width,
+                                            output_height,
+                                        )
+                                    })
                                     .transpose()?;
-                                if cb.as_ref().is_some_and(|bg| 2 * bg.padding >= pane_width ||
-                                    2 * bg.padding + bg.chrome_header_height() >= output_height) {
+                                if cb.as_ref().is_some_and(|bg| {
+                                    2 * bg.padding >= pane_width
+                                        || 2 * bg.padding + bg.chrome_header_height()
+                                            >= output_height
+                                }) {
                                     bail!("edit.scenes[{i}].{side_name}.backdrop leaves no room for the source");
                                 }
                                 Ok(CompiledCompareSide::Source {
@@ -1196,7 +1311,9 @@ impl CompiledStory {
                                     label: label.clone().unwrap_or_else(|| side_name.to_string()),
                                     backdrop: cb,
                                     color: compile_color_grade(color.as_ref(), &root)
-                                        .with_context(|| format!("edit.scenes[{i}].{side_name}.color"))?,
+                                        .with_context(|| {
+                                            format!("edit.scenes[{i}].{side_name}.color")
+                                        })?,
                                 })
                             }
                             CompareSide::Image { path, label } => {
@@ -1240,20 +1357,30 @@ impl CompiledStory {
                     match diagram {
                         DiagramSpec::Flow { nodes, edges, .. } => {
                             if nodes.is_empty() {
-                                bail!("edit.scenes[{i}]: flow diagram must contain at least one node");
+                                bail!(
+                                    "edit.scenes[{i}]: flow diagram must contain at least one node"
+                                );
                             }
                             let ids: std::collections::HashSet<&str> =
                                 nodes.iter().map(|n| n.id.as_str()).collect();
                             for edge in edges {
                                 if !ids.contains(edge.from.as_str()) {
-                                    bail!("edit.scenes[{i}]: flow edge 'from' unknown node '{}'", edge.from);
+                                    bail!(
+                                        "edit.scenes[{i}]: flow edge 'from' unknown node '{}'",
+                                        edge.from
+                                    );
                                 }
                                 if !ids.contains(edge.to.as_str()) {
-                                    bail!("edit.scenes[{i}]: flow edge 'to' unknown node '{}'", edge.to);
+                                    bail!(
+                                        "edit.scenes[{i}]: flow edge 'to' unknown node '{}'",
+                                        edge.to
+                                    );
                                 }
                             }
                         }
-                        DiagramSpec::Sequence { actors, messages, .. } => {
+                        DiagramSpec::Sequence {
+                            actors, messages, ..
+                        } => {
                             if actors.is_empty() || messages.is_empty() {
                                 bail!("edit.scenes[{i}]: sequence diagram requires non-empty actors and messages");
                             }
@@ -1280,11 +1407,20 @@ impl CompiledStory {
                         }
                         DiagramSpec::Timeline { steps, .. } => {
                             if steps.is_empty() {
-                                bail!("edit.scenes[{i}]: timeline diagram requires at least one step");
+                                bail!(
+                                    "edit.scenes[{i}]: timeline diagram requires at least one step"
+                                );
                             }
                         }
                     }
-                    (*duration_ms as f64, *transition_in, CompiledSceneKind::Diagram { diagram: diagram.clone(), vibe: vibe.clone() })
+                    (
+                        *duration_ms as f64,
+                        *transition_in,
+                        CompiledSceneKind::Diagram {
+                            diagram: diagram.clone(),
+                            vibe: vibe.clone(),
+                        },
+                    )
                 }
             };
 
@@ -1302,13 +1438,26 @@ impl CompiledStory {
                 }
             }
             if let CompiledSceneKind::Image { ken_burns, .. }
-                | CompiledSceneKind::Clip { ken_burns, .. } = &kind
+            | CompiledSceneKind::Clip { ken_burns, .. } = &kind
             {
-                if let Some(KenBurnsSpec::Custom { start_zoom, end_zoom, start_center, end_center }) = ken_burns {
-                    if ![start_zoom, end_zoom].iter().all(|z| z.is_finite() && **z >= 1.0)
-                        || !start_center.iter().chain(end_center).all(|v| (0.0..=1.0).contains(v))
+                if let Some(KenBurnsSpec::Custom {
+                    start_zoom,
+                    end_zoom,
+                    start_center,
+                    end_center,
+                }) = ken_burns
+                {
+                    if ![start_zoom, end_zoom]
+                        .iter()
+                        .all(|z| z.is_finite() && **z >= 1.0)
+                        || !start_center
+                            .iter()
+                            .chain(end_center)
+                            .all(|v| (0.0..=1.0).contains(v))
                     {
-                        bail!("edit.scenes[{i}].ken_burns requires zoom >= 1 and normalized centers");
+                        bail!(
+                            "edit.scenes[{i}].ken_burns requires zoom >= 1 and normalized centers"
+                        );
                     }
                 }
             }
@@ -1373,10 +1522,20 @@ impl CompiledStory {
         }
 
         validate_overlays(screenplay, output_width, output_height, story_duration_ms)?;
-        if screenplay.edit.spotlights.iter().any(|spot| spot.follow_cursor) {
+        if screenplay
+            .edit
+            .spotlights
+            .iter()
+            .any(|spot| spot.follow_cursor)
+        {
             bail!("Scene spotlights require fixed canvas rectangles. Use recording + clips to follow a recorded cursor");
         }
-        if screenplay.edit.magnifiers.iter().any(|m| m.center.is_none()) {
+        if screenplay
+            .edit
+            .magnifiers
+            .iter()
+            .any(|m| m.center.is_none())
+        {
             bail!("Scene magnifiers require a center in canvas pixels");
         }
         validate_common_v2(screenplay, &root, story_duration_ms)?;
@@ -1414,7 +1573,11 @@ impl CompiledStory {
             compile_color_grade(screenplay.edit.color.as_ref(), &root).context("edit.color")?;
 
         Ok(Self {
-            luts: crate::effects::lut::LutTrack::compile(&screenplay.edit.luts, &root, story_duration_ms)?,
+            luts: crate::effects::lut::LutTrack::compile(
+                &screenplay.edit.luts,
+                &root,
+                story_duration_ms,
+            )?,
             root,
             matting: screenplay.matting.clone(),
             graphics,
@@ -1496,22 +1659,29 @@ impl CompiledStory {
             }
             frame.min(self.story_frames)
         };
-        let scenes = self.compiled_scenes.iter().map(|scene| {
-            let (kind, source) = match &scene.kind {
-                CompiledSceneKind::Clip { source_key, .. } => ("clip", Some(source_key.clone())),
-                CompiledSceneKind::Image { .. } => ("image", None),
-                CompiledSceneKind::Card { .. } => ("card", None),
-                CompiledSceneKind::Terminal { .. } => ("terminal", None),
-                CompiledSceneKind::Compare { .. } => ("compare", None),
-                CompiledSceneKind::Diagram { .. } => ("diagram", None),
-            };
-            SceneReport {
-                kind, source,
-                start_frame: boundary(scene.story_start_ms),
-                end_frame: boundary(scene.story_end_ms),
-                transition_in: scene.transition_in,
-            }
-        }).collect();
+        let scenes = self
+            .compiled_scenes
+            .iter()
+            .map(|scene| {
+                let (kind, source) = match &scene.kind {
+                    CompiledSceneKind::Clip { source_key, .. } => {
+                        ("clip", Some(source_key.clone()))
+                    }
+                    CompiledSceneKind::Image { .. } => ("image", None),
+                    CompiledSceneKind::Card { .. } => ("card", None),
+                    CompiledSceneKind::Terminal { .. } => ("terminal", None),
+                    CompiledSceneKind::Compare { .. } => ("compare", None),
+                    CompiledSceneKind::Diagram { .. } => ("diagram", None),
+                };
+                SceneReport {
+                    kind,
+                    source,
+                    start_frame: boundary(scene.story_start_ms),
+                    end_frame: boundary(scene.story_end_ms),
+                    transition_in: scene.transition_in,
+                }
+            })
+            .collect();
         ValidateReport {
             fps: self.fps,
             story_frames: self.story_frames,
@@ -1557,7 +1727,13 @@ impl CompiledStory {
 }
 
 fn validate_point(p: Point, w: u32, h: u32) -> Result<()> {
-    if !p.x.is_finite() || !p.y.is_finite() || p.x < 0.0 || p.y < 0.0 || p.x > w as f64 || p.y > h as f64 {
+    if !p.x.is_finite()
+        || !p.y.is_finite()
+        || p.x < 0.0
+        || p.y < 0.0
+        || p.x > w as f64
+        || p.y > h as f64
+    {
         bail!("Event or camera position is outside recording");
     }
     Ok(())
@@ -1658,19 +1834,38 @@ fn validate_overlays(
         validate_rect(rect, src_w, src_h)
     };
     for hl in &screenplay.edit.highlights {
-        validate_region(hl.start_ms, hl.end_ms, hl.rect, hl.label.as_deref(), story_duration_ms)?;
+        validate_region(
+            hl.start_ms,
+            hl.end_ms,
+            hl.rect,
+            hl.label.as_deref(),
+            story_duration_ms,
+        )?;
     }
     for (i, red) in screenplay.edit.redactions.iter().enumerate() {
         // An exclusive mask endpoint must include the last fractional millisecond.
-        validate_region(red.start_ms, red.end_ms, red.rect, red.label.as_deref(), story_duration_ms.ceil())
-            .with_context(|| format!("edit.redactions[{i}]"))?;
-        red.style.unwrap_or(screenplay.edit.style.redaction_style)
+        validate_region(
+            red.start_ms,
+            red.end_ms,
+            red.rect,
+            red.label.as_deref(),
+            story_duration_ms.ceil(),
+        )
+        .with_context(|| format!("edit.redactions[{i}]"))?;
+        red.style
+            .unwrap_or(screenplay.edit.style.redaction_style)
             .validate_strength(red.strength)
             .with_context(|| format!("edit.redactions[{i}]"))?;
     }
     for (i, spot) in screenplay.edit.spotlights.iter().enumerate() {
-        validate_region(spot.start_ms, spot.end_ms, spot.rect, None, story_duration_ms)
-            .with_context(|| format!("edit.spotlights[{i}]"))?;
+        validate_region(
+            spot.start_ms,
+            spot.end_ms,
+            spot.rect,
+            None,
+            story_duration_ms,
+        )
+        .with_context(|| format!("edit.spotlights[{i}]"))?;
         if !(0.0..=1.0).contains(&spot.dim)
             || !(0.0..=64.0).contains(&spot.blur)
             || !(0.0..=256.0).contains(&spot.feather)
@@ -1682,12 +1877,17 @@ fn validate_overlays(
     }
 
     for (i, lens) in screenplay.edit.magnifiers.iter().enumerate() {
-        if lens.start_ms < 0 || lens.end_ms <= lens.start_ms || lens.end_ms as f64 > story_duration_ms
-            || !(24.0..=320.0).contains(&lens.radius) || !(1.05..=6.0).contains(&lens.zoom) {
+        if lens.start_ms < 0
+            || lens.end_ms <= lens.start_ms
+            || lens.end_ms as f64 > story_duration_ms
+            || !(24.0..=320.0).contains(&lens.radius)
+            || !(1.05..=6.0).contains(&lens.zoom)
+        {
             bail!("edit.magnifiers[{i}] needs a valid interval, radius in 24..=320 and zoom in 1.05..=6");
         }
         if let Some(center) = lens.center {
-            validate_point(center, src_w, src_h).with_context(|| format!("edit.magnifiers[{i}].center"))?;
+            validate_point(center, src_w, src_h)
+                .with_context(|| format!("edit.magnifiers[{i}].center"))?;
         }
     }
 
@@ -1744,7 +1944,16 @@ mod tests {
 
 fn validate_common_v2(screenplay: &Screenplay, root: &Path, story_dur: f64) -> Result<()> {
     if let Some(matting) = screenplay.matting.as_ref() {
-        matting.validate(root).context("matting")?;
+        let mut sources = screenplay.edit.sources.clone();
+        if !screenplay.recording.path.trim().is_empty() {
+            sources
+                .entry("default".into())
+                .or_insert_with(|| Recording {
+                    path: screenplay.recording.path.clone(),
+                    ..Default::default()
+                });
+        }
+        matting.validate(root, &sources).context("matting")?;
     }
     if let Some(delay) = screenplay.edit.style.cursor_idle_ms {
         if !(200..=60000).contains(&delay) {
@@ -1811,7 +2020,12 @@ fn compile_color_grade(grade: Option<&ColorGrade>, root: &Path) -> Result<Option
         bail!("halation must be in 0.0..=1.0");
     }
     let mut out = g.clone();
-    if let Some(raw) = g.lut_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw) = g
+        .lut_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let resolved = resolve_rel(root, Path::new(raw));
         if !resolved.is_file() {
             bail!("3D LUT file not found: {}", resolved.display());
@@ -1916,7 +2130,9 @@ fn compile_watermark(wm: &Watermark, root: &Path) -> Result<CompiledWatermark> {
                 root.join(p)
             };
             let img = image::open(&resolved)
-                .with_context(|| format!("failed to load watermark image '{}'", resolved.display()))?
+                .with_context(|| {
+                    format!("failed to load watermark image '{}'", resolved.display())
+                })?
                 .into_rgba8();
             if img.width() == 0 || img.height() == 0 {
                 bail!("watermark image has zero dimensions");

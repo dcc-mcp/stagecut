@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
 use schemars::{schema_for, JsonSchema};
@@ -82,25 +82,35 @@ pub struct MattingConfig {
     pub max_fallback_ratio: f64,
 }
 
-fn default_min_confidence() -> f64 { 0.45 }
-fn default_matte_feather() -> f32 { 2.0 }
-fn default_max_fallback_ratio() -> f64 { 0.20 }
+fn default_min_confidence() -> f64 {
+    0.45
+}
+fn default_matte_feather() -> f32 {
+    2.0
+}
+fn default_max_fallback_ratio() -> f64 {
+    0.20
+}
 
 impl MattingConfig {
-    pub fn validate(&self, root: &Path) -> Result<()> {
-        if !(0.0..=1.0).contains(&self.min_confidence) {
+    pub fn validate(&self, root: &Path, sources: &BTreeMap<String, Recording>) -> Result<()> {
+        if !self.min_confidence.is_finite() || !(0.0..=1.0).contains(&self.min_confidence) {
             bail!("matting.min_confidence must be in 0..=1");
         }
-        if !(0.0..=32.0).contains(&self.feather) {
+        if !self.feather.is_finite() || !(0.0..=32.0).contains(&self.feather) {
             bail!("matting.feather must be in 0..=32");
         }
-        if !(0.0..=1.0).contains(&self.max_fallback_ratio) {
+        if !self.max_fallback_ratio.is_finite() || !(0.0..=1.0).contains(&self.max_fallback_ratio) {
             bail!("matting.max_fallback_ratio must be in 0..=1");
+        }
+        let roi = [self.roi.x, self.roi.y, self.roi.width, self.roi.height];
+        if roi.iter().any(|v| !v.is_finite()) {
+            bail!("matting.roi must have finite coordinates");
         }
         if self.roi.width <= 0.0 || self.roi.height <= 0.0 {
             bail!("matting.roi must have positive width and height");
         }
-        if let Some(info) = self.source_info(root)? {
+        if let Some(info) = self.source_info(root, sources)? {
             let w = info.width as f64;
             let h = info.height as f64;
             if self.roi.x < 0.0
@@ -114,15 +124,46 @@ impl MattingConfig {
         Ok(())
     }
 
-    pub fn source_info(&self, root: &Path) -> Result<Option<crate::media::VideoInfo>> {
+    /// Resolve `matting.source` against named `edit.sources` keys, with an empty
+    /// value selecting the primary `recording.path`.
+    pub fn resolve_source(
+        &self,
+        root: &Path,
+        sources: &BTreeMap<String, Recording>,
+        primary_path: &str,
+    ) -> Result<PathBuf> {
         let source = self.source.trim();
-        if source.is_empty() {
+        let raw = if source.is_empty() {
+            primary_path.trim()
+        } else if let Some(rec) = sources.get(source) {
+            rec.path.trim()
+        } else {
+            bail!("matting.source `{source}` is not a named edit.sources key");
+        };
+        if raw.is_empty() {
+            bail!("matting.source requires a non-empty recording path");
+        }
+        let p = if Path::new(raw).is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            root.join(raw)
+        };
+        if !p.is_file() {
+            bail!("matting.source video does not exist: {}", p.display());
+        }
+        Ok(p)
+    }
+
+    pub fn source_info(
+        &self,
+        root: &Path,
+        sources: &BTreeMap<String, Recording>,
+    ) -> Result<Option<crate::media::VideoInfo>> {
+        let primary = sources.get("default").map_or("", |r| r.path.as_str());
+        if self.source.trim().is_empty() && primary.is_empty() {
             return Ok(None);
         }
-        let p = root.join(source);
-        if !p.is_file() {
-            bail!("matting.source does not exist: {}", p.display());
-        }
+        let p = self.resolve_source(root, sources, primary)?;
         crate::media::inspect_video(&p).map(Some)
     }
 }
@@ -312,7 +353,10 @@ impl Event {
         events.iter().map(move |event| {
             let start = match event {
                 Self::Shortcut { .. } | Self::Typing { .. } => None,
-                Self::Move { source_ms, position } => {
+                Self::Move {
+                    source_ms,
+                    position,
+                } => {
                     press = Some((*source_ms, *position));
                     None
                 }
@@ -470,7 +514,9 @@ impl Edit {
                 }
             )*};
         }
-        shift!(captions, chapters, cards, highlights, spotlights, magnifiers, insets, graphics, luts);
+        shift!(
+            captions, chapters, cards, highlights, spotlights, magnifiers, insets, graphics, luts
+        );
     }
 
     /// Story-time intervals that need their original reading or movement time.
@@ -932,8 +978,12 @@ pub struct Spotlight {
     pub vignette: f32,
 }
 
-fn default_lens_radius() -> f64 { 112.0 }
-fn default_lens_zoom() -> f64 { 2.0 }
+fn default_lens_radius() -> f64 {
+    112.0
+}
+fn default_lens_zoom() -> f64 {
+    2.0
+}
 
 /// In-place detail magnification without moving the surrounding frame.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1088,7 +1138,10 @@ pub struct Style {
     #[serde(default, skip_serializing_if = "is_default_caption_theme")]
     pub caption_theme: CaptionTheme,
     /// Caption font size multiplier relative to the canvas-adaptive baseline (0.6..=1.8, default: 1.0).
-    #[serde(default = "default_caption_scale", skip_serializing_if = "is_default_caption_scale")]
+    #[serde(
+        default = "default_caption_scale",
+        skip_serializing_if = "is_default_caption_scale"
+    )]
     #[schemars(range(min = 0.6, max = 1.8))]
     pub caption_scale: f32,
     #[serde(default)]
@@ -1241,14 +1294,13 @@ impl Render {
     }
 
     pub fn effective_height(&self) -> Option<u32> {
-        self.height
-            .or_else(|| {
-                if self.width.is_none() {
-                    self.preset.map(|p| p.dimensions().1)
-                } else {
-                    None
-                }
-            })
+        self.height.or_else(|| {
+            if self.width.is_none() {
+                self.preset.map(|p| p.dimensions().1)
+            } else {
+                None
+            }
+        })
     }
 
     pub fn effective_fit(&self) -> bool {
@@ -1328,7 +1380,10 @@ pub struct ColorGrade {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lut_path: Option<String>,
     /// Blend intensity for `lut_path` or 3D LUT presets in `0.0..=1.0` (default: 1.0).
-    #[serde(default = "default_one_f32", skip_serializing_if = "is_default_lut_intensity")]
+    #[serde(
+        default = "default_one_f32",
+        skip_serializing_if = "is_default_lut_intensity"
+    )]
     #[schemars(range(min = 0.0, max = 1.0))]
     pub lut_intensity: f32,
     #[serde(default)]
@@ -2169,7 +2224,9 @@ impl Scene {
             | Self::Card { voiceover, .. }
             | Self::Terminal { voiceover, .. }
             | Self::Compare { voiceover, .. }
-            | Self::Diagram { voiceover, .. } => voiceover.as_deref().filter(|s| !s.trim().is_empty()),
+            | Self::Diagram { voiceover, .. } => {
+                voiceover.as_deref().filter(|s| !s.trim().is_empty())
+            }
         }
     }
 
@@ -2213,7 +2270,11 @@ pub fn load_screenplay(path: &Path) -> Result<Screenplay> {
 }
 
 /// Resolve output `(width, height)` from source/crop dimensions and `render` spec.
-pub fn resolve_render_dimensions(region_w: u32, region_h: u32, render: &Render) -> Result<(u32, u32)> {
+pub fn resolve_render_dimensions(
+    region_w: u32,
+    region_h: u32,
+    render: &Render,
+) -> Result<(u32, u32)> {
     let width = render.effective_width();
     if width == 0 || width % 2 != 0 || render.fps == 0 {
         bail!("Output dimensions must be positive and even and frame rate positive");
@@ -2262,7 +2323,9 @@ pub fn proportional_even_height(width: u32, region_w: u32, region_h: u32) -> u32
 }
 
 pub fn parse_hex_color(s: &str) -> Result<[u8; 3]> {
-    let hex = s.strip_prefix('#').ok_or_else(|| anyhow!("Accent must use #RRGGBB"))?;
+    let hex = s
+        .strip_prefix('#')
+        .ok_or_else(|| anyhow!("Accent must use #RRGGBB"))?;
     if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("Accent must use #RRGGBB");
     }
