@@ -27,6 +27,7 @@ pub mod qa;
 pub mod record;
 pub mod scaling;
 pub mod screenplay;
+pub mod smart_cut;
 pub mod storyboard;
 pub mod template;
 pub mod terminal;

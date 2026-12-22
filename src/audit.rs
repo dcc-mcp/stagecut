@@ -34,6 +34,10 @@ const LOCAL_PIXEL_DELTA: u8 = 64;
 const LOCAL_CHANGED_PIXELS: usize = 16;
 const FREEZE_MIN_MS: f64 = 3500.0;
 const ACTIVE_FREEZE_SPLIT_MS: f64 = 1500.0;
+// Deliberate CLI/terminal waits can be shorter than the global active-cadence
+// split yet still sit unchanged for many frames. Per-scene cadence separates
+// duplicate runs at least this long so they are not mistaken for stutter.
+const SCENE_HOLD_SPLIT_MS: f64 = 250.0;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TimeSpanMs {
@@ -61,10 +65,27 @@ pub struct VideoAuditMetrics {
     pub cadence_mismatch: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cadence_note: Option<String>,
+    pub scene_cadence: Vec<SceneCadence>,
     pub cuts_ms: Vec<i64>,
     pub freeze_segments: Vec<TimeSpanMs>,
     pub flash_frames_ms: Vec<i64>,
     pub black_segments: Vec<TimeSpanMs>,
+}
+
+/// Cadence measured within one contiguous scene between detected shot cuts,
+/// excluding deliberate static holds. Useful for distinguishing intentional
+/// CLI/terminal waits from true motion-cadence loss in a mixed-scene recording.
+#[derive(Debug, Clone, Serialize)]
+pub struct SceneCadence {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub duration_ms: i64,
+    pub active_frames: usize,
+    pub active_duplicates: usize,
+    pub effective_motion_fps: f64,
+    pub cadence_mismatch: bool,
+    /// True when >= 90% of the scene's frames belong to deliberate static holds.
+    pub static_hold: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -417,6 +438,76 @@ impl VideoFrameAnalyzer {
             None
         };
 
+        // Per-scene cadence: split on detected shot cuts and deliberate static
+        // holds (>= SCENE_HOLD_SPLIT_MS), then exclude held frames within each
+        // scene. A global summary pools short CLI-wait duplicate frames with
+        // motion frames and can flag cadence_mismatch on footage whose moving
+        // scenes are all at full container cadence.
+        let mut cut_points = vec![0usize];
+        for &cut_ms in &self.cuts_ms {
+            let idx = self.pts_list.partition_point(|&pts| pts < cut_ms as f64);
+            if idx > 0 && idx < self.total_frames {
+                cut_points.push(idx);
+            }
+        }
+        let mut idx = 1usize;
+        while idx < self.total_frames {
+            if self.is_dup[idx] {
+                let start = idx - 1;
+                while idx < self.total_frames && self.is_dup[idx] {
+                    idx += 1;
+                }
+                let span = self.pts_list[idx - 1] + frame_step_ms - self.pts_list[start];
+                if span >= SCENE_HOLD_SPLIT_MS {
+                    cut_points.push(start);
+                    cut_points.push(idx.min(self.total_frames - 1));
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        cut_points.push(self.total_frames);
+        cut_points.sort_unstable();
+        cut_points.dedup();
+        let mut scene_cadence = Vec::with_capacity(cut_points.len().saturating_sub(1));
+        for pair in cut_points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let mut active = 0usize;
+            let mut dup = 0usize;
+            for (&held, &is_dup) in in_long_hold[a..b].iter().zip(&self.is_dup[a..b]) {
+                if !held {
+                    active += 1;
+                    if is_dup {
+                        dup += 1;
+                    }
+                }
+            }
+            let unique = active.saturating_sub(dup);
+            let fps = if active >= 4 {
+                self.container_fps * (unique as f64 / active as f64)
+            } else {
+                self.container_fps
+            };
+            let start_ms = self.pts_list[a].round() as i64;
+            let end_ms = if b < self.total_frames {
+                self.pts_list[b].round() as i64
+            } else {
+                (self.pts_list[b - 1] + frame_step_ms).round() as i64
+            };
+            scene_cadence.push(SceneCadence {
+                start_ms,
+                end_ms,
+                duration_ms: end_ms - start_ms,
+                active_frames: active,
+                active_duplicates: dup,
+                effective_motion_fps: (fps * 100.0).round() / 100.0,
+                cadence_mismatch: active >= 15
+                    && dup as f64 / active as f64 >= 0.22
+                    && fps < self.container_fps * 0.80,
+                static_hold: b > a && (active == 0 || dup * 10 >= active * 9),
+            });
+        }
+
         // 3. Mid-video unintended black segments (ignore first 600ms opening fade & last 800ms closing fade)
         let mut black_segments = Vec::new();
         let mut bi = 0usize;
@@ -498,6 +589,7 @@ impl VideoFrameAnalyzer {
             active_dup_ratio: (active_dup_ratio * 1000.0).round() / 1000.0,
             cadence_mismatch,
             cadence_note,
+            scene_cadence,
             cuts_ms: self.cuts_ms,
             freeze_segments,
             flash_frames_ms: self.flash_frames_ms,
@@ -916,7 +1008,7 @@ mod tests {
 
     fn paint_rect(img: &mut RgbaImage, x_pos: u32, rect_w: u32, rect_h: u32, color: Rgba<u8>) {
         let y0 = (img.height() - rect_h) / 2;
-        for y in y0..y0 + rect_h {
+        for y in y0..(y0 + rect_h).min(img.height()) {
             for x in x_pos..(x_pos + rect_w).min(img.width()) {
                 img.put_pixel(x, y, color);
             }
@@ -988,6 +1080,62 @@ mod tests {
             metrics.effective_motion_fps
         );
         assert!(issues.iter().any(|i| i.code == "cadence_mismatch"));
+    }
+
+    #[test]
+    fn scene_cadence_separates_intentional_cli_holds_from_motion_loss() {
+        let mut analyzer = VideoFrameAnalyzer::new(60.0);
+        let mut f = 0usize;
+        // Three 240-frame perfect-motion scenes separated by 1s intentional
+        // CLI holds whose duplicate frames inflate the global cadence summary.
+        for scene in 0..3u32 {
+            for i in 0..240u32 {
+                let pts_ms = f as f64 * (1000.0 / 60.0);
+                let frame = solid_moving_box(640, 360, 20 + scene * 80 + (i % 60) * 10, [37, 39, 45]);
+                analyzer.push_frame(pts_ms, &frame);
+                f += 1;
+            }
+            if scene < 2 {
+                let hold = solid_moving_box(640, 360, 20 + scene * 80 + 59 * 10, [37, 39, 45]);
+                for _ in 0..60 {
+                    let pts_ms = f as f64 * (1000.0 / 60.0);
+                    analyzer.push_frame(pts_ms, &hold);
+                    f += 1;
+                }
+            }
+        }
+        let (metrics, _) = analyzer.finalize(f as f64 * (1000.0 / 60.0));
+        assert!(metrics.cadence_mismatch, "global summary must still report honestly: {metrics:?}");
+        assert_eq!(metrics.scene_cadence.len(), 5, "{metrics:?}");
+        assert!(metrics.scene_cadence.iter().any(|s| s.static_hold));
+        for scene in &metrics.scene_cadence {
+            if !scene.static_hold && scene.duration_ms >= 1000 {
+                assert!(!scene.cadence_mismatch, "motion scene must not be flagged: {scene:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn scene_cadence_still_detects_true_stutter_inside_motion_scene() {
+        let mut analyzer = VideoFrameAnalyzer::new(60.0);
+        let mut src_idx = 0u32;
+        let mut held = 0u32;
+        let mut next_hold = 2u32;
+        for f in 0..90 {
+            let pts_ms = f as f64 * (1000.0 / 60.0);
+            let x = (src_idx * 8) % 240;
+            let frame = solid_moving_box(320, 180, x, [22, 30, 46]);
+            analyzer.push_frame(pts_ms, &frame);
+            held += 1;
+            if held >= next_hold {
+                src_idx += 1;
+                held = 0;
+                next_hold = if next_hold == 2 { 3 } else { 2 };
+            }
+        }
+        let (metrics, _) = analyzer.finalize(1500.0);
+        assert_eq!(metrics.scene_cadence.len(), 1);
+        assert!(metrics.scene_cadence[0].cadence_mismatch);
     }
 
     #[test]

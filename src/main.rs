@@ -48,6 +48,7 @@ use stagecut::screenplay::{
     load_screenplay, screenplay_schema, CaptionPosition, CaptionTheme,
     ColorPreset, DesktopPreset, RenderPreset, DEFAULT_FPS,
 };
+use stagecut::smart_cut::{self, SmartCutOptions};
 use stagecut::terminal::record_cli_to_cast;
 use stagecut::vlog::{assemble_vlog, VlogAssembleOptions};
 
@@ -73,6 +74,32 @@ struct Cli {
 enum Command {
     /// Print the complete supported screenplay JSON Schema
     Schema,
+
+    /// Plan evidence-aware cuts and continuous time remapping from a recording screenplay
+    SmartCut {
+        screenplay: PathBuf,
+        /// Optional SRT transcript used to protect spoken words and align gap cuts
+        #[arg(long)]
+        transcript: Option<PathBuf>,
+        /// Optional `stagecut detect-beats --json` output for beat-aligned cut boundaries
+        #[arg(long)]
+        beats: Option<PathBuf>,
+        /// Measure low-change idle spans locally from decoded frames
+        #[arg(long)]
+        detect_idle: bool,
+        /// JSON file with positively marked idle spans: {"idle_ms":[[start,end],...]}
+        #[arg(long)]
+        idle_annotations: Option<PathBuf>,
+        /// Minimum removable gap in source milliseconds
+        #[arg(long, default_value_t = 1400)]
+        min_gap_ms: i64,
+        /// Context kept before and after each removed gap in source milliseconds
+        #[arg(long, default_value_t = 320)]
+        keep_context_ms: i64,
+        /// Write the remapped screenplay JSON and a sibling `<name>.smart-cut.json` plan
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
 
     /// List delivery targets or recommend a video, audio and editing profile
     Delivery {
@@ -985,6 +1012,29 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             let story = load_and_compile(&screenplay)?;
             let report = story.validate_report();
             emit_json(&report, compact)?;
+        }
+        Command::SmartCut {
+            screenplay,
+            transcript,
+            beats,
+            detect_idle,
+            idle_annotations,
+            min_gap_ms,
+            keep_context_ms,
+            output,
+        } => {
+            let options = SmartCutOptions {
+                transcript_srt: transcript,
+                beats_json: beats,
+                detect_idle,
+                idle_annotations,
+                min_gap_ms,
+                keep_context_ms,
+                output,
+            };
+            let (report, plan) = smart_cut::run(&screenplay, &options)?;
+            let payload = serde_json::json!({ "report": report, "plan": plan });
+            emit_json(&payload, compact)?;
         }
         Command::Render {
             screenplay,
