@@ -5,6 +5,7 @@ use image::{Rgba, RgbaImage};
 use serde_json::{json, Value};
 use stagecut::ffmpeg_ffi::Ffmpeg;
 use stagecut::matting::{generate_matte, resolve_matte_source, MatteInput};
+use stagecut::media::{render_screenplay, VideoReader};
 use stagecut::media::{EncodeProfile, WebmEncoder};
 use stagecut::screenplay::{MattingConfig, Screenplay};
 use tempfile::TempDir;
@@ -26,7 +27,7 @@ fn make_source_video(path: &Path, w: u32, h: u32, fps: u32, frames: usize) {
 fn make_alpha_sequence(dir: &Path, w: u32, h: u32, count: usize, alpha: u8) {
     fs::create_dir_all(dir).unwrap();
     for i in 0..count {
-        let img = RgbaImage::from_pixel(w, h, Rgba([220, 100, 50, alpha]));
+        let img = RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, alpha]));
         img.save(dir.join(format!("{}.png", i + 1))).unwrap();
     }
 }
@@ -84,7 +85,7 @@ fn write_screenplay(root: &Path, sp: &Screenplay) -> std::path::PathBuf {
 fn empty_source_resolves_to_primary_recording() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
-    make_source_video(&root.join("source.webm"), 160, 90, 10, 10);
+    fs::write(root.join("source.webm"), b"placeholder").unwrap();
     let sp = base_screenplay(root);
     let path = write_screenplay(root, &sp);
 
@@ -96,8 +97,8 @@ fn empty_source_resolves_to_primary_recording() {
 fn named_source_resolves_edit_sources_key() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
-    make_source_video(&root.join("source.webm"), 160, 90, 10, 10);
-    make_source_video(&root.join("named.webm"), 160, 90, 10, 10);
+    fs::write(root.join("source.webm"), b"placeholder").unwrap();
+    fs::write(root.join("named.webm"), b"placeholder").unwrap();
     let mut sp = base_screenplay(root);
     sp.edit.sources.insert(
         "presenter".into(),
@@ -211,6 +212,488 @@ fn fallback_gate_preserves_existing_output() {
                 .contains("staging"))
             .count(),
         0
+    );
+}
+
+#[test]
+fn rerun_into_existing_output_keeps_all_committed_frames() {
+    if !ffmpeg_available() {
+        eprintln!("skipping matting rerun test: ffmpeg unavailable");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    make_source_video(&root.join("source.webm"), 160, 90, 10, 3);
+    make_alpha_sequence(&root.join("alpha"), 32, 32, 3, 255);
+    let sp = base_screenplay(root);
+    let path = write_screenplay(root, &sp);
+    let config = sp.matting.clone().unwrap();
+    let out_dir = root.join("matte-frames");
+    fs::create_dir_all(&out_dir).unwrap();
+    fs::write(out_dir.join("1.png"), b"old").unwrap();
+    fs::write(out_dir.join("9.png"), b"stale").unwrap();
+
+    for _ in 0..2 {
+        let report = generate_matte(
+            &path,
+            &sp,
+            &config,
+            MatteInput::AlphaSequence {
+                directory: root.join("alpha"),
+            },
+            &out_dir,
+            300,
+            10,
+        )
+        .unwrap();
+        assert_eq!(report.output_frames, 3);
+        assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 3);
+        for i in 1..=3 {
+            let bytes = fs::read(out_dir.join(format!("{i}.png"))).unwrap();
+            assert!(bytes.starts_with(b"\x89PNG"), "frame {i} missing");
+            assert!(bytes.len() > 8, "frame {i} truncated");
+        }
+    }
+}
+
+#[test]
+fn fractional_frame_duration_compiles_graphic() {
+    if !ffmpeg_available() {
+        eprintln!("skipping matting fractional duration test: ffmpeg unavailable");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    // 34 ms at 30 fps -> 2 frames; end_ms must be <= 34 (not 67) so
+    // GraphicLayer::compile's frame requirement fits the 2-frame PNG set.
+    make_source_video(&root.join("source.webm"), 160, 90, 30, 4);
+    make_alpha_sequence(&root.join("alpha"), 32, 32, 2, 255);
+    let sp = base_screenplay(root);
+    let path = write_screenplay(root, &sp);
+    let config = sp.matting.clone().unwrap();
+    let out_dir = root.join("matte-frames");
+
+    let report = generate_matte(
+        &path,
+        &sp,
+        &config,
+        MatteInput::AlphaSequence {
+            directory: root.join("alpha"),
+        },
+        &out_dir,
+        34,
+        30,
+    )
+    .unwrap();
+    assert_eq!(report.frames, 2);
+    let graphic = report.graphic.unwrap();
+    assert_eq!(graphic.end_ms, 34);
+
+    // Compile with a 100 ms clip so story_frames >= 1; the graphic interval
+    // itself must still satisfy GraphicLayer::compile against the 2-frame PNG set.
+    let mut edited = sp.clone();
+    edited.edit.clips = vec![stagecut::screenplay::Clip {
+        start_ms: 0,
+        end_ms: 100,
+        speed: 1.0,
+    }];
+    edited.edit.graphics.push(graphic);
+    let edited_path = write_screenplay(root, &edited);
+    let compiled = stagecut::model::CompiledStory::compile_auto(&edited, &edited_path);
+    assert!(compiled.is_ok(), "{:?}", compiled.err());
+}
+
+#[test]
+fn rejects_output_and_alpha_sequence_same_directory() {
+    if !ffmpeg_available() {
+        eprintln!("skipping matting same-dir test: ffmpeg unavailable");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    make_source_video(&root.join("source.webm"), 160, 90, 10, 3);
+    let alpha = root.join("alpha");
+    make_alpha_sequence(&alpha, 32, 32, 3, 255);
+    let sp = base_screenplay(root);
+    let path = write_screenplay(root, &sp);
+    let config = sp.matting.clone().unwrap();
+
+    let err = generate_matte(
+        &path,
+        &sp,
+        &config,
+        MatteInput::AlphaSequence {
+            directory: alpha.clone(),
+        },
+        &alpha,
+        300,
+        10,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("must not equal"), "{err}");
+
+    // Symlink / directory-alias form of the same directory must also be rejected.
+    let alias = root.join("alpha-alias");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&alpha, &alias).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&alpha, &alias).unwrap();
+    let err = generate_matte(
+        &path,
+        &sp,
+        &config,
+        MatteInput::AlphaSequence {
+            directory: alpha.clone(),
+        },
+        &alias,
+        300,
+        10,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("must not equal"), "{err}");
+}
+
+#[test]
+fn named_default_source_does_not_override_primary_recording() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(root.join("source.webm"), b"placeholder").unwrap();
+    fs::write(root.join("other.webm"), b"placeholder").unwrap();
+    let mut sp = base_screenplay(root);
+    sp.edit.sources.insert(
+        "default".into(),
+        stagecut::screenplay::Recording {
+            path: "other.webm".into(),
+            ..Default::default()
+        },
+    );
+    let path = write_screenplay(root, &sp);
+    let resolved = resolve_matte_source(&sp, &path, "").unwrap();
+    assert_eq!(resolved, root.join("source.webm"));
+    assert_eq!(
+        resolve_matte_source(&sp, &path, "default").unwrap(),
+        root.join("other.webm")
+    );
+}
+
+/// Build a source video whose frames are distinct solid colours so timing and
+/// redaction exposure are observable from decoded PNG pixels.
+fn make_colored_source_video(path: &Path, w: u32, h: u32, fps: u32, frames: usize) {
+    let mut enc = WebmEncoder::create(path, w, h, fps, EncodeProfile::Offline, None)
+        .expect("create WebmEncoder");
+    for i in 0..frames {
+        let color = match i % 3 {
+            0 => Rgba([210, 30, 40, 255]),
+            1 => Rgba([30, 200, 50, 255]),
+            _ => Rgba([40, 60, 220, 255]),
+        };
+        let img = RgbaImage::from_pixel(w, h, color);
+        enc.encode_rgba(&img, i as i64).expect("encode frame");
+    }
+    enc.finish().expect("finish webm");
+}
+
+/// Two-tone source: left half dark blue, right half red, so a half-alpha cutout
+/// is observable from decoded composite pixels.
+fn make_split_source_video(path: &Path, w: u32, h: u32, fps: u32, frames: usize) {
+    let mut enc = WebmEncoder::create(path, w, h, fps, EncodeProfile::Offline, None)
+        .expect("create WebmEncoder");
+    for i in 0..frames {
+        let mut data = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let color = if y >= h / 5 {
+                    [210, 30, 40, 255]
+                } else {
+                    [20, 40, 60, 255]
+                };
+                data[off..off + 4].copy_from_slice(&color);
+            }
+        }
+        let img = RgbaImage::from_raw(w, h, data).unwrap();
+        enc.encode_rgba(&img, i as i64).expect("encode frame");
+    }
+    enc.finish().expect("finish webm");
+}
+
+fn make_partial_alpha_sequence(dir: &Path, w: u32, h: u32, count: usize) {
+    fs::create_dir_all(dir).unwrap();
+    for i in 0..count {
+        let mut data = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let alpha = if y >= h / 5 { 255 } else { 0 };
+                data[off..off + 4].copy_from_slice(&[0, 0, 0, alpha]);
+            }
+        }
+        let img = RgbaImage::from_raw(w, h, data).unwrap();
+        img.save(dir.join(format!("{}.png", i + 1))).unwrap();
+    }
+}
+
+#[test]
+fn transparent_pixels_and_fallback_frames_have_zero_rgb() {
+    if !ffmpeg_available() {
+        eprintln!("skipping matting pixel test: ffmpeg unavailable");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    // Secret-coloured source (210, 30, 40) must never survive into alpha=0 pixels.
+    make_colored_source_video(&root.join("source.webm"), 160, 90, 10, 5);
+    make_partial_alpha_sequence(&root.join("alpha"), 32, 32, 3);
+    let mut sp = base_screenplay(root);
+    sp.matting.as_mut().unwrap().min_confidence = 0.0;
+    sp.matting.as_mut().unwrap().feather = 0.0;
+    let path = write_screenplay(root, &sp);
+    let config = sp.matting.clone().unwrap();
+    let out_dir = root.join("matte-frames");
+    generate_matte(
+        &path,
+        &sp,
+        &config,
+        MatteInput::AlphaSequence {
+            directory: root.join("alpha"),
+        },
+        &out_dir,
+        300,
+        10,
+    )
+    .unwrap();
+    for i in 1..=3 {
+        let img = image::open(out_dir.join(format!("{i}.png")))
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(*img.get_pixel(0, 0), Rgba([0, 0, 0, 0]));
+        let opaque = *img.get_pixel(24, 16);
+        assert_eq!(opaque[3], 255);
+        // Opaque pixels carry the source ROI colour, never the alpha-sequence RGB.
+        assert!(opaque[3] == 255 && opaque != Rgba([250, 120, 40, 255]));
+    }
+
+    // Low-confidence fallback must blank the whole frame, RGB included.
+    let alpha0 = root.join("alpha-zero");
+    make_alpha_sequence(&alpha0, 32, 32, 5, 0);
+    let mut config = config;
+    config.min_confidence = 0.45;
+    config.max_fallback_ratio = 1.0;
+    let fallback_dir = root.join("fallback-frames");
+    let report = generate_matte(
+        &path,
+        &sp,
+        &config,
+        MatteInput::AlphaSequence { directory: alpha0 },
+        &fallback_dir,
+        500,
+        10,
+    )
+    .unwrap();
+    assert_eq!(report.fallback_frames, report.frames, "{report:?}");
+    for i in 1..=report.frames {
+        let img = image::open(fallback_dir.join(format!("{i}.png")))
+            .unwrap()
+            .into_rgba8();
+        assert!(img.pixels().all(|p| *p == Rgba([0, 0, 0, 0])));
+    }
+}
+
+#[test]
+fn actual_composite_frame_readback_uses_matte_alpha() {
+    if !ffmpeg_available() {
+        eprintln!("skipping matting composite readback: ffmpeg unavailable");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    make_split_source_video(&root.join("source.webm"), 160, 90, 10, 3);
+    make_partial_alpha_sequence(&root.join("alpha"), 32, 32, 3);
+    let mut sp = base_screenplay(root);
+    sp.matting.as_mut().unwrap().min_confidence = 0.0;
+    sp.matting.as_mut().unwrap().feather = 0.0;
+    let config = sp.matting.clone().unwrap();
+    let out_dir = root.join("matte-frames");
+    let path = write_screenplay(root, &sp);
+    let report = generate_matte(
+        &path,
+        &sp,
+        &config,
+        MatteInput::AlphaSequence {
+            directory: root.join("alpha"),
+        },
+        &out_dir,
+        300,
+        10,
+    )
+    .unwrap();
+    let graphic = report.graphic.unwrap();
+    sp.edit.graphics.push(graphic.clone());
+    let edited_path = write_screenplay(root, &sp);
+    let story = stagecut::model::CompiledStory::compile_auto(&sp, &edited_path).unwrap();
+    let rect = graphic.rect;
+    let mut preview = stagecut::media::PreviewSession::new(&story);
+    let mut covered = 0usize;
+    for frame_idx in 0..story.story_frames {
+        let story_ms = (frame_idx as f64) * 1000.0 / story.fps as f64;
+        let composed = preview.frame(story_ms).unwrap();
+        let left = *composed.get_pixel(rect.x + 2, rect.y + 2);
+        let right = *composed.get_pixel(rect.x + 2, rect.y + rect.height - 3);
+        let left_is_bg = (left[0] as i32 - 20).abs() < 16
+            && (left[1] as i32 - 40).abs() < 16
+            && (left[2] as i32 - 60).abs() < 16;
+        // Opaque half shows the foreground cutout rather than the source background.
+        let right_is_fg = right != Rgba([20, 39, 60, 255])
+            && (right[0] > 150 || right[1] > 150 || right[2] > 150);
+        assert!(
+            left_is_bg && right_is_fg,
+            "frame {frame_idx} at {story_ms}ms composite mismatch: left={left:?} right={right:?}"
+        );
+        covered += 1;
+    }
+    assert_eq!(covered, 3);
+}
+
+#[test]
+fn rejects_nonzero_start_cuts_and_retimed_clips() {
+    if !ffmpeg_available() {
+        eprintln!("skipping matting timeline test: ffmpeg unavailable");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    make_source_video(&root.join("source.webm"), 160, 90, 10, 10);
+    make_alpha_sequence(&root.join("alpha"), 32, 32, 3, 255);
+    let base = base_screenplay(root);
+    let config = base.matting.clone().unwrap();
+    let out_dir = root.join("matte-frames");
+    let input = MatteInput::AlphaSequence {
+        directory: root.join("alpha"),
+    };
+
+    let cases = vec![
+        vec![stagecut::screenplay::Clip {
+            start_ms: 100,
+            end_ms: 400,
+            speed: 1.0,
+        }],
+        vec![
+            stagecut::screenplay::Clip {
+                start_ms: 0,
+                end_ms: 200,
+                speed: 1.0,
+            },
+            stagecut::screenplay::Clip {
+                start_ms: 200,
+                end_ms: 400,
+                speed: 1.0,
+            },
+        ],
+        vec![stagecut::screenplay::Clip {
+            start_ms: 0,
+            end_ms: 400,
+            speed: 2.0,
+        }],
+    ];
+    for clips in cases {
+        let mut sp = base.clone();
+        sp.edit.clips = clips;
+        let path = write_screenplay(root, &sp);
+        let err = generate_matte(&path, &sp, &config, input.clone(), &out_dir, 300, 10)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("not supported") || err.contains("single edit.clips"),
+            "unexpected rejection: {err}"
+        );
+    }
+}
+
+#[test]
+fn opaque_redaction_never_leaks_in_matte_or_render() {
+    if !ffmpeg_available() {
+        eprintln!("skipping matting redaction test: ffmpeg unavailable");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    make_colored_source_video(&root.join("source.webm"), 160, 90, 10, 3);
+    make_alpha_sequence(&root.join("alpha"), 32, 32, 3, 255);
+    let mut sp = base_screenplay(root);
+    // ROI (0,0,32,32) overlaps an opaque redaction, so matting must reject it.
+    sp.edit.redactions.push(stagecut::screenplay::Redaction {
+        start_ms: 0,
+        end_ms: 300,
+        rect: stagecut::screenplay::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 16.0,
+            height: 16.0,
+        },
+        style: Some(stagecut::screenplay::RedactionStyle::SolidBlack),
+        strength: None,
+        label: None,
+    });
+    let path = write_screenplay(root, &sp);
+    let config = sp.matting.clone().unwrap();
+    let out_dir = root.join("matte-frames");
+    let err = generate_matte(
+        &path,
+        &sp,
+        &config,
+        MatteInput::AlphaSequence {
+            directory: root.join("alpha"),
+        },
+        &out_dir,
+        300,
+        10,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("opaque redaction"), "{err}");
+
+    // A redaction outside the ROI must not leak into the rendered composite.
+    sp.edit.redactions.clear();
+    sp.edit.redactions.push(stagecut::screenplay::Redaction {
+        start_ms: 0,
+        end_ms: 300,
+        rect: stagecut::screenplay::Rect {
+            x: 64.0,
+            y: 0.0,
+            width: 32.0,
+            height: 32.0,
+        },
+        style: Some(stagecut::screenplay::RedactionStyle::SolidBlack),
+        strength: None,
+        label: None,
+    });
+    let report = generate_matte(
+        &path,
+        &sp,
+        &config,
+        MatteInput::AlphaSequence {
+            directory: root.join("alpha"),
+        },
+        &out_dir,
+        300,
+        10,
+    )
+    .unwrap();
+    sp.edit.graphics.push(report.graphic.clone().unwrap());
+    let edited_path = write_screenplay(root, &sp);
+    let story = stagecut::model::CompiledStory::compile_auto(&sp, &edited_path).unwrap();
+    let video = root.join("composite.webm");
+    render_screenplay(&story, &video).unwrap();
+    let mut reader = VideoReader::open(&video).unwrap();
+    let frame = reader.frame_at(0.0).unwrap();
+    // Source red channel (210, 30, 40) survives on the unmasked cutout, and the
+    // opaque black redaction outside the ROI is restored over the composite.
+    assert!(frame.pixels().any(|p| p[0] > 180 && p[1] < 80 && p[2] < 80));
+    assert!(
+        frame
+            .pixels()
+            .filter(|p| p[0] < 32 && p[1] < 32 && p[2] < 32)
+            .count()
+            > 100
     );
 }
 

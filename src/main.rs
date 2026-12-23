@@ -1467,7 +1467,8 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
                 if let Some(graphic) = report.graphic.clone() {
                     edited.edit.graphics.push(graphic);
                 }
-                let json = serde_json::to_string_pretty(&edited)?;
+                let rebased = rebase_screenplay_paths(&edited, &screenplay, &target)?;
+                let json = serde_json::to_string_pretty(&rebased)?;
                 std::fs::write(&target, json)
                     .with_context(|| format!("Write {}", target.display()))?;
             }
@@ -1490,6 +1491,116 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Construct a relative path from `base` to `target` using pure lexical
+/// components, so cross-directory rebasing works without adding a dependency.
+fn relative_path_from(base: &std::path::Path, target: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+
+    let norm = |p: &std::path::Path| -> Vec<std::ffi::OsString> {
+        let mut parts = Vec::new();
+        for comp in p.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if parts.last().is_some_and(|last| last != "..") {
+                        parts.pop();
+                    } else {
+                        parts.push(comp.as_os_str().to_os_string());
+                    }
+                }
+                other => parts.push(other.as_os_str().to_os_string()),
+            }
+        }
+        parts
+    };
+    let base_parts = norm(base);
+    let target_parts = norm(target);
+    let common = base_parts
+        .iter()
+        .zip(&target_parts)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut out = std::path::PathBuf::new();
+    for _ in common..base_parts.len() {
+        out.push("..");
+    }
+    for part in &target_parts[common..] {
+        out.push(part);
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
+/// Rebase relative asset paths when an output screenplay is written to a
+/// different directory than the input screenplay.
+fn rebase_screenplay_paths(
+    story: &stagecut::screenplay::Screenplay,
+    source_path: &std::path::Path,
+    target_path: &std::path::Path,
+) -> Result<stagecut::screenplay::Screenplay> {
+    use serde_json::Value;
+
+    let source_dir = source_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let target_dir = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    if std::path::absolute(source_dir)? == std::path::absolute(target_dir)? {
+        return Ok(story.clone());
+    }
+    let mut value = serde_json::to_value(story)?;
+    fn visit_assets(
+        value: &mut Value,
+        visit: &mut impl FnMut(&mut String) -> Result<()>,
+    ) -> Result<()> {
+        match value {
+            Value::Object(fields) => {
+                for (key, field) in fields {
+                    if matches!(
+                        key.as_str(),
+                        "path" | "image" | "logo" | "font_path" | "lut_path" | "directory"
+                    ) {
+                        if let Value::String(path) = field {
+                            visit(path)?;
+                            continue;
+                        }
+                    }
+                    visit_assets(field, visit)?;
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    visit_assets(item, visit)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    visit_assets(&mut value, &mut |path| {
+        let trimmed = path.trim();
+        if !trimmed.is_empty()
+            && !std::path::Path::new(trimmed).is_absolute()
+            && !trimmed.contains("://")
+            && !trimmed.starts_with("slot:")
+        {
+            let src = std::path::absolute(source_dir.join(trimmed))?;
+            let target_abs = std::path::absolute(target_dir)?;
+            let rel = relative_path_from(&target_abs, &src)
+                .to_string_lossy()
+                .replace('\\', "/");
+            *path = rel;
+        }
+        Ok(())
+    })?;
+    Ok(serde_json::from_value(value)?)
 }
 
 #[inline(never)]
@@ -1819,6 +1930,46 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebase_screenplay_paths_rewrites_relative_assets_for_new_directory() {
+        use serde_json::json;
+        let sp: stagecut::screenplay::Screenplay = serde_json::from_value(json!({
+            "version": 1,
+            "recording": { "path": "media/source.webm" },
+            "edit": {
+                "graphics": [{
+                    "start_ms": 0,
+                    "end_ms": 100,
+                    "rect": { "x": 0, "y": 0, "width": 10, "height": 10 },
+                    "source": { "kind": "sequence", "directory": "matte-frames", "fps": 30 }
+                }]
+            },
+            "render": { "width": 320, "height": 180, "fps": 10 }
+        }))
+        .unwrap();
+        let rebased = rebase_screenplay_paths(
+            &sp,
+            std::path::Path::new("a/b/in.json"),
+            std::path::Path::new("a/out.json"),
+        )
+        .unwrap();
+        assert_eq!(rebased.recording.path, "b/media/source.webm");
+        match &rebased.edit.graphics[0].source {
+            stagecut::screenplay::GraphicSource::Sequence { directory, .. } => {
+                assert_eq!(directory, "b/matte-frames");
+            }
+            other => panic!("expected sequence, got {other:?}"),
+        }
+
+        let same = rebase_screenplay_paths(
+            &sp,
+            std::path::Path::new("a/in.json"),
+            std::path::Path::new("a/out.json"),
+        )
+        .unwrap();
+        assert_eq!(same.recording.path, "media/source.webm");
+    }
 
     #[test]
     fn parses_update_and_policy_commands() {

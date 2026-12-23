@@ -93,7 +93,12 @@ fn default_max_fallback_ratio() -> f64 {
 }
 
 impl MattingConfig {
-    pub fn validate(&self, root: &Path, sources: &BTreeMap<String, Recording>) -> Result<()> {
+    pub fn validate(
+        &self,
+        root: &Path,
+        sources: &BTreeMap<String, Recording>,
+        primary_path: &str,
+    ) -> Result<()> {
         if !self.min_confidence.is_finite() || !(0.0..=1.0).contains(&self.min_confidence) {
             bail!("matting.min_confidence must be in 0..=1");
         }
@@ -110,7 +115,7 @@ impl MattingConfig {
         if self.roi.width <= 0.0 || self.roi.height <= 0.0 {
             bail!("matting.roi must have positive width and height");
         }
-        if let Some(info) = self.source_info(root, sources)? {
+        if let Some(info) = self.source_info(root, sources, primary_path)? {
             let w = info.width as f64;
             let h = info.height as f64;
             if self.roi.x < 0.0
@@ -158,12 +163,12 @@ impl MattingConfig {
         &self,
         root: &Path,
         sources: &BTreeMap<String, Recording>,
+        primary_path: &str,
     ) -> Result<Option<crate::media::VideoInfo>> {
-        let primary = sources.get("default").map_or("", |r| r.path.as_str());
-        if self.source.trim().is_empty() && primary.is_empty() {
+        if self.source.trim().is_empty() && primary_path.trim().is_empty() {
             return Ok(None);
         }
-        let p = self.resolve_source(root, sources, primary)?;
+        let p = self.resolve_source(root, sources, primary_path)?;
         crate::media::inspect_video(&p).map(Some)
     }
 }

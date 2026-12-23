@@ -15,7 +15,7 @@ use crate::screenplay::{
     parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, CaptionPosition,
     CaptionStyle, CaptionTheme, CardSpec, Chapter, ChapterBarPosition, ClipTransition, ColorGrade,
     CompareMode, CompareSide, Cover, CursorStyle, DiagramSpec, Event, FitMode, Inset, KenBurnsSpec,
-    Magnifier, Overlay, Platform, Point, Recording, Rect, Redaction, RedactionStyle, RenderPreset,
+    Magnifier, Overlay, Platform, Point, Rect, Redaction, RedactionStyle, RenderPreset,
     Scene, Screenplay, ShortcutStyle, SoundConfig, SpeedRamp, Spotlight, TimedCard, TransitionSpec,
     TypingDisplay, VibeMotion, Watermark, WatermarkPosition, MAX_ZOOM,
 };
@@ -1755,7 +1755,7 @@ pub fn validate_rect(r: Rect, w: u32, h: u32) -> Result<()> {
     Ok(())
 }
 
-fn compile_camera(
+pub(crate) fn compile_camera(
     keyframes: &[Camera],
     src_w: u32,
     src_h: u32,
@@ -1944,16 +1944,9 @@ mod tests {
 
 fn validate_common_v2(screenplay: &Screenplay, root: &Path, story_dur: f64) -> Result<()> {
     if let Some(matting) = screenplay.matting.as_ref() {
-        let mut sources = screenplay.edit.sources.clone();
-        if !screenplay.recording.path.trim().is_empty() {
-            sources
-                .entry("default".into())
-                .or_insert_with(|| Recording {
-                    path: screenplay.recording.path.clone(),
-                    ..Default::default()
-                });
-        }
-        matting.validate(root, &sources).context("matting")?;
+        matting
+            .validate(root, &screenplay.edit.sources, &screenplay.recording.path)
+            .context("matting")?;
     }
     if let Some(delay) = screenplay.edit.style.cursor_idle_ms {
         if !(200..=60000).contains(&delay) {

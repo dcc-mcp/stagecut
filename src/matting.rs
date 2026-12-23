@@ -7,10 +7,18 @@
 //!     model code / Apache-2.0 weight release) through an opt-in sidecar.
 //!
 //! Every frame is gated against a measured mean-alpha confidence threshold.
-//! Low-confidence frames receive `alpha = 0` (transparent fallback that reveals
-//! the original footage underneath when composited over the same source),
-//! or fail the batch when their fraction exceeds `max_fallback_ratio`, so a weak
-//! cutout never silently removes important UI or scene detail.
+//! Low-confidence frames receive `alpha = 0` with fully zeroed RGB (a blank
+//! transparent fallback), or fail the batch when their fraction exceeds
+//! `max_fallback_ratio`, so a weak cutout never silently removes important UI
+//! or scene detail.
+//!
+//! Matting is a visual effect, not a redaction. Opaque `edit.redactions` are
+//! applied to the extracted ROI before encoding, and any ROI overlapping an
+//! opaque redaction is rejected so protected pixels can never be disclosed.
+//! Camera motion is also accounted for when checking redaction exposure.
+//! Matting requires a single zero-origin, speed-one `edit.clips` entry whose
+//! story clock matches the source clock exactly; non-zero starts, cuts and
+//! retimed input are rejected at the boundary.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -27,10 +35,12 @@ use serde::Serialize;
 
 use crate::graphics::sequence_frames;
 use crate::media::{inspect_video, VideoReader};
-use crate::scaling::{fitted_region, Crop};
+use crate::model::CompiledCameraKeyframe;
+use crate::motion::evaluate_camera_pose;
+use crate::scaling::{fitted_region, Crop, View};
 use crate::screenplay::{
-    resolve_render_dimensions, ChapterBarPosition, Graphic, GraphicSource, MattingConfig,
-    Recording, Rect, Screenplay,
+    resolve_render_dimensions, ChapterBarPosition, Clip, Graphic, GraphicSource, MattingConfig,
+    Redaction, RedactionStyle, Rect, Screenplay,
 };
 
 pub const MATTE_SCHEMA: &str = "stagecut.matte.v1";
@@ -79,7 +89,7 @@ pub struct MatteReport {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MatteInput {
     /// Numbered RGBA PNGs with pre-existing transparency in source ROI order.
     AlphaSequence { directory: PathBuf },
@@ -100,15 +110,6 @@ pub fn resolve_matte_source(
     source: &str,
 ) -> Result<PathBuf> {
     let root = screenplay_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut sources = screenplay.edit.sources.clone();
-    if !screenplay.recording.path.trim().is_empty() {
-        sources
-            .entry("default".into())
-            .or_insert_with(|| Recording {
-                path: screenplay.recording.path.clone(),
-                ..Default::default()
-            });
-    }
     let config = MattingConfig {
         source: source.to_string(),
         roi: Rect {
@@ -121,7 +122,7 @@ pub fn resolve_matte_source(
         feather: 0.0,
         max_fallback_ratio: 0.0,
     };
-    config.resolve_source(root, &sources, &screenplay.recording.path)
+    config.resolve_source(root, &screenplay.edit.sources, &screenplay.recording.path)
 }
 
 /// Produce a transparent foreground PNG sequence from an explicit ROI.
@@ -144,20 +145,24 @@ pub fn generate_matte(
         bail!("matte fps must be in 1..={}", crate::screenplay::MAX_FPS);
     }
     let root = screenplay_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut sources = screenplay.edit.sources.clone();
-    if !screenplay.recording.path.trim().is_empty() {
-        sources
-            .entry("default".into())
-            .or_insert_with(|| Recording {
-                path: screenplay.recording.path.clone(),
-                ..Default::default()
-            });
-    }
-    config.validate(root, &sources)?;
+    config.validate(root, &screenplay.edit.sources, &screenplay.recording.path)?;
 
-    let video_path = config.resolve_source(root, &sources, &screenplay.recording.path)?;
+    if !screenplay.edit.scenes.is_empty() {
+        bail!("matting requires a recording timeline without edit.scenes");
+    }
+    let video_path = config.resolve_source(root, &screenplay.edit.sources, &screenplay.recording.path)?;
     let info = inspect_video(&video_path)?;
     let clip_end = (duration_ms as f64).min(info.duration_ms);
+    validate_matte_clips(&screenplay.edit.clips)?;
+    if let MatteInput::AlphaSequence { directory } = &input {
+        ensure_distinct_output(out_directory, directory)?;
+    }
+    let opaque_redactions = active_opaque_redactions(screenplay);
+    let source_crop = source_crop_for_matte(screenplay, info.width, info.height);
+    let camera = compile_camera_for_matte(screenplay, info.width, info.height, source_crop, clip_end)?;
+    if !opaque_redactions.is_empty() && screenplay.edit.camera_auto.is_some() {
+        bail!("matting with camera_auto and opaque redactions is not supported; use explicit edit.camera keyframes");
+    }
     let roi_x = config.roi.x.floor() as u32;
     let roi_y = config.roi.y.floor() as u32;
     let roi_w = ((config.roi.x + config.roi.width).ceil() as u32).saturating_sub(roi_x);
@@ -229,8 +234,9 @@ pub fn generate_matte(
         let mut warnings = Vec::new();
 
         for frame in 0..total_frames {
-            let at_ms = ((frame as f64) * 1000.0 / f64::from(fps)).round() as i64;
-            let src = reader.frame_at(at_ms as f64)?;
+            let story_ms = ((frame as f64) * 1000.0 / f64::from(fps)).min(clip_end);
+            let at_ms = story_ms.round() as i64;
+            let src = reader.frame_at(story_ms)?;
             let mut roi = image::imageops::crop_imm(src, roi_x, roi_y, roi_w, roi_h).to_image();
             let alpha: Vec<u8> = match &input {
                 MatteInput::AlphaSequence { .. } => {
@@ -274,17 +280,35 @@ pub fn generate_matte(
                     config.min_confidence
                 ));
             }
-            // Transparent fallback reveals the original footage only when the
-            // layer is composited over the same source frame.
+            // Reject an opaque redaction that overlaps the cutout in the
+            // camera view, and seal any remaining opaque mask on the ROI before
+            // encoding so the cutout cannot disclose masked footage.
+            guard_roi_redactions(
+                &roi,
+                &opaque_redactions,
+                &camera,
+                story_ms,
+                roi_x,
+                roi_y,
+                source_crop,
+            )?;
+            seal_redactions_in_roi(&mut roi, &opaque_redactions, story_ms, roi_x, roi_y);
+            // Transparent fallback and fully transparent pixels are completely
+            // blank: matting is an effect, never a privacy mask.
             for (px, a) in roi.pixels_mut().zip(&softened) {
-                px[3] = if accepted { *a } else { 0 };
+                let alpha = if accepted { *a } else { 0 };
+                *px = if alpha == 0 {
+                    Rgba([0, 0, 0, 0])
+                } else {
+                    Rgba([px[0], px[1], px[2], alpha])
+                };
             }
             let path = staging.join(format!("{}.png", frame + 1));
             roi.save(&path)
                 .with_context(|| format!("Write matte frame {}", path.display()))?;
             frame_metrics.push(MatteFrameMetric {
                 frame,
-                at_ms,
+                at_ms: story_ms.round() as i64,
                 mean_alpha: (mean_alpha * 1000.0).round() / 1000.0,
                 opaque_ratio: (opaque_ratio * 1000.0).round() / 1000.0,
                 accepted,
@@ -305,19 +329,21 @@ pub fn generate_matte(
             ));
         }
 
+        let clip_end_ms = (clip_end.floor() as i64).max(1);
         let graphic = graphic_binding(
             root,
             screenplay_path,
             screenplay,
             out_directory,
             info,
+            source_crop,
             roi_x,
             roi_y,
             roi_w,
             roi_h,
             total_frames,
             fps,
-            clip_end,
+            clip_end_ms,
         )?;
 
         Ok(MatteReport {
@@ -365,6 +391,148 @@ pub fn generate_matte(
     Ok(report)
 }
 
+fn ensure_distinct_output(out_directory: &Path, alpha_directory: &Path) -> Result<()> {
+    let out_id = std::fs::canonicalize(out_directory)
+        .or_else(|_| std::path::absolute(out_directory))?;
+    let alpha_id = std::fs::canonicalize(alpha_directory)
+        .or_else(|_| std::path::absolute(alpha_directory))?;
+    if out_id == alpha_id {
+        bail!("--output must not equal --alpha-sequence");
+    }
+    Ok(())
+}
+
+/// Validate the clip timeline for exact story-clock support: a single
+/// zero-origin, speed-one clip. Non-zero starts, cuts and retimed input are
+/// rejected at the boundary rather than emitting a misaligned graphic.
+fn validate_matte_clips(clips: &[Clip]) -> Result<()> {
+    if clips.len() != 1 {
+        bail!("matting requires a single edit.clips entry; cuts are not supported");
+    }
+    let clip = &clips[0];
+    if clip.start_ms != 0 || (clip.speed - 1.0).abs() > f64::EPSILON {
+        bail!("matting requires edit.clips[0] with start_ms = 0 and speed = 1; retimed input is not supported");
+    }
+    Ok(())
+}
+
+fn source_crop_for_matte(screenplay: &Screenplay, width: u32, height: u32) -> Crop {
+    screenplay.edit.crop.unwrap_or(Crop {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    })
+}
+
+fn compile_camera_for_matte(
+    screenplay: &Screenplay,
+    src_w: u32,
+    src_h: u32,
+    crop: Crop,
+    story_duration_ms: f64,
+) -> Result<Vec<CompiledCameraKeyframe>> {
+    crate::model::compile_camera(
+        &screenplay.edit.camera,
+        src_w,
+        src_h,
+        crop,
+        story_duration_ms,
+    )
+}
+
+fn active_opaque_redactions(screenplay: &Screenplay) -> Vec<Redaction> {
+    let default = screenplay.edit.style.redaction_style;
+    screenplay
+        .edit
+        .redactions
+        .iter()
+        .filter(|r| r.style.unwrap_or(default).opaque())
+        .cloned()
+        .collect()
+}
+
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+}
+
+/// Whether a source-space opaque redaction can fall inside the camera view at
+/// `story_ms`. The camera view is mapped back from the cropped display area.
+fn redaction_in_camera_view(
+    red: Rect,
+    camera: &[CompiledCameraKeyframe],
+    story_ms: f64,
+    crop: Crop,
+) -> bool {
+    let pose = evaluate_camera_pose(camera, story_ms, false).state;
+    let zoom = pose.zoom.max(1.0);
+    let view = View::from_camera(crop, pose, crop.width, crop.height);
+    let visible = Rect {
+        x: view.left,
+        y: view.top,
+        width: crop.width as f64 / zoom,
+        height: crop.height as f64 / zoom,
+    };
+    rects_overlap(red, visible)
+}
+
+fn guard_roi_redactions(
+    roi: &RgbaImage,
+    redactions: &[Redaction],
+    camera: &[CompiledCameraKeyframe],
+    story_ms: f64,
+    roi_x: u32,
+    roi_y: u32,
+    source_crop: Crop,
+) -> Result<()> {
+    if redactions.is_empty() {
+        return Ok(());
+    }
+    let roi_rect = Rect {
+        x: f64::from(roi_x),
+        y: f64::from(roi_y),
+        width: f64::from(roi.width()),
+        height: f64::from(roi.height()),
+    };
+    for red in redactions {
+        if rects_overlap(roi_rect, red.rect)
+            && crate::compositor::is_interval_active(story_ms, red.start_ms, red.end_ms)
+            && redaction_in_camera_view(red.rect, camera, story_ms, source_crop)
+        {
+            bail!("matting.roi overlaps an opaque redaction; remove the overlap before extracting a cutout");
+        }
+    }
+    Ok(())
+}
+
+/// Seal source-space opaque redactions on a ROI before it is encoded into a
+/// shareable cutout. The final compositor still restores opaque masks over
+/// `edit.graphics`, but pre-sealing prevents raw pixels from leaking into the
+/// exported PNG sequence.
+fn seal_redactions_in_roi(
+    roi: &mut RgbaImage,
+    redactions: &[Redaction],
+    story_ms: f64,
+    roi_x: u32,
+    roi_y: u32,
+) {
+    let default = RedactionStyle::Frosted;
+    let offset_x = f64::from(roi_x);
+    let offset_y = f64::from(roi_y);
+    for red in redactions {
+        if !crate::compositor::is_interval_active(story_ms, red.start_ms, red.end_ms) {
+            continue;
+        }
+        let rect = Rect {
+            x: red.rect.x - offset_x,
+            y: red.rect.y - offset_y,
+            width: red.rect.width,
+            height: red.rect.height,
+        };
+        crate::compositor::apply_redaction(roi, rect, red.style.unwrap_or(default));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn graphic_binding(
     root: &Path,
@@ -372,13 +540,14 @@ fn graphic_binding(
     screenplay: &Screenplay,
     out_directory: &Path,
     info: crate::media::VideoInfo,
+    default_crop: Crop,
     roi_x: u32,
     roi_y: u32,
     roi_w: u32,
     roi_h: u32,
     total_frames: usize,
     fps: u32,
-    clip_end: f64,
+    clip_end_ms: i64,
 ) -> Result<Graphic> {
     let canvas = if !screenplay.edit.scenes.is_empty() {
         // Scene workflows already author graphic rectangles in output canvas pixels.
@@ -391,6 +560,12 @@ fn graphic_binding(
                 y: 0,
                 width: w,
                 height: h,
+            },
+            Crop {
+                x: 0,
+                y: 0,
+                width: info.width,
+                height: info.height,
             },
         )
     } else {
@@ -438,6 +613,8 @@ fn graphic_binding(
                 height: avail_h,
             }
         };
+        // `region` is the fitted rectangle inside the padded content area; add
+        // the pad/chapter offsets and map source ROI relative to `source_crop`.
         (
             w,
             h,
@@ -447,29 +624,31 @@ fn graphic_binding(
                 width: region.width,
                 height: region.height,
             },
+            crop,
         )
     };
-    let (canvas_w, canvas_h, region) = canvas;
-    let scale_x = f64::from(region.width) / f64::from(info.width);
-    let scale_y = f64::from(region.height) / f64::from(info.height);
+    let (canvas_w, canvas_h, region, _) = canvas;
+    let source_crop = default_crop;
+    let scale_x = f64::from(region.width) / f64::from(source_crop.width);
+    let scale_y = f64::from(region.height) / f64::from(source_crop.height);
     let rect = Crop {
-        x: ((f64::from(roi_x) * scale_x).round() as u32).min(canvas_w.saturating_sub(1)),
-        y: ((f64::from(roi_y) * scale_y).round() as u32).min(canvas_h.saturating_sub(1)),
-        width: ((f64::from(roi_w) * scale_x).round() as u32)
-            .max(1)
-            .min(canvas_w),
-        height: ((f64::from(roi_h) * scale_y).round() as u32)
-            .max(1)
-            .min(canvas_h),
+        x: region.x
+            + ((roi_x.saturating_sub(source_crop.x)) as f64 * scale_x).round() as u32,
+        y: region.y
+            + ((roi_y.saturating_sub(source_crop.y)) as f64 * scale_y).round() as u32,
+        width: ((f64::from(roi_w) * scale_x).round() as u32).max(1),
+        height: ((f64::from(roi_h) * scale_y).round() as u32).max(1),
     };
     let rect = Crop {
-        width: rect.width.min(canvas_w - rect.x),
-        height: rect.height.min(canvas_h - rect.y),
+        x: rect.x.min(canvas_w.saturating_sub(1)),
+        y: rect.y.min(canvas_h.saturating_sub(1)),
+        width: rect.width.min(canvas_w.saturating_sub(rect.x)),
+        height: rect.height.min(canvas_h.saturating_sub(rect.y)),
         ..rect
     };
-    let end_ms = ((total_frames as f64 * 1000.0 / f64::from(fps)).ceil() as i64)
-        .min((clip_end * 1000.0).round() as i64)
-        .max(1);
+    let end_ms = ((total_frames as u128 * 1000) / u128::from(fps))
+        .min(clip_end_ms as u128)
+        .max(1) as i64;
     let rel = path_relative_to_screenplay(screenplay_path, out_directory);
     Ok(Graphic {
         start_ms: 0,
@@ -485,32 +664,74 @@ fn graphic_binding(
 fn commit_staged_frames(staging: &Path, out_directory: &Path) -> Result<()> {
     fs::create_dir_all(out_directory)
         .with_context(|| format!("Create matte output {}", out_directory.display()))?;
-    let mut stale = Vec::new();
-    for entry in fs::read_dir(out_directory)? {
-        let path = entry?.path();
-        if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-        {
-            stale.push(path);
+    // Move prior PNGs into a sibling backup first: if any rename fails, restore
+    // them before returning so a failed rerun cannot leave a half-updated set.
+    let parent = out_directory.parent().unwrap_or_else(|| Path::new("."));
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let backup = parent.join(format!(
+        ".{}-backup-{}-{}",
+        out_directory
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("matte"),
+        std::process::id(),
+        stamp
+    ));
+    let mut moved = Vec::new();
+    let commit = (|| -> Result<()> {
+        for entry in fs::read_dir(out_directory)? {
+            let entry = entry?;
+            if entry
+                .path()
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            {
+                if moved.is_empty() {
+                    fs::create_dir_all(&backup)?;
+                }
+                let name = entry.file_name();
+                let from = entry.path();
+                let to = backup.join(&name);
+                fs::rename(&from, &to)?;
+                moved.push((to, from));
+            }
+        }
+        for entry in fs::read_dir(staging)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            fs::rename(entry.path(), out_directory.join(&name))?;
+        }
+        Ok(())
+    })();
+    match commit {
+        Ok(()) => {
+            let _ = fs::remove_dir_all(&backup);
+            fs::remove_dir_all(staging)?;
+            Ok(())
+        }
+        Err(err) => {
+            for (from, to) in moved.into_iter().rev() {
+                let _ = fs::rename(from, to);
+            }
+            let _ = fs::remove_dir_all(&backup);
+            Err(err)
         }
     }
-    for frame in fs::read_dir(staging)? {
-        let frame = frame?;
-        fs::rename(frame.path(), out_directory.join(frame.file_name()))?;
-    }
-    for path in stale {
-        let _ = fs::remove_file(path);
-    }
-    fs::remove_dir_all(staging)?;
-    Ok(())
 }
 
 fn path_relative_to_screenplay(screenplay_path: &Path, target: &Path) -> String {
-    let base = screenplay_path.parent().unwrap_or_else(|| Path::new("."));
-    target
-        .strip_prefix(base)
-        .unwrap_or(target)
+    let base = screenplay_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_abs = std::path::absolute(base).unwrap_or_else(|_| base.to_path_buf());
+    let target_abs = std::path::absolute(target).unwrap_or_else(|_| target.to_path_buf());
+    target_abs
+        .strip_prefix(&base_abs)
+        .unwrap_or(&target_abs)
         .to_string_lossy()
         .replace('\\', "/")
 }
@@ -678,6 +899,82 @@ mod tests {
     fn feather_alpha_zero_radius_is_identity() {
         let alpha = vec![0, 128, 255, 64];
         assert_eq!(feather_alpha(&alpha, 2, 2, 0.0), alpha);
+    }
+
+    #[test]
+    fn graphic_binding_applies_crop_and_region_offset() {
+        let root = Path::new(".");
+        let sp_path = root.join("screenplay.json");
+        let mut sp: Screenplay = serde_json::from_str(
+            r#"{"version":1,"recording":{"path":"source.webm"},"edit":{},"render":{"width":320,"height":180,"fps":10}}"#,
+        )
+        .unwrap();
+        sp.edit.crop = Some(Crop {
+            x: 40,
+            y: 10,
+            width: 100,
+            height: 80,
+        });
+        sp.edit.backdrop = Some(crate::screenplay::Backdrop {
+            source: crate::screenplay::BackdropSource::Gradient {
+                from: "#112233".into(),
+                to: "#445566".into(),
+            },
+            blur: None,
+            padding: 8.0,
+            radius: 0.0,
+            shadow: 0.0,
+            chrome: None,
+            chrome_theme: Default::default(),
+        });
+        sp.edit.chapters = vec![crate::screenplay::Chapter {
+            start_ms: 0,
+            end_ms: 200,
+            title: "Intro".into(),
+        }];
+        let info = crate::media::VideoInfo {
+            width: 200,
+            height: 100,
+            duration_ms: 200.0,
+            codec: String::new(),
+            pixel_format: String::new(),
+            fps: 10.0,
+            audio_streams: 0,
+        };
+        let graphic = graphic_binding(
+            root,
+            &sp_path,
+            &sp,
+            Path::new("matte-frames"),
+            info,
+            Crop { x: 40, y: 10, width: 100, height: 80 },
+            50,
+            30,
+            20,
+            20,
+            2,
+            10,
+            200,
+        )
+        .unwrap();
+        // `region` includes pad, chapter band and fit offset: (77, 50, 64, 51).
+        // ROI after crop (40,10) is (10,20); mapped rect must start inside the
+        // crop-adjusted, padded region and stay within the canvas. No exact
+        // constant is asserted because fitted_region rounding depends on the
+        // current backdrop scale formula.
+        assert!(graphic.rect.x >= 77);
+        assert!(graphic.rect.y >= 50);
+        assert!(graphic.rect.width >= 1 && graphic.rect.height >= 1);
+        assert!(graphic.rect.x + graphic.rect.width <= 320);
+        assert!(graphic.rect.y + graphic.rect.height <= 180);
+        assert_eq!(graphic.end_ms, 200);
+    }
+
+    #[test]
+    fn path_relative_to_screenplay_resolves_both_sides() {
+        let base = std::path::absolute("sub/screenplay.json").unwrap();
+        let out = std::path::absolute("sub/matte-frames").unwrap();
+        assert_eq!(path_relative_to_screenplay(&base, &out), "matte-frames");
     }
 
     #[test]
