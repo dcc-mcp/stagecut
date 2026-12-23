@@ -2334,13 +2334,76 @@ fn apply_clip_transition_if_active(
     Ok(current_frame)
 }
 
+/// Mix a decoded overlapping audio pair with equal-power `cos`/`sin` gains.
+/// `out` and `inc` are stereo 48 kHz interleaved PCM of equal frame count.
+fn mix_overlapping_pcm(
+    mixed: &mut [f32],
+    start_sample: i64,
+    window_start: i64,
+    out: &[f32],
+    inc: &[f32],
+) {
+    let frames = (out.len() / 2).min(inc.len() / 2);
+    let local = (start_sample - window_start).max(0) as usize;
+    for f in 0..frames {
+        let dst = local + f;
+        if dst * 2 + 1 >= mixed.len() {
+            break;
+        }
+        let p = f as f32 / frames.max(1) as f32;
+        let theta = p * std::f32::consts::FRAC_PI_2;
+        let g_out = theta.cos();
+        let g_in = theta.sin();
+        for c in 0..2 {
+            mixed[dst * 2 + c] += out[f * 2 + c] * g_out + inc[f * 2 + c] * g_in;
+        }
+    }
+}
+
+/// Add overlapping equal-power audio crossfades for `clip_transitions[].audio_crossfade_ms`
+/// into `mixed`, while suppressing the same windows in the non-overlapping per-scene loop.
+fn mix_audio_crossfades(
+    story: &CompiledStory,
+    window: AudioWindow,
+    mixed: &mut [f32],
+    crossfade_ranges: &mut Vec<(i64, i64)>,
+) {
+    let sample_per_ms = AUDIO_SAMPLE_RATE as f64 / 1000.0;
+    for cf in &story.audio_crossfades {
+        if cf.duration_ms < 1.0 {
+            continue;
+        }
+        let center = (cf.center_ms * sample_per_ms).round() as i64;
+        let half = (cf.duration_ms * 0.5 * sample_per_ms).round() as i64;
+        let start = (center - half).max(0);
+        let end = center + half;
+        if end <= window.start || start >= window.end() {
+            continue;
+        }
+        let Some((out, inc)) = cf.overlapping_pcm(sample_per_ms) else {
+            continue;
+        };
+        crossfade_ranges.push((start, end));
+        mix_overlapping_pcm(mixed, start, window.start, &out, &inc);
+    }
+}
+
+/// True when `sample` lies inside any overlapping crossfade window.
+fn in_crossfade(crossfade_ranges: &[(i64, i64)], sample: i64) -> bool {
+    crossfade_ranges
+        .iter()
+        .any(|&(start, end)| sample >= start && sample < end)
+}
+
 fn extract_scene_audio(story: &CompiledStory, window: AudioWindow) -> Result<Option<(Vec<f32>, i32)>> {
     let mut has_any = false;
     let (mut mixed, len) = pcm_buffer(window.len, 2)?;
     mixed.resize(len, 0.0);
     let sample_per_ms = AUDIO_SAMPLE_RATE as f64 / 1000.0;
+    let mut crossfade_ranges = Vec::new();
+    mix_audio_crossfades(story, window, &mut mixed, &mut crossfade_ranges);
 
-    for (scene_idx, sc) in story.compiled_scenes.iter().enumerate() {
+    for sc in &story.compiled_scenes {
         if let CompiledSceneKind::Clip {
             source_path,
             source_start_ms,
@@ -2376,126 +2439,78 @@ fn extract_scene_audio(story: &CompiledStory, window: AudioWindow) -> Result<Opt
             if let Ok((pcm, ch)) =
                 extract_filtered_audio_f32(source_path, 0, read_start, read_end, count)
             {
-                has_any = true;
                 let ch = ch.max(1) as usize;
                 let frames = (count as usize).min(pcm.len() / ch);
                 let local = window.local(start_sample).max(0) as usize;
+                let mut wrote = false;
                 for f in 0..frames {
                     let sample = start_sample + f as i64;
-                    let gain = *audio_gain
-                        * scene_crossfade_gain(&story.audio_crossfades, scene_idx, sample, sample_per_ms);
+                    if in_crossfade(&crossfade_ranges, sample) {
+                        continue;
+                    }
                     let dst_f = local + f;
                     if dst_f * 2 + 1 >= mixed.len() {
                         break;
                     }
-                    let l = pcm[f * ch] * gain;
+                    let l = pcm[f * ch] * *audio_gain;
                     let r = if ch >= 2 {
-                        pcm[f * ch + 1] * gain
+                        pcm[f * ch + 1] * *audio_gain
                     } else {
                         l
                     };
                     mixed[dst_f * 2] += l;
                     mixed[dst_f * 2 + 1] += r;
+                    wrote = true;
                 }
+                has_any |= wrote;
             }
         }
     }
 
-    if has_any {
+    if has_any || !crossfade_ranges.is_empty() {
         Ok(Some((mixed, 2)))
     } else {
         Ok(None)
     }
 }
 
-/// Per-scene equal-power gain around opt-in `audio_crossfade_ms` boundaries.
-/// Outgoing uses `cos(theta)` and incoming uses `sin(theta)` over the same window,
-/// so `g_out² + g_in² = 1` and correlated sources sum to ~1 at the midpoint.
-fn scene_crossfade_gain(
-    crossfades: &[crate::model::AudioCrossfade],
-    scene_idx: usize,
-    sample: i64,
-    sample_per_ms: f64,
-) -> f32 {
-    let mut gain = 1.0_f32;
-    for cf in crossfades {
-        if scene_idx != cf.outgoing_idx && scene_idx != cf.incoming_idx {
-            continue;
-        }
-        let fade = cf.duration_ms * sample_per_ms;
-        if fade < 1.0 {
-            continue;
-        }
-        let center = cf.center_ms * sample_per_ms;
-        let start = (center - fade * 0.5).max(0.0);
-        let end = center + fade * 0.5;
-        if (sample as f64) < start || (sample as f64) > end {
-            continue;
-        }
-        let p = (((sample as f64) - start) / fade).clamp(0.0, 1.0) as f32;
-        let theta = p * std::f32::consts::FRAC_PI_2;
-        gain *= if scene_idx == cf.outgoing_idx {
-            theta.cos()
-        } else {
-            theta.sin()
-        };
-    }
-    gain
-}
-
 #[cfg(test)]
 mod crossfade_tests {
-    use super::scene_crossfade_gain;
-    use crate::model::AudioCrossfade;
-
-    const SAMPLE_PER_MS: f64 = 48.0;
+    use super::mix_overlapping_pcm;
 
     #[test]
-    fn equal_power_crossfade_is_monotonic_and_constant_power() {
-        let cfs = [AudioCrossfade {
-            center_ms: 100.0,
-            duration_ms: 100.0,
-            outgoing_idx: 0,
-            incoming_idx: 1,
-        }];
-        assert_eq!(scene_crossfade_gain(&[], 0, 4800, SAMPLE_PER_MS), 1.0);
-        let fade = 100.0 * SAMPLE_PER_MS;
-        let start = 50.0 * SAMPLE_PER_MS;
-
-        let (mut out, mut inc) = (1.0_f32, 0.0_f32);
-        for step in 0..=20 {
-            let p = step as f64 / 20.0;
-            let sample = (start + p * fade).round() as i64;
-            let time_p = ((sample as f64 - start) / fade).clamp(0.0, 1.0) as f32;
-            let theta = time_p * std::f32::consts::FRAC_PI_2;
-            let o = scene_crossfade_gain(&cfs, 0, sample, SAMPLE_PER_MS);
-            let i = scene_crossfade_gain(&cfs, 1, sample, SAMPLE_PER_MS);
-            assert!(
-                (o * o + i * i - 1.0).abs() < 0.02,
-                "p={p}: o={o}, i={i}"
-            );
-            assert!((o - theta.cos()).abs() < 1e-5, "p={p}: o={o}");
-            assert!((i - theta.sin()).abs() < 1e-5, "p={p}: i={i}");
-            assert!(o <= out + 1e-6 && i >= inc - 1e-6, "p={p}: o={o}, i={i}");
-            assert_eq!(scene_crossfade_gain(&cfs, 2, sample, SAMPLE_PER_MS), 1.0);
-            out = o;
-            inc = i;
+    fn overlapping_equal_power_crossfade_has_no_boundary_dip() {
+        let mut mixed = vec![0.0_f32; 4 * 2];
+        // Constant 1.0 amplitude on both outgoing and incoming tracks.
+        let out = vec![1.0_f32; 4 * 2];
+        let inc = vec![1.0_f32; 4 * 2];
+        mix_overlapping_pcm(&mut mixed, 0, 0, &out, &inc);
+        // Equal-power gains: coherent sum at midpoint is sqrt(2), endpoints are 1.0.
+        assert!((mixed[0] - 1.0).abs() < 1e-5, "start={}", mixed[0]);
+        assert!((mixed[4] - std::f32::consts::SQRT_2).abs() < 0.02, "mid={}", mixed[4]);
+        // Last sample of the overlap uses p = (frames - 1) / frames.
+        let last_theta = (3.0_f32 / 4.0) * std::f32::consts::FRAC_PI_2;
+        assert!(
+            (mixed[6] - (last_theta.cos() + last_theta.sin())).abs() < 1e-5,
+            "end={}",
+            mixed[6]
+        );
+        for f in 0..4 {
+            let theta = (f as f32 / 4.0) * std::f32::consts::FRAC_PI_2;
+            assert!((mixed[f * 2] - (theta.cos() + theta.sin())).abs() < 1e-5);
         }
-        assert!((out - 0.0).abs() < 0.01, "out={out}");
-        assert!((inc - 1.0).abs() < 0.01, "inc={inc}");
-        // Coherent identical scenes sum to ~1 at the boundary; no -6 dB dip.
-        let coherent = out + inc;
-        assert!(
-            (coherent - 1.0).abs() < 0.02,
-            "coherent end level: {coherent}"
-        );
-        let mid = (start + fade * 0.5).round() as i64;
-        let mid_coherent = scene_crossfade_gain(&cfs, 0, mid, SAMPLE_PER_MS)
-            + scene_crossfade_gain(&cfs, 1, mid, SAMPLE_PER_MS);
-        assert!(
-            (mid_coherent - std::f32::consts::SQRT_2).abs() < 0.02,
-            "coherent midpoint level: {mid_coherent}"
-        );
+    }
+
+    #[test]
+    fn overlapping_crossfade_respects_window_offset() {
+        let mut mixed = vec![0.0_f32; 8 * 2];
+        let out = vec![0.5_f32; 4 * 2];
+        let inc = vec![0.5_f32; 4 * 2];
+        mix_overlapping_pcm(&mut mixed, 10, 8, &out, &inc);
+        assert_eq!(mixed[0], 0.0);
+        assert_eq!(mixed[2], 0.0);
+        assert!((mixed[4] - 0.5).abs() < 1e-5);
+        assert_eq!(mixed[14], 0.0);
     }
 }
 
