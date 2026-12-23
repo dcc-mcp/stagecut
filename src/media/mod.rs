@@ -1496,7 +1496,17 @@ pub fn render_with_encoder(
             AudioWindow::new(ws, we - ws)
         } else {
             AudioWindow::new(0, story_audio_samples)
-        };
+        }
+        .with_audio_bounds(
+            story
+                .audio_source_range_ms
+                .map(|(start, _)| (start.max(0) as f64 * AUDIO_SAMPLE_RATE as f64 / 1000.0).round() as i64)
+                .unwrap_or(0),
+            story
+                .audio_source_range_ms
+                .map(|(_, end)| (end.max(0) as f64 * AUDIO_SAMPLE_RATE as f64 / 1000.0).round() as i64)
+                .unwrap_or(i64::MAX),
+        );
 
         let base_audio = if !story.compiled_scenes.is_empty() {
             extract_scene_audio(story, window)?
@@ -1521,13 +1531,22 @@ pub fn render_with_encoder(
                 let frames = (window.len as usize).min(pcm.len() / ch);
                 let (mut mixed, len) = pcm_buffer(window.len, 2)?;
                 mixed.resize(len, 0.0);
+                let mut crossfade_ranges = Vec::new();
+                mix_audio_crossfades(story, window, &mut mixed, &mut crossfade_ranges);
+                let base_start_s = window.audio_start_s;
                 for f in 0..frames {
+                    let sample_s = base_start_s + f as i64;
+                    if sample_s < window.audio_start_s || sample_s >= window.audio_end_s {
+                        continue;
+                    }
+                    if in_crossfade(&crossfade_ranges, window.start + f as i64) {
+                        continue;
+                    }
                     let l = pcm[f * ch];
                     let r = if ch >= 2 { pcm[f * ch + 1] } else { l };
                     mixed[f * 2] = l;
                     mixed[f * 2 + 1] = r;
                 }
-                mix_audio_crossfades(story, window, &mut mixed, &mut Vec::new());
                 Some((mixed, 2))
             }
         } else {
@@ -2392,15 +2411,16 @@ fn mix_audio_crossfades(
         }
         let center = (cf.center_ms * sample_per_ms).round() as i64;
         let half = (cf.duration_ms * 0.5 * sample_per_ms).round() as i64;
-        let start = (center - half).max(0);
+        let start = center - half;
         let end = center + half;
-        if end <= window.start || start >= window.end() {
+        let suppress_start = start.max(0);
+        if end <= window.start || suppress_start >= window.end() {
             continue;
         }
-        let Some((out, inc)) = cf.overlapping_pcm(sample_per_ms) else {
+        let Some((out, inc)) = cf.overlapping_pcm(sample_per_ms, &window) else {
             continue;
         };
-        crossfade_ranges.push((start, end));
+        crossfade_ranges.push((suppress_start, end));
         mix_overlapping_pcm(mixed, start, window.start, &out, &inc);
     }
 }

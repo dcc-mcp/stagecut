@@ -241,8 +241,9 @@ pub fn blend_transition_with_options(
         TransitionKind::WhipPan => {
             // Fast horizontal slide combined with bell-shaped horizontal directional blur
             let shift = (e * w as f64).round() as i32;
-            let blur = opts.motion_blur.unwrap_or(0.65).clamp(0.0, 1.0) as f64;
-            let blur_span = ((1.0 - (2.0 * t - 1.0).abs()) * (w as f64 * 0.035 * (0.35 + 0.65 * blur))).round() as i32;
+            let blur = opts.motion_blur.unwrap_or(1.0).clamp(0.0, 1.0) as f64;
+            let blur_span =
+                ((1.0 - (2.0 * t - 1.0).abs()) * (w as f64 * 0.035 * blur)).round() as i32;
             dst.par_chunks_exact_mut(stride)
                 .enumerate()
                 .for_each(|(y, row)| {

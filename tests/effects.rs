@@ -705,16 +705,52 @@ fn transition_softness_and_motion_blur_change_midpoints_but_keep_endpoints() {
 }
 #[test]
 fn transition_validation_rejects_out_of_range_polish_params() {
-    let mut data = script();
-    data["edit"]["clip_transitions"] = json!([{
-        "after_clip": 0, "kind": "wipe_right", "duration_ms": 300, "softness": 0.5
-    }]);
-    assert!(compile(data, Path::new("story.json")).is_err());
-    let mut data = script();
-    data["edit"]["clip_transitions"] = json!([{
-        "after_clip": 0, "kind": "wipe_right", "duration_ms": 300, "audio_crossfade_ms": 5000
-    }]);
-    assert!(compile(data, Path::new("story.json")).is_err());
+    let two_clips = |transition: Value| {
+        let mut data = script();
+        data["edit"]["clips"] = json!([
+            {"start_ms": 0, "end_ms": 500},
+            {"start_ms": 500, "end_ms": 1000}
+        ]);
+        data["edit"]["clip_transitions"] = json!([transition]);
+        data
+    };
+    let err = compile(
+        two_clips(json!({
+            "after_clip": 0, "kind": "wipe_right", "duration_ms": 300, "softness": 0.5
+        })),
+        Path::new("story.json"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("softness"), "expected softness error, got {err}");
+    assert!(compile(
+        two_clips(json!({
+            "after_clip": 0, "kind": "wipe_right", "duration_ms": 300, "softness": 0.1
+        })),
+        Path::new("story.json"),
+    )
+    .is_ok());
+
+    let err = compile(
+        two_clips(json!({
+            "after_clip": 0, "kind": "wipe_right", "duration_ms": 300, "audio_crossfade_ms": 5000
+        })),
+        Path::new("story.json"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("audio_crossfade_ms"),
+        "expected audio_crossfade_ms error, got {err}"
+    );
+    assert!(compile(
+        two_clips(json!({
+            "after_clip": 0, "kind": "wipe_right", "duration_ms": 300, "audio_crossfade_ms": 300
+        })),
+        Path::new("story.json"),
+    )
+    .is_ok());
+
     let mut data = script();
     data["edit"]["color"] = json!({ "white_balance": 2.0 });
     assert!(compile(data, Path::new("story.json")).is_err());
@@ -786,7 +822,35 @@ fn compile_rejects_non_finite_cdl_and_out_of_range_saturation() {
     data["edit"]["color"] = json!({ "cdl": { "power": [0.0, 1.0, 1.0] } });
     assert!(compile(data, Path::new("story.json")).is_err());
     let mut data = script();
-    data["edit"]["scenes"] = json!([{ "kind": "terminal", "duration_ms": 1000,
-        "transition_in": { "kind": "wipe_right", "duration_ms": 300, "softness": 0.5 } }]);
+    let dir = tempdir().unwrap();
+    let cast = dir.path().join("empty.cast");
+    fs::write(&cast, "{\"version\": 2, \"width\": 80, \"height\": 24}\n").unwrap();
+    let scene = |softness: f32| {
+        json!({
+            "kind": "terminal",
+            "duration_ms": 1000,
+            "terminal": {"input": {"mode": "cast", "path": cast.to_string_lossy()}},
+            "transition_in": {
+                "kind": "wipe_right", "duration_ms": 300, "softness": softness
+            }
+        })
+    };
+    data["edit"]["scenes"] = json!([scene(0.5)]);
+    data["recording"]["path"] = json!("");
+    let err = compile(data, Path::new("story.json")).unwrap_err().to_string();
+    assert!(err.contains("softness"), "expected softness error, got {err}");
+    let mut data = script();
+    data["edit"]["scenes"] = json!([scene(0.1)]);
+    data["recording"]["path"] = json!("");
+    assert!(compile(data, Path::new("story.json")).is_ok());
+}
+
+#[test]
+fn cdl_negative_offset_is_valid_while_non_finite_is_rejected() {
+    let mut data = script();
+    data["edit"]["color"] = json!({ "cdl": { "offset": [-0.05, 0.0, 0.0] } });
+    assert!(compile(data, Path::new("story.json")).is_ok());
+    let mut data = script();
+    data["edit"]["color"] = json!({ "cdl": { "slope": [-1.0, 1.0, 1.0] } });
     assert!(compile(data, Path::new("story.json")).is_err());
 }

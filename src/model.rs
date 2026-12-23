@@ -241,40 +241,62 @@ pub struct AudioCrossfade {
     pub outgoing_audio_track: usize,
     /// In source-time coordinates, the time corresponding to `center_ms` on the outgoing clip.
     pub outgoing_source_center_ms: i64,
+    /// Selected source bounds for the outgoing clip, in source-time ms.
+    pub outgoing_trim_ms: (i64, i64),
     pub outgoing_gain: f32,
     /// Source file and track for the incoming head.
     pub incoming_path: std::path::PathBuf,
     pub incoming_audio_track: usize,
     /// In source-time coordinates, the time corresponding to `center_ms` on the incoming clip.
     pub incoming_source_center_ms: i64,
+    /// Selected source bounds for the incoming clip, in source-time ms.
+    pub incoming_trim_ms: (i64, i64),
     pub incoming_gain: f32,
 }
 
 impl AudioCrossfade {
     /// Decode the overlapping outgoing tail and incoming head as stereo 48 kHz PCM,
-    /// length `duration_ms`, scaled by each clip's audio gain. Mono sources are
-    /// duplicated to both channels; a negative start time is padded with silence
+    /// length `duration_ms`, scaled by each clip's audio gain. Only audio inside
+    /// each clip's selected trim is audible; excluded handles stay silent. Mono sources
+    /// are duplicated to both channels; a negative start time is padded with silence
     /// so the boundary stays aligned.
-    pub fn overlapping_pcm(&self, sample_per_ms: f64) -> Option<(Vec<f32>, Vec<f32>)> {
+    pub(crate) fn overlapping_pcm(
+        &self,
+        sample_per_ms: f64,
+        window: &crate::media::audio::AudioWindow,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
         let len = (self.duration_ms * sample_per_ms).round().max(1.0) as i64;
-        let half_ms = (self.duration_ms * 0.5).round() as i64;
-        let decode = |path: &Path, track: usize, center: i64, gain: f32| -> Option<Vec<f32>> {
-            let start = center - half_ms;
-            let pad = (-start).max(0);
+        let half_samples = (self.duration_ms * 0.5 * sample_per_ms).round() as i64;
+        let decode = |path: &Path,
+                      track: usize,
+                      center: i64,
+                      trim: (i64, i64),
+                      gain: f32,
+                      bounds: (i64, i64)|
+         -> Option<Vec<f32>> {
+            let center_sample = (center as f64 * sample_per_ms).round() as i64;
+            let window_start = center_sample - half_samples;
+            let window_end = center_sample + half_samples;
+            // Clip to both the story's selected audio range and the clip's own trims.
+            let clip_low = (trim.0 as f64 * sample_per_ms).round() as i64;
+            let clip_high = (trim.1 as f64 * sample_per_ms).round() as i64;
+            let read_low = window_start.max(bounds.0).max(clip_low);
+            let read_high = window_end.min(bounds.1).min(clip_high);
+            let read_len = (read_high - read_low).max(0);
+            let pad = (window_start - read_low).max(0);
             let (pcm, ch) = crate::media::audio::extract_filtered_audio_f32(
                 path,
                 track,
-                (start + pad).max(0),
-                center + half_ms,
-                len,
+                (read_low as f64 / sample_per_ms).round() as i64,
+                (read_high as f64 / sample_per_ms).round() as i64,
+                read_len,
             )
             .ok()?;
             let ch = ch.max(1) as usize;
-            let frames = (len as usize).min(pcm.len() / ch);
-            let pad_samples = (pad as f64 * sample_per_ms).round().max(0.0) as usize;
+            let frames = (read_len as usize).min(pcm.len() / ch);
             let mut stereo = vec![0.0_f32; (len as usize) * 2];
             for f in 0..frames {
-                let dst = pad_samples + f;
+                let dst = (pad + f as i64) as usize;
                 if dst >= len as usize {
                     break;
                 }
@@ -289,17 +311,22 @@ impl AudioCrossfade {
             }
             Some(stereo)
         };
+        let bounds = (window.audio_start_s, window.audio_end_s);
         let out = decode(
             &self.outgoing_path,
             self.outgoing_audio_track,
             self.outgoing_source_center_ms,
+            self.outgoing_trim_ms,
             self.outgoing_gain,
+            bounds,
         )?;
         let inc = decode(
             &self.incoming_path,
             self.incoming_audio_track,
             self.incoming_source_center_ms,
+            self.incoming_trim_ms,
             self.incoming_gain,
+            bounds,
         )?;
         Some((out, inc))
     }
@@ -363,6 +390,7 @@ pub(crate) fn build_audio_crossfade(
             AudioSceneSource::Clip {
                 source_path: out_path,
                 audio_track: out_track,
+                source_start_ms: out_start,
                 source_end_ms: out_end,
                 audio_gain: out_gain,
                 ..
@@ -371,6 +399,7 @@ pub(crate) fn build_audio_crossfade(
                 source_path: in_path,
                 audio_track: in_track,
                 source_start_ms: in_start,
+                source_end_ms: in_end,
                 audio_gain: in_gain,
                 ..
             },
@@ -382,10 +411,12 @@ pub(crate) fn build_audio_crossfade(
             outgoing_path: out_path,
             outgoing_audio_track: out_track,
             outgoing_source_center_ms: out_end,
+            outgoing_trim_ms: (out_start, out_end),
+            outgoing_gain: out_gain,
             incoming_path: in_path,
             incoming_audio_track: in_track,
             incoming_source_center_ms: in_start,
-            outgoing_gain: out_gain,
+            incoming_trim_ms: (in_start, in_end),
             incoming_gain: in_gain,
         }),
         _ => None,
@@ -1122,28 +1153,48 @@ impl CompiledStory {
                 if ms == 0 {
                     return None;
                 }
-                let center_ms = clips.get(tr.after_clip)?.story_end_ms as f64;
-                let out_center = clips.get(tr.after_clip)?.source_end_ms;
-                let in_center = clips.get(tr.after_clip + 1)?.source_start_ms;
+                let out_clip = clips.get(tr.after_clip)?;
+                let in_clip = clips.get(tr.after_clip + 1)?;
+                let center_ms = out_clip.story_end_ms as f64;
+                let duration = ms.min(tr.duration_ms) as f64;
+                let half = duration * 0.5;
+                // Bound each crossfade to the adjacent clips' story intervals so
+                // neighboring crossfades cannot overlap or suppress a middle clip twice.
+                let start_ms = (center_ms - half).max(out_clip.story_start_ms);
+                let end_ms = (center_ms + half).min(in_clip.story_end_ms);
+                if end_ms - start_ms < 1.0 {
+                    return None;
+                }
+                let actual_center = (start_ms + end_ms) * 0.5;
                 let track = audio_source_track.unwrap_or(0);
-                let mono = AudioSceneSource::Clip {
+                let source_start = audio_source_range_ms.unwrap_or((0, 0)).0;
+                let source_end = audio_source_range_ms.unwrap_or((0, 0)).1;
+                let out_source = AudioSceneSource::Clip {
                     source_path: source_path.clone(),
                     audio_track: track,
-                    source_start_ms: 0,
-                    source_end_ms: 0,
+                    source_start_ms: source_start,
+                    source_end_ms: source_end,
                     audio_gain: 1.0,
                     audio_streams: 1,
                 };
+                let in_source = out_source.clone();
                 build_audio_crossfade(
                     tr.after_clip,
-                    center_ms,
-                    ms.min(tr.duration_ms) as f64,
-                    mono.clone(),
-                    mono,
+                    actual_center,
+                    end_ms - start_ms,
+                    out_source,
+                    in_source,
                 )
                 .map(|mut cf| {
-                    cf.outgoing_source_center_ms = out_center;
-                    cf.incoming_source_center_ms = in_center;
+                    // Clips are contiguous at speed 1.0 in the v1 audio path, so the
+                    // story center maps directly into the selected source interval.
+                    let src_delta = (actual_center - out_clip.story_start_ms).round() as i64;
+                    cf.outgoing_source_center_ms = (out_clip.source_start_ms + src_delta).min(source_end);
+                    cf.incoming_source_center_ms =
+                        (in_clip.source_start_ms + (actual_center - in_clip.story_start_ms).round() as i64)
+                            .min(source_end);
+                    cf.outgoing_trim_ms = (out_clip.source_start_ms.max(source_start), source_end);
+                    cf.incoming_trim_ms = (out_clip.source_start_ms.max(source_start), source_end);
                     cf
                 })
             })
@@ -1865,15 +1916,21 @@ impl CompiledStory {
                     if ms == 0 {
                         return None;
                     }
-                    let boundary = compiled_scenes
-                        .get(tr.after_clip)
-                        .map(|sc| sc.story_end_ms)?;
+                    let out_scene = compiled_scenes.get(tr.after_clip)?;
+                    let in_scene = compiled_scenes.get(tr.after_clip + 1)?;
+                    let boundary = out_scene.story_end_ms;
+                    let half = ms.min(tr.duration_ms) as f64 * 0.5;
+                    let start = (boundary - half).max(out_scene.story_start_ms);
+                    let end = (boundary + half).min(in_scene.story_end_ms);
+                    if end - start < 1.0 {
+                        return None;
+                    }
                     build_audio_crossfade(
                         tr.after_clip,
-                        boundary,
-                        ms.min(tr.duration_ms) as f64,
-                        compiled_scenes.get(tr.after_clip)?.audio_source(),
-                        compiled_scenes.get(tr.after_clip + 1)?.audio_source(),
+                        (start + end) * 0.5,
+                        end - start,
+                        out_scene.audio_source(),
+                        in_scene.audio_source(),
                     )
                 })
                 .collect(),
@@ -2285,10 +2342,13 @@ fn compile_color_grade(grade: Option<&ColorGrade>, root: &Path) -> Result<Option
         bail!("highlight_rolloff must be in 0.0..=1.0");
     }
     if let Some(cdl) = &g.cdl {
-        for v in cdl.slope.iter().chain(&cdl.offset).chain(&cdl.power) {
+        for v in cdl.slope.iter().chain(&cdl.power) {
             if !v.is_finite() || *v < 0.0 {
-                bail!("cdl slope/offset/power must be finite and non-negative");
+                bail!("cdl slope/power must be finite and non-negative");
             }
+        }
+        if cdl.offset.iter().any(|v| !v.is_finite()) {
+            bail!("cdl offset must be finite");
         }
         if cdl.power.iter().any(|v| *v <= 0.0) {
             bail!("cdl power must be positive");

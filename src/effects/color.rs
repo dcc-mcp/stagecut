@@ -45,21 +45,8 @@ pub(crate) fn apply_color_grade(img: &mut RgbaImage, grade: &ColorGrade, frame_s
         return;
     }
 
-    // 1. Apply external `.cube` 3D LUT or built-in tetrahedral 3D LUT preset first.
-    let intensity = grade.lut_intensity.clamp(0.0, 1.0);
-    if intensity > 1e-4 {
-        if let Some(raw_path) = grade.lut_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if let Ok(lut) = cached_file_lut(Path::new(raw_path)) {
-                lut.apply_to_image(img, intensity, None);
-            }
-        } else if let Some(lut_preset) = preset_to_lut3d(grade.preset) {
-            let lut = cached_preset_lut(lut_preset);
-            lut.apply_to_image(img, intensity, None);
-        }
-    }
-
-    // 1b. Optional ASC CDL (Slope / Offset / Power / Saturation) in linear light,
-    //     before analytic grading. Identity by default so UI colors stay exact.
+    // 1. Optional ASC CDL (Slope / Offset / Power / Saturation) in linear light,
+    //    before the 3D LUT and analytic grading. Identity by default so UI colors stay exact.
     if let Some(cdl) = grade.cdl.as_ref() {
         if *cdl != AscCdl::default() {
             let stride = w as usize * 4;
@@ -79,7 +66,20 @@ pub(crate) fn apply_color_grade(img: &mut RgbaImage, grade: &ColorGrade, frame_s
         }
     }
 
-    // 2. Apply analytic preset curves + explicit tone, vignette, and film grain controls.
+    // 2. Apply external `.cube` 3D LUT or built-in tetrahedral 3D LUT preset.
+    let intensity = grade.lut_intensity.clamp(0.0, 1.0);
+    if intensity > 1e-4 {
+        if let Some(raw_path) = grade.lut_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(lut) = cached_file_lut(Path::new(raw_path)) {
+                lut.apply_to_image(img, intensity, None);
+            }
+        } else if let Some(lut_preset) = preset_to_lut3d(grade.preset) {
+            let lut = cached_preset_lut(lut_preset);
+            lut.apply_to_image(img, intensity, None);
+        }
+    }
+
+    // 3. Apply analytic preset curves + explicit tone, vignette, and film grain controls.
     let (preset_exp, preset_con, preset_sat, preset_temp, preset_vig) = match grade.preset {
         ColorPreset::None
         | ColorPreset::MobileBrightFilm

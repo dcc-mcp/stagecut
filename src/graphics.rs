@@ -213,9 +213,12 @@ fn blend_linear_layer(
                 continue;
             }
             let dst = out.get_pixel_mut(ox, oy);
-            // Premultiplied linear-light "over": source alpha weights both the blend
-            // result and the remaining destination, so edges cannot halo.
-            let a = src[3] as f32 / 255.0;
+            // Premultiplied linear-light "over": both source and destination alpha
+            // weight the blend so hidden colors in a transparent destination cannot
+            // leak into an opaque result.
+            let sa = src[3] as f32 / 255.0;
+            let da = dst[3] as f32 / 255.0;
+            let out_a = sa + da * (1.0 - sa);
             for c in 0..3 {
                 let db = srgb_to_linear(dst[c]);
                 let sb = srgb_to_linear(src[c]);
@@ -224,7 +227,12 @@ fn blend_linear_layer(
                     LayerBlendMode::LinearScreen => 1.0 - (1.0 - db) * (1.0 - sb),
                     LayerBlendMode::LinearMultiply => db * sb,
                 };
-                dst[c] = linear_to_srgb(blended * a + db * (1.0 - a));
+                let premul = blended * sa + db * da * (1.0 - sa);
+                dst[c] = if out_a > 1e-6 {
+                    linear_to_srgb((premul / out_a).clamp(0.0, 1.0))
+                } else {
+                    0
+                };
             }
             dst[3] = 255;
         }

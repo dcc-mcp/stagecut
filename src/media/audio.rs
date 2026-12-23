@@ -13,14 +13,14 @@ use crate::ffmpeg_ffi::{
     codec_ctx_sample_rate, codec_ctx_set_bit_rate, codec_ctx_set_ch_layout,
     codec_ctx_set_codec_type, codec_ctx_set_flags, codec_ctx_set_pkt_timebase,
     codec_ctx_set_sample_fmt, codec_ctx_set_sample_rate, codec_ctx_set_time_base,
-    codec_ctx_time_base, codecpar_codec_id, codecpar_codec_type, codecpar_initial_padding,
-    fmt_duration, fmt_nb_streams, fmt_oformat, fmt_stream, frame_best_effort_timestamp, frame_data,
-    frame_nb_samples, frame_pts, frame_sample_rate, frame_set_ch_layout, frame_set_format,
-    frame_set_nb_samples, frame_set_pts, frame_set_sample_rate, oformat_flags, stream_codecpar,
-    stream_duration, stream_set_time_base, stream_time_base, AVChannelLayout, AVPacketBuf,
-    AVRational, Ffmpeg, AVERROR_EAGAIN, AVERROR_EOF, AVFMT_GLOBALHEADER, AVMEDIA_TYPE_AUDIO,
-    AV_CODEC_FLAG_GLOBAL_HEADER, AV_NOPTS_VALUE, AV_SAMPLE_FMT_FLT, AV_SAMPLE_FMT_FLTP,
-    AV_SAMPLE_FMT_NONE,
+    codec_ctx_time_base, codecpar_codec_id, codecpar_codec_type,
+    codecpar_initial_padding, fmt_duration, fmt_nb_streams, fmt_oformat, fmt_stream,
+    frame_best_effort_timestamp, frame_data, frame_nb_samples, frame_pts, frame_sample_rate,
+    frame_set_ch_layout, frame_set_format, frame_set_nb_samples, frame_set_pts,
+    frame_set_sample_rate, oformat_flags, stream_codecpar, stream_duration, stream_set_time_base,
+    stream_time_base, AVChannelLayout, AVPacketBuf, AVRational, Ffmpeg, AVERROR_EAGAIN,
+    AVERROR_EOF, AVFMT_GLOBALHEADER, AVMEDIA_TYPE_AUDIO, AV_CODEC_FLAG_GLOBAL_HEADER,
+    AV_NOPTS_VALUE, AV_SAMPLE_FMT_FLT, AV_SAMPLE_FMT_FLTP, AV_SAMPLE_FMT_NONE, AVSEEK_FLAG_BACKWARD,
 };
 
 use super::VideoFormat;
@@ -41,11 +41,25 @@ const MAX_PCM_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 pub(crate) struct AudioWindow {
     pub start: i64,
     pub len: i64,
+    /// Selected source range for the single-source v1 path, in 48 kHz frames.
+    pub audio_start_s: i64,
+    pub audio_end_s: i64,
 }
 
 impl AudioWindow {
     pub fn new(start: i64, len: i64) -> Self {
-        Self { start: start.max(0), len: len.max(1) }
+        Self {
+            start: start.max(0),
+            len: len.max(1),
+            audio_start_s: 0,
+            audio_end_s: i64::MAX,
+        }
+    }
+
+    pub fn with_audio_bounds(mut self, start_s: i64, end_s: i64) -> Self {
+        self.audio_start_s = start_s;
+        self.audio_end_s = end_s;
+        self
     }
 
     #[inline]
@@ -361,8 +375,28 @@ pub fn extract_filtered_audio_f32(
         let mut has_overlap = false;
         let (mut pcm, expected_len) = pcm_buffer(target_samples, channels)?;
 
+        // Seek near the requested interval and stop once the filter graph is full,
+        // so short crossfade windows do not scan the entire source recording.
+        let seek_ts = (ff.av_rescale_q)(
+            (source_start_ms - 500).max(0),
+            ms_tb,
+            dec.stream_time_base,
+        );
+        if (ff.av_seek_frame)(
+            dec.fmt_ctx,
+            dec.stream_index as c_int,
+            seek_ts,
+            AVSEEK_FLAG_BACKWARD,
+        ) >= 0
+        {
+            (ff.avcodec_flush_buffers)(dec.codec_ctx as *mut c_void);
+        }
+
         // Decode packets and feed frames into filter graph.
         loop {
+            if pcm.len() >= expected_len as usize {
+                break;
+            }
             let r = (ff.av_read_frame)(dec.fmt_ctx, pkt.as_mut_ptr());
             if r == AVERROR_EOF {
                 break;
@@ -371,6 +405,7 @@ pub fn extract_filtered_audio_f32(
 
             let is_audio = pkt.stream_index() == dec.stream_index;
             if is_audio {
+                let pkt_pts = pkt.pts();
                 let sr = (ff.avcodec_send_packet)(dec.codec_ctx, pkt.as_mut_ptr());
                 (ff.av_packet_unref)(pkt.as_mut_ptr());
                 ff.check(sr, "Send audio packet to decoder")?;
@@ -390,6 +425,14 @@ pub fn extract_filtered_audio_f32(
                     &mut has_overlap,
                     &mut pcm,
                 )?;
+                // Stop once packets start past the requested window, leaving room
+                // for decoder/filter reordering.
+                if pkt_pts != AV_NOPTS_VALUE && has_overlap {
+                    let pkt_in_sr = (ff.av_rescale_q)(pkt_pts, dec.stream_time_base, sr_tb);
+                    if pkt_in_sr > end_pts + (src_sr as i64) / 2 {
+                        break;
+                    }
+                }
             } else {
                 (ff.av_packet_unref)(pkt.as_mut_ptr());
             }

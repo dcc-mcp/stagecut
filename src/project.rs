@@ -537,6 +537,12 @@ pub fn apply_commands(
                     .and_then(Value::as_object_mut)
                     .ok_or_else(|| anyhow!("Effect '{effect_id}' missing stagecut metadata"))?;
 
+                let reset_white_balance = white_balance.is_some()
+                    && !sc.contains_key("white_balance");
+                let reset_highlight_rolloff = highlight_rolloff.is_some()
+                    && !sc.contains_key("highlight_rolloff");
+                let reset_layer_blend = layer_blend.is_some()
+                    && !sc.contains_key("layer_blend");
                 let prev = EditCommand::SetColorGrade {
                     effect_id: effect_id.clone(),
                     enabled: sc.get("enabled").and_then(Value::as_bool),
@@ -564,14 +570,21 @@ pub fn apply_commands(
                     white_balance: sc
                         .get("white_balance")
                         .and_then(Value::as_f64)
-                        .map(|v| v as f32),
+                        .map(|v| v as f32)
+                        .or(if reset_white_balance { Some(0.5) } else { None }),
                     highlight_rolloff: sc
                         .get("highlight_rolloff")
                         .and_then(Value::as_f64)
-                        .map(|v| v as f32),
+                        .map(|v| v as f32)
+                        .or(if reset_highlight_rolloff { Some(0.0) } else { None }),
                     layer_blend: sc
                         .get("layer_blend")
-                        .and_then(|v| serde_json::from_value(v.clone()).ok()),
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .or(if reset_layer_blend {
+                            Some(crate::screenplay::LayerBlendMode::default())
+                        } else {
+                            None
+                        }),
                     cdl: sc
                         .get("cdl")
                         .and_then(|v| serde_json::from_value(v.clone()).ok()),
@@ -610,12 +623,18 @@ pub fn apply_commands(
                 }
                 if let Some(v) = white_balance {
                     sc.insert("white_balance".to_string(), json!(v.clamp(0.0, 1.0)));
+                } else if reset_white_balance {
+                    sc.remove("white_balance");
                 }
                 if let Some(v) = highlight_rolloff {
                     sc.insert("highlight_rolloff".to_string(), json!(v.clamp(0.0, 1.0)));
+                } else if reset_highlight_rolloff {
+                    sc.remove("highlight_rolloff");
                 }
                 if let Some(v) = layer_blend {
                     sc.insert("layer_blend".to_string(), serde_json::to_value(v)?);
+                } else if reset_layer_blend {
+                    sc.remove("layer_blend");
                 }
                 if let Some(c) = cdl {
                     sc.insert("cdl".to_string(), serde_json::to_value(c)?);

@@ -50,6 +50,7 @@ pub const SWS_BILINEAR: c_int = 2;
 pub const SWS_BICUBIC: c_int = 4;
 
 pub const AVERROR_EOF: c_int = -0x2046_4f45; // -MKTAG('E','O','F',' ')
+pub const AVSEEK_FLAG_BACKWARD: c_int = 1;
 
 #[cfg(target_os = "macos")]
 pub const AVERROR_EAGAIN: c_int = -35;
@@ -395,6 +396,7 @@ pub struct Ffmpeg {
         unsafe extern "C" fn(*mut c_void, *const c_void, *mut *mut c_void) -> c_int,
     pub avcodec_send_packet: unsafe extern "C" fn(*mut c_void, *const c_void) -> c_int,
     pub avcodec_receive_frame: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+    pub avcodec_flush_buffers: unsafe extern "C" fn(*mut c_void),
     pub avcodec_send_frame: unsafe extern "C" fn(*mut c_void, *const c_void) -> c_int,
     pub avcodec_receive_packet: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
     pub av_init_packet: unsafe extern "C" fn(*mut c_void),
@@ -418,6 +420,8 @@ pub struct Ffmpeg {
         c_int,
     ) -> c_int,
     pub av_read_frame: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+    pub av_seek_frame:
+        unsafe extern "C" fn(*mut c_void, c_int, i64, c_int) -> c_int,
     pub avformat_alloc_output_context2: unsafe extern "C" fn(
         *mut *mut c_void,
         *const c_void,
@@ -649,6 +653,7 @@ impl Ffmpeg {
             avcodec_open2: sym!(avcodec, b"avcodec_open2\0", unsafe extern "C" fn(*mut c_void, *const c_void, *mut *mut c_void) -> c_int),
             avcodec_send_packet: sym!(avcodec, b"avcodec_send_packet\0", unsafe extern "C" fn(*mut c_void, *const c_void) -> c_int),
             avcodec_receive_frame: sym!(avcodec, b"avcodec_receive_frame\0", unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int),
+            avcodec_flush_buffers: sym!(avcodec, b"avcodec_flush_buffers\0", unsafe extern "C" fn(*mut c_void)),
             avcodec_send_frame: sym!(avcodec, b"avcodec_send_frame\0", unsafe extern "C" fn(*mut c_void, *const c_void) -> c_int),
             avcodec_receive_packet: sym!(avcodec, b"avcodec_receive_packet\0", unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int),
             av_init_packet: sym!(avcodec, b"av_init_packet\0", unsafe extern "C" fn(*mut c_void)),
@@ -660,6 +665,7 @@ impl Ffmpeg {
             avformat_close_input: sym!(avformat, b"avformat_close_input\0", unsafe extern "C" fn(*mut *mut c_void)),
             av_find_best_stream: sym!(avformat, b"av_find_best_stream\0", unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, *mut *const c_void, c_int) -> c_int),
             av_read_frame: sym!(avformat, b"av_read_frame\0", unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int),
+            av_seek_frame: sym!(avformat, b"av_seek_frame\0", unsafe extern "C" fn(*mut c_void, c_int, i64, c_int) -> c_int),
             avformat_alloc_output_context2: sym!(avformat, b"avformat_alloc_output_context2\0", unsafe extern "C" fn(*mut *mut c_void, *const c_void, *const c_char, *const c_char) -> c_int),
             avformat_free_context: sym!(avformat, b"avformat_free_context\0", unsafe extern "C" fn(*mut c_void)),
             avformat_new_stream: sym!(avformat, b"avformat_new_stream\0", unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void),
