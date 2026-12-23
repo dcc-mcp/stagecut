@@ -160,11 +160,10 @@ pub fn generate_matte(
     if let MatteInput::AlphaSequence { directory } = &input {
         ensure_distinct_output(out_directory, directory)?;
     }
-    let parent = out_directory.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .with_context(|| format!("Create matte output parent {}", parent.display()))?;
     let input_guard = match &input {
-        MatteInput::AlphaSequence { directory } => vec![std::path::absolute(directory)?],
+        MatteInput::AlphaSequence { directory } => {
+            vec![fs::canonicalize(directory).or_else(|_| std::path::absolute(directory))?]
+        }
         MatteInput::OnnxSidecar { .. } => Vec::new(),
     };
     let opaque_redactions = active_opaque_redactions(screenplay);
@@ -197,9 +196,8 @@ pub fn generate_matte(
         bail!("matting.roi must lie inside edit.crop");
     }
     // A source-derived cutout is drawn at a fixed crop-to-canvas rectangle, so
-    // any active opaque redaction inside the ROI can be disclosed even when it
-    // falls outside the current camera view. Require every opaque redaction to
-    // be visible in the camera view throughout the frame's display interval.
+    // any active opaque redaction overlapping the ROI is rejected regardless of
+    // whether it falls inside the current camera view.
     let total_frames = ((clip_end / 1000.0) * f64::from(fps)).ceil().max(1.0) as usize;
     let roi_rect = Rect {
         x: f64::from(roi_x),
@@ -253,6 +251,10 @@ pub fn generate_matte(
 
     // Stage frames beside the requested output directory so the fallback gate
     // can reject the batch without destroying previously emitted PNGs.
+    let parent = out_directory
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let out_abs = std::path::absolute(out_directory)?;
     let staged_frames = staging_frame_paths(out_directory, &out_abs)?;
     let stamp = SystemTime::now()
@@ -788,7 +790,10 @@ fn commit_staged_frames(
     // Move stale owned PNGs into a sibling backup first: if any rename fails,
     // restore them before returning so a failed rerun cannot leave a
     // half-updated set. Input paths and directories are never deleted.
-    let parent = out_directory.parent().unwrap_or_else(|| Path::new("."));
+    let parent = out_directory
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()

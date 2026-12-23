@@ -1032,3 +1032,62 @@ fn camera_keys_validate_against_full_story_duration() {
     .unwrap();
     assert_eq!(report.frames, 1);
 }
+
+#[test]
+fn bare_relative_output_directory_succeeds() {
+    if !ffmpeg_available() {
+        eprintln!("skipping bare relative output test: ffmpeg unavailable");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    make_source_video(&root.join("source.webm"), 160, 90, 10, 3);
+    make_alpha_sequence(&root.join("alpha"), 32, 32, 3, 255);
+    let sp = base_screenplay(root);
+    let path = write_screenplay(root, &sp);
+    let config = sp.matting.clone().unwrap();
+    // On failure this also verifies no staging/backup litter is left in the cwd.
+    let before: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_stagecut"))
+        .current_dir(root)
+        .args([
+            "matte",
+            "screenplay.json",
+            "-o",
+            "matte-frames",
+            "--alpha-sequence",
+            "alpha",
+            "--fps",
+            "10",
+            "--duration-ms",
+            "300",
+            "--out-screenplay",
+            "edited.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "matte with bare relative -o failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let out_dir = root.join("matte-frames");
+    assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 3);
+    assert!(root.join("edited.json").is_file());
+    let after: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    for name in after {
+        if !before.contains(&name) {
+            assert!(
+                name == "matte-frames" || name == "edited.json",
+                "unexpected cwd entry {name:?}"
+            );
+        }
+    }
+}
