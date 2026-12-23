@@ -227,7 +227,10 @@ fn blend_linear_layer(
                     LayerBlendMode::LinearScreen => 1.0 - (1.0 - db) * (1.0 - sb),
                     LayerBlendMode::LinearMultiply => db * sb,
                 };
-                let premul = blended * sa + db * da * (1.0 - sa);
+                // W3C premultiplied compositing: destination RGB contributes only
+                // where destination alpha is present, and the blended term is
+                // weighted by the overlap of both alphas.
+                let premul = sb * sa * (1.0 - da) + db * da * (1.0 - sa) + blended * sa * da;
                 dst[c] = if out_a > 1e-6 {
                     linear_to_srgb((premul / out_a).clamp(0.0, 1.0))
                 } else {
@@ -278,5 +281,44 @@ mod tests {
         input.put_pixel(0, 0, Rgba([255, 0, 0, 255]));
         let scaled = resize_graphic(input, 1, 1);
         assert_eq!(*scaled.get_pixel(0, 0), Rgba([255, 0, 0, 128]));
+    }
+
+    fn blend_one(dst: Rgba<u8>, src: Rgba<u8>, blend: LayerBlendMode) -> Rgba<u8> {
+        let mut out = RgbaImage::from_pixel(1, 1, dst);
+        blend_linear_layer(
+            &mut out,
+            &RgbaImage::from_pixel(1, 1, src),
+            0,
+            0,
+            blend,
+        );
+        *out.get_pixel(0, 0)
+    }
+
+    #[test]
+    fn linear_layer_blend_does_not_leak_hidden_destination_rgb() {
+        let hidden_red = Rgba([255, 0, 0, 0]);
+        let opaque_black = Rgba([0, 0, 0, 255]);
+        for blend in [
+            LayerBlendMode::Over,
+            LayerBlendMode::LinearScreen,
+            LayerBlendMode::LinearMultiply,
+        ] {
+            assert_eq!(
+                blend_one(hidden_red, opaque_black, blend),
+                opaque_black,
+                "{blend:?} leaked hidden destination RGB"
+            );
+        }
+        // Semi-transparent destination contributes only its weighted alpha.
+        let out = blend_one(Rgba([255, 0, 0, 128]), opaque_black, LayerBlendMode::LinearScreen);
+        assert_eq!(out[3], 255);
+        // With 50% destination alpha, the hidden red contributes half of its linear value.
+        assert_eq!(out[0], 188, "unexpected semi-transparent blend: {out:?}");
+        // Opaque destination keeps the exact pre-existing blend result.
+        assert_eq!(
+            blend_one(Rgba([255, 0, 0, 255]), opaque_black, LayerBlendMode::LinearScreen),
+            Rgba([255, 0, 0, 255])
+        );
     }
 }

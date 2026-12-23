@@ -423,6 +423,17 @@ pub(crate) fn build_audio_crossfade(
     }
 }
 
+/// Shift a crossfade's source-time decode centers by a bounded story-time offset.
+///
+/// When a crossfade window is clipped to the adjacent scenes/clips, its midpoint moves
+/// from `boundary` to `cf.center_ms`. Both source centers must move by the same signed
+/// story-time delta so the decoded tails/heads stay aligned with the audible window.
+fn shift_crossfade_source_centers(cf: &mut AudioCrossfade, boundary: f64) {
+    let shift = (cf.center_ms - boundary).round() as i64;
+    cf.outgoing_source_center_ms += shift;
+    cf.incoming_source_center_ms += shift;
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledWatermark {
     pub image: Option<image::RgbaImage>,
@@ -1194,7 +1205,8 @@ impl CompiledStory {
                         (in_clip.source_start_ms + (actual_center - in_clip.story_start_ms).round() as i64)
                             .min(source_end);
                     cf.outgoing_trim_ms = (out_clip.source_start_ms.max(source_start), source_end);
-                    cf.incoming_trim_ms = (out_clip.source_start_ms.max(source_start), source_end);
+                    cf.incoming_trim_ms = (in_clip.source_start_ms.max(source_start), source_end);
+                    shift_crossfade_source_centers(&mut cf, center_ms);
                     cf
                 })
             })
@@ -1933,19 +1945,7 @@ impl CompiledStory {
                         in_scene.audio_source(),
                     )
                     .map(|mut cf| {
-                        let sample_per_ms = 48.0;
-                        let half_samples =
-                            (cf.duration_ms * 0.5 * sample_per_ms).round() as i64;
-                        let center_sample = (cf.center_ms * sample_per_ms).round() as i64;
-                        let actual_start = center_sample - half_samples;
-                        let story_offset = cf.center_ms - out_scene.story_start_ms;
-                        cf.outgoing_source_center_ms =
-                            (cf.outgoing_source_center_ms as f64 + (actual_start as f64
-                                / sample_per_ms - story_offset)).round() as i64;
-                        let in_story_offset = cf.center_ms - in_scene.story_start_ms;
-                        cf.incoming_source_center_ms =
-                            (cf.incoming_source_center_ms as f64 + (actual_start as f64
-                                / sample_per_ms - in_story_offset)).round() as i64;
+                        shift_crossfade_source_centers(&mut cf, boundary);
                         cf
                     })
                 })
@@ -2256,6 +2256,45 @@ mod tests {
         });
         let err = validate_common_v2(&sp, Path::new("."), 1000.0).unwrap_err();
         assert!(err.to_string().contains("audio_polish"), "{err}");
+    }
+
+    fn audio_crossfade(
+        after_clip: usize,
+        center_ms: f64,
+        out_end: i64,
+        in_start: i64,
+    ) -> AudioCrossfade {
+        let clip = |start_ms, end_ms| AudioSceneSource::Clip {
+            source_path: PathBuf::from("demo.mp4"),
+            audio_track: 0,
+            source_start_ms: start_ms,
+            source_end_ms: end_ms,
+            audio_gain: 1.0,
+            audio_streams: 1,
+        };
+        build_audio_crossfade(
+            after_clip,
+            center_ms,
+            300.0,
+            clip(out_end - 1000, out_end),
+            clip(in_start, in_start + 1000),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn bounded_crossfade_shifts_both_source_centers_by_the_clipped_midpoint() {
+        // Symmetric clip: boundary 1000ms, window [850, 1150), midpoint stays 1000ms.
+        let mut cf = audio_crossfade(0, 1000.0, 1000, 5000);
+        shift_crossfade_source_centers(&mut cf, 1000.0);
+        assert_eq!(cf.outgoing_source_center_ms, 1000);
+        assert_eq!(cf.incoming_source_center_ms, 5000);
+
+        // Asymmetric clip: boundary 1000ms, window [850, 1100), midpoint 975ms (-25ms).
+        let mut cf = audio_crossfade(0, 975.0, 1000, 5000);
+        shift_crossfade_source_centers(&mut cf, 1000.0);
+        assert_eq!(cf.outgoing_source_center_ms, 975);
+        assert_eq!(cf.incoming_source_center_ms, 4975);
     }
 }
 
