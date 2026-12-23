@@ -539,8 +539,8 @@ enum Command {
         #[arg(short = 'o', long)]
         output: PathBuf,
         /// Named `edit.sources` key, or empty for the primary recording
-        #[arg(long, default_value = "")]
-        source: String,
+        #[arg(long)]
+        source: Option<String>,
         /// Presenter ROI in source pixels as `x,y,width,height` (defaults to `matting.roi`)
         #[arg(long)]
         roi: Option<String>,
@@ -1417,7 +1417,7 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             let mut config = sp.matting.clone().ok_or_else(|| {
                 anyhow::anyhow!("Screenplay requires an explicit `matting` block")
             })?;
-            if !source.is_empty() {
+            if let Some(source) = source {
                 config.source = source;
             }
             if let Some(value) = min_confidence {
@@ -1583,9 +1583,15 @@ fn rebase_screenplay_paths(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
-    if std::path::absolute(source_dir)? == std::path::absolute(target_dir)? {
+    let source_anchor = std::path::absolute(source_dir)?;
+    let target_abs = std::path::absolute(target_dir)?;
+    if source_anchor == target_abs {
         return Ok(story.clone());
     }
+    // Resolve the existing target directory through symlinks when it exists,
+    // so a symlinked export directory still resolves assets from its real
+    // location rather than from the symlink's parent.
+    let target_anchor = std::fs::canonicalize(&target_abs).unwrap_or_else(|_| target_abs.clone());
     let mut value = serde_json::to_value(story)?;
     fn visit_assets(
         value: &mut Value,
@@ -1623,8 +1629,7 @@ fn rebase_screenplay_paths(
             && !trimmed.starts_with("slot:")
         {
             let src = std::path::absolute(source_dir.join(trimmed))?;
-            let target_abs = std::path::absolute(target_dir)?;
-            let rel = relative_path_from(&target_abs, &src)
+            let rel = relative_path_from(&target_anchor, &src)
                 .to_string_lossy()
                 .replace('\\', "/");
             *path = rel;
@@ -2007,6 +2012,31 @@ mod tests {
     fn relative_path_from_keeps_absolute_target_across_drives() {
         let target = std::path::Path::new("D:/media/source.webm");
         assert_eq!(relative_path_from(std::path::Path::new("C:/a/b"), target), target);
+    }
+
+    #[test]
+    fn matte_source_override_distinguishes_omitted_and_empty() {
+        let omitted = Cli::try_parse_from(["stagecut", "matte", "in.json", "-o", "out"]).unwrap();
+        let empty =
+            Cli::try_parse_from(["stagecut", "matte", "in.json", "-o", "out", "--source", ""])
+                .unwrap();
+        let named = Cli::try_parse_from([
+            "stagecut",
+            "matte",
+            "in.json",
+            "-o",
+            "out",
+            "--source",
+            "presenter",
+        ])
+        .unwrap();
+        let source_of = |cli: Cli| match cli.command {
+            Command::Matte { source, .. } => source,
+            _ => panic!("expected matte command"),
+        };
+        assert_eq!(source_of(omitted), None);
+        assert_eq!(source_of(empty), Some(String::new()));
+        assert_eq!(source_of(named), Some("presenter".into()));
     }
 
     #[test]

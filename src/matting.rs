@@ -162,7 +162,13 @@ pub fn generate_matte(
     }
     let opaque_redactions = active_opaque_redactions(screenplay);
     let source_crop = source_crop_for_matte(screenplay, info.width, info.height);
-    let camera = compile_camera_for_matte(screenplay, info.width, info.height, source_crop, clip_end)?;
+    let camera = compile_camera_for_matte(
+        screenplay,
+        info.width,
+        info.height,
+        source_crop,
+        clip_limit_ms as f64,
+    )?;
     if !opaque_redactions.is_empty() && screenplay.edit.camera_auto.is_some() {
         bail!("matting with camera_auto and opaque redactions is not supported; use explicit edit.camera keyframes");
     }
@@ -175,6 +181,13 @@ pub fn generate_matte(
     }
     if roi_x.saturating_add(roi_w) > info.width || roi_y.saturating_add(roi_h) > info.height {
         bail!("matting.roi extends outside the source video");
+    }
+    if roi_x < source_crop.x
+        || roi_y < source_crop.y
+        || roi_x.saturating_add(roi_w) > source_crop.x.saturating_add(source_crop.width)
+        || roi_y.saturating_add(roi_h) > source_crop.y.saturating_add(source_crop.height)
+    {
+        bail!("matting.roi must lie inside edit.crop");
     }
 
     let source_kind = match &input {
@@ -238,6 +251,7 @@ pub fn generate_matte(
 
         for frame in 0..total_frames {
             let story_ms = ((frame as f64) * 1000.0 / f64::from(fps)).min(clip_end);
+            let display_end_ms = (((frame + 1) as f64) * 1000.0 / f64::from(fps)).min(clip_end);
             let at_ms = story_ms.round() as i64;
             let src = reader.frame_at(story_ms)?;
             let mut roi = image::imageops::crop_imm(src, roi_x, roi_y, roi_w, roi_h).to_image();
@@ -291,6 +305,7 @@ pub fn generate_matte(
                 &opaque_redactions,
                 &camera,
                 story_ms,
+                display_end_ms,
                 roi_x,
                 roi_y,
                 source_crop,
@@ -300,6 +315,7 @@ pub fn generate_matte(
                 &opaque_redactions,
                 screenplay.edit.style.redaction_style,
                 story_ms,
+                display_end_ms,
                 roi_x,
                 roi_y,
             );
@@ -490,11 +506,20 @@ fn redaction_in_camera_view(
     rects_overlap(red, visible)
 }
 
+fn redaction_overlaps_display(
+    red: &Redaction,
+    story_ms: f64,
+    display_end_ms: f64,
+) -> bool {
+    (red.start_ms as f64) < display_end_ms && (red.end_ms as f64) > story_ms
+}
+
 fn guard_roi_redactions(
     roi: &RgbaImage,
     redactions: &[Redaction],
     camera: &[CompiledCameraKeyframe],
     story_ms: f64,
+    display_end_ms: f64,
     roi_x: u32,
     roi_y: u32,
     source_crop: Crop,
@@ -510,7 +535,7 @@ fn guard_roi_redactions(
     };
     for red in redactions {
         if rects_overlap(roi_rect, red.rect)
-            && crate::compositor::is_interval_active(story_ms, red.start_ms, red.end_ms)
+            && redaction_overlaps_display(red, story_ms, display_end_ms)
             && redaction_in_camera_view(red.rect, camera, story_ms, source_crop)
         {
             bail!("matting.roi overlaps an opaque redaction; remove the overlap before extracting a cutout");
@@ -528,13 +553,14 @@ fn seal_redactions_in_roi(
     redactions: &[Redaction],
     default: RedactionStyle,
     story_ms: f64,
+    display_end_ms: f64,
     roi_x: u32,
     roi_y: u32,
 ) {
     let offset_x = f64::from(roi_x);
     let offset_y = f64::from(roi_y);
     for red in redactions {
-        if !crate::compositor::is_interval_active(story_ms, red.start_ms, red.end_ms) {
+        if !redaction_overlaps_display(red, story_ms, display_end_ms) {
             continue;
         }
         let rect = Rect {

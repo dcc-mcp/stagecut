@@ -817,3 +817,130 @@ fn out_screenplay_atomically_replaces_existing_file() {
     );
 }
 
+
+#[test]
+fn redaction_between_matte_samples_is_sealed() {
+    if !ffmpeg_available() {
+        eprintln!("skipping matting redaction interval test: ffmpeg unavailable");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    make_colored_source_video(&root.join("source.webm"), 160, 90, 10, 4);
+    make_alpha_sequence(&root.join("alpha"), 32, 32, 3, 255);
+    let mut sp = base_screenplay(root);
+    sp.edit.clips[0].end_ms = 300;
+    // Matte samples at 0, 100, 200 ms; redaction active only between 150 and 180 ms.
+    sp.edit.redactions.push(stagecut::screenplay::Redaction {
+        start_ms: 150,
+        end_ms: 180,
+        rect: stagecut::screenplay::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 16.0,
+            height: 16.0,
+        },
+        style: Some(stagecut::screenplay::RedactionStyle::SolidBlack),
+        strength: None,
+        label: None,
+    });
+    let path = write_screenplay(root, &sp);
+    let config = sp.matting.clone().unwrap();
+    let out_dir = root.join("matte-frames");
+    let err = generate_matte(
+        &path,
+        &sp,
+        &config,
+        MatteInput::AlphaSequence {
+            directory: root.join("alpha"),
+        },
+        &out_dir,
+        300,
+        10,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("opaque redaction"), "{err}");
+}
+
+#[test]
+fn matting_rejects_roi_outside_edit_crop() {
+    if !ffmpeg_available() {
+        eprintln!("skipping matting crop containment test: ffmpeg unavailable");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    make_source_video(&root.join("source.webm"), 160, 90, 10, 3);
+    make_alpha_sequence(&root.join("alpha"), 32, 32, 3, 255);
+    let mut sp = base_screenplay(root);
+    sp.edit.crop = Some(stagecut::scaling::Crop {
+        x: 20,
+        y: 10,
+        width: 80,
+        height: 60,
+    });
+    let path = write_screenplay(root, &sp);
+    let config = sp.matting.clone().unwrap();
+    let out_dir = root.join("matte-frames");
+    let err = generate_matte(
+        &path,
+        &sp,
+        &config,
+        MatteInput::AlphaSequence {
+            directory: root.join("alpha"),
+        },
+        &out_dir,
+        300,
+        10,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("edit.crop"), "{err}");
+}
+
+#[test]
+fn camera_keys_validate_against_full_story_duration() {
+    if !ffmpeg_available() {
+        eprintln!("skipping matting camera story test: ffmpeg unavailable");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    make_source_video(&root.join("source.webm"), 160, 90, 10, 10);
+    make_alpha_sequence(&root.join("alpha"), 32, 32, 1, 255);
+    let mut sp = base_screenplay(root);
+    sp.edit.clips[0].end_ms = 1000;
+    sp.edit.camera = vec![
+        stagecut::screenplay::Camera {
+            at_ms: 0,
+            center: stagecut::screenplay::Point { x: 0.5, y: 0.5 },
+            zoom: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            perspective: 1200.0,
+        },
+        stagecut::screenplay::Camera {
+            at_ms: 1000,
+            center: stagecut::screenplay::Point { x: 0.5, y: 0.5 },
+            zoom: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            perspective: 1200.0,
+        },
+    ];
+    let path = write_screenplay(root, &sp);
+    let config = sp.matting.clone().unwrap();
+    let out_dir = root.join("matte-frames");
+    let report = generate_matte(
+        &path,
+        &sp,
+        &config,
+        MatteInput::AlphaSequence {
+            directory: root.join("alpha"),
+        },
+        &out_dir,
+        100,
+        10,
+    )
+    .unwrap();
+    assert_eq!(report.frames, 1);
+}
