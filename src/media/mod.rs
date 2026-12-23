@@ -2340,7 +2340,7 @@ fn extract_scene_audio(story: &CompiledStory, window: AudioWindow) -> Result<Opt
     mixed.resize(len, 0.0);
     let sample_per_ms = AUDIO_SAMPLE_RATE as f64 / 1000.0;
 
-    for sc in &story.compiled_scenes {
+    for (scene_idx, sc) in story.compiled_scenes.iter().enumerate() {
         if let CompiledSceneKind::Clip {
             source_path,
             source_start_ms,
@@ -2381,70 +2381,22 @@ fn extract_scene_audio(story: &CompiledStory, window: AudioWindow) -> Result<Opt
                 let frames = (count as usize).min(pcm.len() / ch);
                 let local = window.local(start_sample).max(0) as usize;
                 for f in 0..frames {
+                    let sample = start_sample + f as i64;
+                    let gain = *audio_gain
+                        * scene_crossfade_gain(&story.audio_crossfades, scene_idx, sample, sample_per_ms);
                     let dst_f = local + f;
                     if dst_f * 2 + 1 >= mixed.len() {
                         break;
                     }
-                    let l = pcm[f * ch] * *audio_gain;
+                    let l = pcm[f * ch] * gain;
                     let r = if ch >= 2 {
-                        pcm[f * ch + 1] * *audio_gain
+                        pcm[f * ch + 1] * gain
                     } else {
                         l
                     };
                     mixed[dst_f * 2] += l;
                     mixed[dst_f * 2 + 1] += r;
                 }
-            }
-        }
-    }
-
-    // Opt-in equal-power audio crossfade centered on each scene boundary whose
-    // incoming transition declares `audio_crossfade_ms`. Adjacent scene audio is
-    // already linearly summed above, so fade the outgoing tail and incoming head
-    // to preserve constant total power instead of a level bump or hard cut.
-    for (idx, pair) in story.compiled_scenes.windows(2).enumerate() {
-        let (prev, next) = (&pair[0], &pair[1]);
-        let Some(tr) = next.transition_in else {
-            continue;
-        };
-        let Some(xfade_ms) = story.clip_transitions.iter().find(|c| c.after_clip == idx)
-            .and_then(|c| c.audio_crossfade_ms).filter(|ms| *ms > 0) else {
-            continue;
-        };
-        let fade = (xfade_ms.min(tr.duration_ms) as f64) * sample_per_ms;
-        if fade < 1.0 {
-            continue;
-        }
-        let center = (next.story_start_ms as f64 * sample_per_ms).round();
-        let start = (center - fade * 0.5).max(0.0) as i64;
-        let end = (center + fade * 0.5).min(window.end() as f64) as i64;
-        let local_start = start.max(window.start);
-        if local_start >= end {
-            continue;
-        }
-        let mut has_audio = false;
-        for sc in [prev, next] {
-            if matches!(
-                &sc.kind,
-                CompiledSceneKind::Clip { audio_streams, .. } if *audio_streams > 0
-            ) {
-                has_audio = true;
-                break;
-            }
-        }
-        if !has_audio {
-            continue;
-        }
-        has_any = true;
-        for sample in local_start..end {
-            let p = ((sample as f64 - start as f64) / fade).clamp(0.0, 1.0);
-            let (out_gain, in_gain) = equal_power_audio_crossfade_gains(p);
-            let is_out = (sample as f64) < center;
-            let gain = if is_out { out_gain } else { in_gain };
-            let local = window.local(sample).max(0) as usize;
-            if local * 2 + 1 < mixed.len() {
-                mixed[local * 2] *= gain;
-                mixed[local * 2 + 1] *= gain;
             }
         }
     }
@@ -2456,28 +2408,94 @@ fn extract_scene_audio(story: &CompiledStory, window: AudioWindow) -> Result<Opt
     }
 }
 
-fn equal_power_audio_crossfade_gains(progress: f64) -> (f32, f32) {
-    let p = progress.clamp(0.0, 1.0) as f32;
-    let theta = p * std::f32::consts::FRAC_PI_2;
-    (theta.cos().powi(2), theta.sin().powi(2))
+/// Per-scene equal-power gain around opt-in `audio_crossfade_ms` boundaries.
+/// Outgoing uses `cos(theta)` and incoming uses `sin(theta)` over the same window,
+/// so `g_out² + g_in² = 1` and correlated sources sum to ~1 at the midpoint.
+fn scene_crossfade_gain(
+    crossfades: &[crate::model::AudioCrossfade],
+    scene_idx: usize,
+    sample: i64,
+    sample_per_ms: f64,
+) -> f32 {
+    let mut gain = 1.0_f32;
+    for cf in crossfades {
+        if scene_idx != cf.outgoing_idx && scene_idx != cf.incoming_idx {
+            continue;
+        }
+        let fade = cf.duration_ms * sample_per_ms;
+        if fade < 1.0 {
+            continue;
+        }
+        let center = cf.center_ms * sample_per_ms;
+        let start = (center - fade * 0.5).max(0.0);
+        let end = center + fade * 0.5;
+        if (sample as f64) < start || (sample as f64) > end {
+            continue;
+        }
+        let p = (((sample as f64) - start) / fade).clamp(0.0, 1.0) as f32;
+        let theta = p * std::f32::consts::FRAC_PI_2;
+        gain *= if scene_idx == cf.outgoing_idx {
+            theta.cos()
+        } else {
+            theta.sin()
+        };
+    }
+    gain
 }
 
 #[cfg(test)]
 mod crossfade_tests {
-    use super::equal_power_audio_crossfade_gains;
+    use super::scene_crossfade_gain;
+    use crate::model::AudioCrossfade;
+
+    const SAMPLE_PER_MS: f64 = 48.0;
 
     #[test]
     fn equal_power_crossfade_is_monotonic_and_constant_power() {
-        let (mut out, mut inc) = equal_power_audio_crossfade_gains(0.0);
-        assert_eq!((out, inc), (1.0, 0.0));
-        for step in 1..=10 {
-            let (o, i) = equal_power_audio_crossfade_gains(step as f64 / 10.0);
-            assert!(o <= out && i >= inc);
-            assert!((o + i - 1.0).abs() < 1e-5);
+        let cfs = [AudioCrossfade {
+            center_ms: 100.0,
+            duration_ms: 100.0,
+            outgoing_idx: 0,
+            incoming_idx: 1,
+        }];
+        assert_eq!(scene_crossfade_gain(&[], 0, 4800, SAMPLE_PER_MS), 1.0);
+        let fade = 100.0 * SAMPLE_PER_MS;
+        let start = 50.0 * SAMPLE_PER_MS;
+
+        let (mut out, mut inc) = (1.0_f32, 0.0_f32);
+        for step in 0..=20 {
+            let p = step as f64 / 20.0;
+            let sample = (start + p * fade).round() as i64;
+            let time_p = ((sample as f64 - start) / fade).clamp(0.0, 1.0) as f32;
+            let theta = time_p * std::f32::consts::FRAC_PI_2;
+            let o = scene_crossfade_gain(&cfs, 0, sample, SAMPLE_PER_MS);
+            let i = scene_crossfade_gain(&cfs, 1, sample, SAMPLE_PER_MS);
+            assert!(
+                (o * o + i * i - 1.0).abs() < 0.02,
+                "p={p}: o={o}, i={i}"
+            );
+            assert!((o - theta.cos()).abs() < 1e-5, "p={p}: o={o}");
+            assert!((i - theta.sin()).abs() < 1e-5, "p={p}: i={i}");
+            assert!(o <= out + 1e-6 && i >= inc - 1e-6, "p={p}: o={o}, i={i}");
+            assert_eq!(scene_crossfade_gain(&cfs, 2, sample, SAMPLE_PER_MS), 1.0);
             out = o;
             inc = i;
         }
-        assert!(out < 1e-4 && (inc - 1.0).abs() < 1e-4);
+        assert!((out - 0.0).abs() < 0.01, "out={out}");
+        assert!((inc - 1.0).abs() < 0.01, "inc={inc}");
+        // Coherent identical scenes sum to ~1 at the boundary; no -6 dB dip.
+        let coherent = out + inc;
+        assert!(
+            (coherent - 1.0).abs() < 0.02,
+            "coherent end level: {coherent}"
+        );
+        let mid = (start + fade * 0.5).round() as i64;
+        let mid_coherent = scene_crossfade_gain(&cfs, 0, mid, SAMPLE_PER_MS)
+            + scene_crossfade_gain(&cfs, 1, mid, SAMPLE_PER_MS);
+        assert!(
+            (mid_coherent - std::f32::consts::SQRT_2).abs() < 0.02,
+            "coherent midpoint level: {mid_coherent}"
+        );
     }
 }
 

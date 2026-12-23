@@ -617,10 +617,17 @@ fn white_balance_and_highlight_rolloff_are_bounded_and_monotonic() {
     assert!(rolled_bright[(10, 10)][0] < bright[(10, 10)][0]);
     let cool = grade(0.15, 0.0);
     assert_ne!(warm, cool);
-    // Warm balance raises red relative to blue at highlights vs. cool balance.
-    let warm_rb = warm[(300, 0)][0] as i32 - warm[(300, 0)][2] as i32;
-    let cool_rb = cool[(300, 0)][0] as i32 - cool[(300, 0)][2] as i32;
-    assert!(cool_rb > warm_rb, "cool R-B={cool_rb}, warm R-B={warm_rb}");
+    // Sample real in-bounds shadow (x=20) and highlight (x=250) pixels, avoiding u8 wraparound.
+    let warm_rb = warm[(250, 0)][0] as i32 - warm[(250, 0)][2] as i32;
+    let cool_rb = cool[(250, 0)][0] as i32 - cool[(250, 0)][2] as i32;
+    assert!(warm_rb > cool_rb, "warm highlight R-B={warm_rb}, cool R-B={cool_rb}");
+    let warm_shadow_rb = warm[(20, 0)][0] as i32 - warm[(20, 0)][2] as i32;
+    let cool_shadow_rb = cool[(20, 0)][0] as i32 - cool[(20, 0)][2] as i32;
+    assert!(
+        warm_shadow_rb < cool_shadow_rb,
+        "warm shadow R-B={warm_shadow_rb}, cool R-B={cool_shadow_rb}"
+    );
+    assert_eq!(warm[(128, 0)], Rgba([128, 128, 128, 255]));
 }
 
 #[test]
@@ -710,5 +717,76 @@ fn transition_validation_rejects_out_of_range_polish_params() {
     assert!(compile(data, Path::new("story.json")).is_err());
     let mut data = script();
     data["edit"]["color"] = json!({ "white_balance": 2.0 });
+    assert!(compile(data, Path::new("story.json")).is_err());
+}
+
+#[test]
+fn vertical_slides_keep_rows_distinct_and_draw_incoming_frames() {
+    use stagecut::screenplay::TransitionKind;
+    use stagecut::transitions::{blend_transition, blend_transition_with_options, TransitionOptions};
+    let a = RgbaImage::from_fn(80, 60, |_, y| Rgba([y as u8, 0, 0, 255]));
+    let b = RgbaImage::from_fn(80, 60, |_, y| Rgba([0, y as u8, 255, 255]));
+    for kind in [TransitionKind::SlideUp, TransitionKind::SlideDown] {
+        assert_eq!(blend_transition_with_options(&a, &b, kind, 0.0, TransitionOptions {
+            softness: None, motion_blur: Some(0.9)
+        }), a);
+        assert_eq!(blend_transition_with_options(&a, &b, kind, 1.0, TransitionOptions {
+            softness: None, motion_blur: Some(0.9)
+        }), b);
+        for (label, opts) in [
+            ("sharp", TransitionOptions::default()),
+            ("blurred", TransitionOptions { softness: None, motion_blur: Some(0.9) }),
+        ] {
+            let mid = blend_transition_with_options(&a, &b, kind, 0.5, opts);
+            // Every row must vary with y; the previous scalar accumulator collapsed rows.
+            let distinct_rows = (0..60).map(|y| mid[(40, y)]).collect::<std::collections::HashSet<_>>().len();
+            assert!(distinct_rows > 10, "{kind:?} {label} collapsed rows: {distinct_rows}");
+            assert!(mid.pixels().any(|p| p[2] > 200), "{kind:?} {label} lost incoming frame");
+            assert!(mid.pixels().all(|p| p[3] == 255));
+        }
+        assert_ne!(
+            blend_transition(&a, &b, kind, 0.5),
+            blend_transition_with_options(&a, &b, kind, 0.5, TransitionOptions {
+                softness: None, motion_blur: Some(0.9)
+            })
+        );
+    }
+}
+
+#[test]
+fn white_balance_cold_extreme_is_active_and_preserves_mid_gray() {
+    let src = RgbaImage::from_fn(320, 180, |x, _| Rgba([x as u8, x as u8, x as u8, 255]));
+    let grade = |wb: f32| {
+        let mut data = script();
+        data["edit"]["fade_in_ms"] = json!(0);
+        data["edit"]["fade_out_ms"] = json!(0);
+        data["edit"]["color"] = json!({ "white_balance": wb });
+        let s = story(data);
+        Compositor::new(&s).compose_frame(&s, &src, 100.0)
+    };
+    assert_eq!(grade(0.5), src);
+    let cold = grade(0.0);
+    let warm = grade(1.0);
+    assert_ne!(cold, src, "white_balance=0.0 must apply the cold extreme");
+    assert_ne!(cold, warm);
+    // Rec.709 mid gray stays neutral; highlights warm and shadows cool with wb=1.0.
+    assert_eq!(warm[(128, 0)], Rgba([128, 128, 128, 255]));
+    assert!(warm[(250, 0)][0] > warm[(250, 0)][2]);
+    assert!(warm[(20, 0)][0] < warm[(20, 0)][2]);
+    assert!(cold[(250, 0)][0] < cold[(250, 0)][2]);
+    assert!(cold[(20, 0)][0] > cold[(20, 0)][2]);
+}
+
+#[test]
+fn compile_rejects_non_finite_cdl_and_out_of_range_saturation() {
+    let mut data = script();
+    data["edit"]["color"] = json!({ "cdl": { "saturation": 4.0 } });
+    assert!(compile(data, Path::new("story.json")).is_err());
+    let mut data = script();
+    data["edit"]["color"] = json!({ "cdl": { "power": [0.0, 1.0, 1.0] } });
+    assert!(compile(data, Path::new("story.json")).is_err());
+    let mut data = script();
+    data["edit"]["scenes"] = json!([{ "kind": "terminal", "duration_ms": 1000,
+        "transition_in": { "kind": "wipe_right", "duration_ms": 300, "softness": 0.5 } }]);
     assert!(compile(data, Path::new("story.json")).is_err());
 }

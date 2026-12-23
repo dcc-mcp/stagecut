@@ -31,7 +31,7 @@ pub(crate) fn is_color_grade_active(grade: &ColorGrade) -> bool {
         || grade.vignette > 1e-4
         || grade.grain > 1e-4
         || grade.halation > 1e-4
-        || grade.white_balance.is_some_and(|v| v > 1e-4)
+        || grade.white_balance.is_some_and(|v| (v - 0.5).abs() > 1e-4)
         || grade.highlight_rolloff.is_some_and(|v| v > 1e-4)
         || grade.cdl.is_some_and(|c| c != AscCdl::default())
 }
@@ -117,7 +117,7 @@ pub(crate) fn apply_color_grade(img: &mut RgbaImage, grade: &ColorGrade, frame_s
         || temp.abs() > 1e-4
         || vignette > 1e-4
         || grain > 1e-4
-        || grade.white_balance.is_some_and(|v| v > 1e-4)
+        || grade.white_balance.is_some_and(|v| (v - 0.5).abs() > 1e-4)
         || grade.highlight_rolloff.is_some_and(|v| v > 1e-4);
 
     if needs_tone_pass {
@@ -152,15 +152,17 @@ pub(crate) fn apply_color_grade(img: &mut RgbaImage, grade: &ColorGrade, frame_s
 
                     // Optional neutral-preserving white balance: warm highlights,
                     // cool shadows, with Rec.709 gray left intact at 0.5.
+                    // Weighting by (luma - 0.5) means all three channels cancel at mid gray.
                     if let Some(wb) = grade.white_balance {
                         let delta = (wb.clamp(0.0, 1.0) - 0.5) * 2.0;
                         if delta.abs() > 1e-4 {
                             let pre_luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
-                            let hi = pre_luma.powf(1.4);
-                            let sh = (1.0 - pre_luma).powf(1.4);
-                            r += delta * (0.12 * hi - 0.06 * sh);
-                            g += delta * (0.020 * hi - 0.008 * sh);
-                            b += delta * (-0.06 * hi + 0.12 * sh);
+                            let split = pre_luma - 0.5;
+                            let hi = split.max(0.0).powf(1.4);
+                            let sh = (-split).max(0.0).powf(1.4);
+                            r += delta * (0.16 * hi - 0.08 * sh);
+                            g += delta * (0.028 * hi - 0.012 * sh);
+                            b += delta * (-0.08 * hi + 0.16 * sh);
                         }
                     }
 

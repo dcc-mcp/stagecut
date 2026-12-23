@@ -225,6 +225,18 @@ pub(crate) struct CompiledScene {
     pub kind: CompiledSceneKind,
 }
 
+/// Centered equal-power audio crossfade across a multi-scene boundary.
+/// `outgoing` fades with `cos(theta)`, `incoming` with `sin(theta)` over the same
+/// window; `cos² + sin² = 1` keeps level continuous for uncorrelated sources and
+/// avoids the -6 dB dip of applying both gains sequentially to one mixed buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct AudioCrossfade {
+    pub center_ms: f64,
+    pub duration_ms: f64,
+    pub outgoing_idx: usize,
+    pub incoming_idx: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledWatermark {
     pub image: Option<image::RgbaImage>,
@@ -287,6 +299,8 @@ pub struct CompiledStory {
     pub fade_in_ms: Option<u32>,
     pub fade_out_ms: Option<u32>,
     pub clip_transitions: Vec<ClipTransition>,
+    /// Equal-power audio crossfade windows derived from `edit.clip_transitions`.
+    pub audio_crossfades: Vec<AudioCrossfade>,
     pub color: Option<ColorGrade>,
     /// Effective overlay blend mode from `edit.color.layer_blend` (defaults to `Over`).
     pub layer_blend: LayerBlendMode,
@@ -957,6 +971,22 @@ impl CompiledStory {
                 bail!("edit.clip_transitions[{i}].audio_crossfade_ms must be in 0..=3000");
             }
         }
+        // Scene boundaries are the clip cut times in the v1 clip timeline.
+        let audio_crossfades = screenplay
+            .edit
+            .clip_transitions
+            .iter()
+            .filter_map(|tr| {
+                let ms = tr.audio_crossfade_ms?;
+                let center_ms = clips.get(tr.after_clip)?.story_end_ms as f64;
+                (ms > 0).then_some(AudioCrossfade {
+                    center_ms,
+                    duration_ms: ms.min(tr.duration_ms) as f64,
+                    outgoing_idx: tr.after_clip,
+                    incoming_idx: tr.after_clip + 1,
+                })
+            })
+            .collect();
         validate_common_v2(screenplay, &root, story_duration_ms)?;
 
         let compiled_color =
@@ -1017,6 +1047,7 @@ impl CompiledStory {
             fade_in_ms: screenplay.edit.fade_in_ms,
             fade_out_ms: screenplay.edit.fade_out_ms,
             clip_transitions: screenplay.edit.clip_transitions.clone(),
+            audio_crossfades,
             color: compiled_color,
             layer_blend: screenplay
                 .edit
@@ -1663,6 +1694,23 @@ impl CompiledStory {
             fade_in_ms: screenplay.edit.fade_in_ms,
             fade_out_ms: screenplay.edit.fade_out_ms,
             clip_transitions: Vec::new(),
+            audio_crossfades: screenplay
+                .edit
+                .clip_transitions
+                .iter()
+                .filter_map(|tr| {
+                    let ms = tr.audio_crossfade_ms?;
+                    let boundary = compiled_scenes
+                        .get(tr.after_clip)
+                        .map(|sc| sc.story_end_ms)?;
+                    (ms > 0).then_some(AudioCrossfade {
+                        center_ms: boundary,
+                        duration_ms: ms.min(tr.duration_ms) as f64,
+                        outgoing_idx: tr.after_clip,
+                        incoming_idx: tr.after_clip + 1,
+                    })
+                })
+                .collect(),
             color: compiled_color,
             layer_blend: screenplay
                 .edit
@@ -2047,6 +2095,19 @@ fn compile_color_grade(grade: Option<&ColorGrade>, root: &Path) -> Result<Option
     }
     if g.highlight_rolloff.is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v)) {
         bail!("highlight_rolloff must be in 0.0..=1.0");
+    }
+    if let Some(cdl) = &g.cdl {
+        for v in cdl.slope.iter().chain(&cdl.offset).chain(&cdl.power) {
+            if !v.is_finite() || *v < 0.0 {
+                bail!("cdl slope/offset/power must be finite and non-negative");
+            }
+        }
+        if cdl.power.iter().any(|v| *v <= 0.0) {
+            bail!("cdl power must be positive");
+        }
+        if !cdl.saturation.is_finite() || !(0.0..=3.0).contains(&cdl.saturation) {
+            bail!("cdl saturation must be in 0.0..=3.0");
+        }
     }
     let mut out = g.clone();
     if let Some(raw) = g

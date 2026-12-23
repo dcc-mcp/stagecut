@@ -148,24 +148,33 @@ pub fn blend_transition_with_options(
                     let base = y * stride;
                     for x in 0..sw as i32 {
                         let out_o = x as usize * 4;
-                        let mut acc = [0u32; 3];
-                        let mut cnt = 0u32;
-                        for dx in [-blur_span, 0, blur_span] {
-                            let from_x = x + shift + dx;
-                            if from_x >= 0 && from_x < sw as i32 {
-                                let in_o = base + from_x as usize * 4;
-                                acc[0] += from_raw[in_o] as u32;
-                                acc[1] += from_raw[in_o + 1] as u32;
-                                acc[2] += from_raw[in_o + 2] as u32;
+                        if blur_span == 0 {
+                            let from_x = x + shift;
+                            let (src, in_o) = if from_x >= 0 && from_x < sw as i32 {
+                                (from_raw, base + from_x as usize * 4)
                             } else {
                                 let to_x =
                                     (from_x - dir * sw as i32).clamp(0, sw as i32 - 1) as usize;
-                                let in_o = base + to_x * 4;
-                                acc[0] += to_raw[in_o] as u32;
-                                acc[1] += to_raw[in_o + 1] as u32;
-                                acc[2] += to_raw[in_o + 2] as u32;
-                            }
-                            cnt += 1;
+                                (to_raw, base + to_x * 4)
+                            };
+                            row[out_o..out_o + 3].copy_from_slice(&src[in_o..in_o + 3]);
+                            row[out_o + 3] = 255;
+                            continue;
+                        }
+                        let mut acc = [0u32; 3];
+                        let cnt = 3u32;
+                        for dx in [-blur_span, 0, blur_span] {
+                            let from_x = x + shift + dx;
+                            let (src, in_o) = if from_x >= 0 && from_x < sw as i32 {
+                                (from_raw, base + from_x as usize * 4)
+                            } else {
+                                let to_x =
+                                    (from_x - dir * sw as i32).clamp(0, sw as i32 - 1) as usize;
+                                (to_raw, base + to_x * 4)
+                            };
+                            acc[0] += src[in_o] as u32;
+                            acc[1] += src[in_o + 1] as u32;
+                            acc[2] += src[in_o + 2] as u32;
                         }
                         row[out_o] = (acc[0] / cnt) as u8;
                         row[out_o + 1] = (acc[1] / cnt) as u8;
@@ -186,24 +195,41 @@ pub fn blend_transition_with_options(
             dst.par_chunks_exact_mut(stride)
                 .enumerate()
                 .for_each(|(y, row)| {
-                    let mut acc = [0u32; 3];
-                    let mut cnt = 0u32;
-                    for dy in [-blur_span, 0, blur_span] {
-                        let from_y = y as i32 + shift + dy;
-                        let off = if from_y >= 0 && from_y < sh as i32 {
-                            from_y as usize * stride
-                        } else {
-                            (from_y - dir * sh as i32).clamp(0, sh as i32 - 1) as usize * stride
-                        };
-                        for x in 0..sw {
-                            let o = off + x * 4;
-                            acc[0] += from_raw[o] as u32;
-                            acc[1] += from_raw[o + 1] as u32;
-                            acc[2] += from_raw[o + 2] as u32;
-                        }
-                        cnt += 1;
-                    }
                     for x in 0..sw {
+                        if blur_span == 0 {
+                            let from_y = y as i32 + shift;
+                            let (src, off) = if from_y >= 0 && from_y < sh as i32 {
+                                (from_raw, from_y as usize * stride)
+                            } else {
+                                (
+                                    to_raw,
+                                    (from_y - dir * sh as i32).clamp(0, sh as i32 - 1) as usize
+                                        * stride,
+                                )
+                            };
+                            let o = off + x * 4;
+                            row[x * 4..x * 4 + 3].copy_from_slice(&src[o..o + 3]);
+                            row[x * 4 + 3] = 255;
+                            continue;
+                        }
+                        let mut acc = [0u32; 3];
+                        let cnt = 3u32;
+                        for dy in [-blur_span, 0, blur_span] {
+                            let from_y = y as i32 + shift + dy;
+                            let (src, off) = if from_y >= 0 && from_y < sh as i32 {
+                                (from_raw, from_y as usize * stride)
+                            } else {
+                                (
+                                    to_raw,
+                                    (from_y - dir * sh as i32).clamp(0, sh as i32 - 1) as usize
+                                        * stride,
+                                )
+                            };
+                            let o = off + x * 4;
+                            acc[0] += src[o] as u32;
+                            acc[1] += src[o + 1] as u32;
+                            acc[2] += src[o + 2] as u32;
+                        }
                         let o = x * 4;
                         row[o] = (acc[0] / cnt) as u8;
                         row[o + 1] = (acc[1] / cnt) as u8;

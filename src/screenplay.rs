@@ -1415,12 +1415,12 @@ pub struct ColorGrade {
     pub halation: f32,
     /// Optional white-balance correction in `0.0..=1.0`. Neutral gray (0.5) leaves UI colors intact;
     /// values above 0.5 warm the highlights and cool the shadows.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0, max = 1.0))]
     pub white_balance: Option<f32>,
     /// Optional filmic highlight roll-off in `0.0..=1.0` applied after exposure.
     /// Zero is off; positive values compress highlights smoothly toward white without clipping.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0, max = 1.0))]
     pub highlight_rolloff: Option<f32>,
     /// Optional linear-light sRGB blend mode for graphic overlays.
