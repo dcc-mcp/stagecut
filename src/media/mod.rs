@@ -1507,13 +1507,29 @@ pub fn render_with_encoder(
             let src_start = start + window.start_ms() as i64;
             let src_end = end.min(src_start + (window.len as f64 * 1000.0
                 / AUDIO_SAMPLE_RATE as f64).ceil() as i64);
-            Some(extract_filtered_audio_f32(
+            let (pcm, ch) = extract_filtered_audio_f32(
                 &story.source_path,
                 track,
                 src_start,
                 src_end,
                 window.len,
-            )?)
+            )?;
+            if story.audio_crossfades.is_empty() {
+                Some((pcm, ch))
+            } else {
+                let ch = ch.max(1) as usize;
+                let frames = (window.len as usize).min(pcm.len() / ch);
+                let (mut mixed, len) = pcm_buffer(window.len, 2)?;
+                mixed.resize(len, 0.0);
+                for f in 0..frames {
+                    let l = pcm[f * ch];
+                    let r = if ch >= 2 { pcm[f * ch + 1] } else { l };
+                    mixed[f * 2] = l;
+                    mixed[f * 2 + 1] = r;
+                }
+                mix_audio_crossfades(story, window, &mut mixed, &mut Vec::new());
+                Some((mixed, 2))
+            }
         } else {
             None
         };
@@ -2344,9 +2360,10 @@ fn mix_overlapping_pcm(
     inc: &[f32],
 ) {
     let frames = (out.len() / 2).min(inc.len() / 2);
+    let skip = (window_start - start_sample).max(0) as usize;
     let local = (start_sample - window_start).max(0) as usize;
-    for f in 0..frames {
-        let dst = local + f;
+    for f in skip..frames {
+        let dst = local + (f - skip);
         if dst * 2 + 1 >= mixed.len() {
             break;
         }
@@ -2511,6 +2528,24 @@ mod crossfade_tests {
         assert_eq!(mixed[2], 0.0);
         assert!((mixed[4] - 0.5).abs() < 1e-5);
         assert_eq!(mixed[14], 0.0);
+    }
+
+    #[test]
+    fn overlapping_crossfade_mid_window_keeps_gain_phase() {
+        let mut mixed = vec![0.0_f32; 4 * 2];
+        let out = vec![1.0_f32; 4 * 2];
+        let inc = vec![1.0_f32; 4 * 2];
+        // Window begins 2 frames into the 4-frame crossfade: only f=2,3 are rendered.
+        mix_overlapping_pcm(&mut mixed, 10, 12, &out, &inc);
+        for f in 2..4 {
+            let theta = (f as f32 / 4.0) * std::f32::consts::FRAC_PI_2;
+            let expected = theta.cos() + theta.sin();
+            assert!(
+                (mixed[(f - 2) * 2] - expected).abs() < 1e-5,
+                "f={f}: got {}, expected {expected}",
+                mixed[(f - 2) * 2]
+            );
+        }
     }
 }
 

@@ -251,38 +251,57 @@ pub struct AudioCrossfade {
 }
 
 impl AudioCrossfade {
-    /// Decode the overlapping outgoing tail and incoming head as 48 kHz PCM,
-    /// length `duration_ms`, scaled by each clip's audio gain.
+    /// Decode the overlapping outgoing tail and incoming head as stereo 48 kHz PCM,
+    /// length `duration_ms`, scaled by each clip's audio gain. Mono sources are
+    /// duplicated to both channels; a negative start time is padded with silence
+    /// so the boundary stays aligned.
     pub fn overlapping_pcm(&self, sample_per_ms: f64) -> Option<(Vec<f32>, Vec<f32>)> {
         let len = (self.duration_ms * sample_per_ms).round().max(1.0) as i64;
         let half_ms = (self.duration_ms * 0.5).round() as i64;
-        let mut out = crate::media::audio::extract_filtered_audio_f32(
+        let decode = |path: &Path, track: usize, center: i64, gain: f32| -> Option<Vec<f32>> {
+            let start = center - half_ms;
+            let pad = (-start).max(0);
+            let (pcm, ch) = crate::media::audio::extract_filtered_audio_f32(
+                path,
+                track,
+                (start + pad).max(0),
+                center + half_ms,
+                len,
+            )
+            .ok()?;
+            let ch = ch.max(1) as usize;
+            let frames = (len as usize).min(pcm.len() / ch);
+            let pad_samples = (pad as f64 * sample_per_ms).round().max(0.0) as usize;
+            let mut stereo = vec![0.0_f32; (len as usize) * 2];
+            for f in 0..frames {
+                let dst = pad_samples + f;
+                if dst >= len as usize {
+                    break;
+                }
+                let l = pcm[f * ch] * gain;
+                let r = if ch >= 2 {
+                    pcm[f * ch + 1] * gain
+                } else {
+                    l
+                };
+                stereo[dst * 2] = l;
+                stereo[dst * 2 + 1] = r;
+            }
+            Some(stereo)
+        };
+        let out = decode(
             &self.outgoing_path,
             self.outgoing_audio_track,
-            (self.outgoing_source_center_ms - half_ms).max(0),
-            self.outgoing_source_center_ms + half_ms,
-            len,
-        )
-        .ok()?;
-        let mut inc = crate::media::audio::extract_filtered_audio_f32(
+            self.outgoing_source_center_ms,
+            self.outgoing_gain,
+        )?;
+        let inc = decode(
             &self.incoming_path,
             self.incoming_audio_track,
-            (self.incoming_source_center_ms - half_ms).max(0),
-            self.incoming_source_center_ms + half_ms,
-            len,
-        )
-        .ok()?;
-        for s in &mut out.0 {
-            *s *= self.outgoing_gain;
-        }
-        for s in &mut inc.0 {
-            *s *= self.incoming_gain;
-        }
-        let need = (len * 2) as usize;
-        if out.0.len() < need || inc.0.len() < need {
-            return None;
-        }
-        Some((out.0[..need].to_vec(), inc.0[..need].to_vec()))
+            self.incoming_source_center_ms,
+            self.incoming_gain,
+        )?;
+        Some((out, inc))
     }
 }
 
