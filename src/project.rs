@@ -90,6 +90,12 @@ pub enum EditCommand {
         #[serde(default)]
         halation: Option<f32>,
         #[serde(default)]
+        white_balance: Option<f32>,
+        #[serde(default)]
+        highlight_rolloff: Option<f32>,
+        #[serde(default)]
+        layer_blend: Option<crate::screenplay::LayerBlendMode>,
+        #[serde(default)]
         cdl: Option<AscCdl>,
     },
     SetStylize {
@@ -518,6 +524,9 @@ pub fn apply_commands(
                 vignette,
                 grain,
                 halation,
+                white_balance,
+                highlight_rolloff,
+                layer_blend,
                 cdl,
             } => {
                 let eff = find_effect_mut(timeline, effect_id)
@@ -552,6 +561,17 @@ pub fn apply_commands(
                     vignette: sc.get("vignette").and_then(Value::as_f64).map(|v| v as f32),
                     grain: sc.get("grain").and_then(Value::as_f64).map(|v| v as f32),
                     halation: sc.get("halation").and_then(Value::as_f64).map(|v| v as f32),
+                    white_balance: sc
+                        .get("white_balance")
+                        .and_then(Value::as_f64)
+                        .map(|v| v as f32),
+                    highlight_rolloff: sc
+                        .get("highlight_rolloff")
+                        .and_then(Value::as_f64)
+                        .map(|v| v as f32),
+                    layer_blend: sc
+                        .get("layer_blend")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok()),
                     cdl: sc
                         .get("cdl")
                         .and_then(|v| serde_json::from_value(v.clone()).ok()),
@@ -587,6 +607,15 @@ pub fn apply_commands(
                 }
                 if let Some(v) = halation {
                     sc.insert("halation".to_string(), json!(v.clamp(0.0, 1.0)));
+                }
+                if let Some(v) = white_balance {
+                    sc.insert("white_balance".to_string(), json!(v.clamp(0.0, 1.0)));
+                }
+                if let Some(v) = highlight_rolloff {
+                    sc.insert("highlight_rolloff".to_string(), json!(v.clamp(0.0, 1.0)));
+                }
+                if let Some(v) = layer_blend {
+                    sc.insert("layer_blend".to_string(), serde_json::to_value(v)?);
                 }
                 if let Some(c) = cdl {
                     sc.insert("cdl".to_string(), serde_json::to_value(c)?);
@@ -803,6 +832,8 @@ pub fn apply_commands(
                             TransitionSpec {
                                 kind,
                                 duration_ms: dur,
+                                softness: None,
+                                motion_blur: None,
                             },
                             fps,
                         )));
@@ -1213,7 +1244,7 @@ pub fn effect_manifest_registry() -> EffectRegistryReport {
                 protocol: "cube_lut_tetrahedral",
                 cost_tier: "realtime_cpu",
                 when_to_use: "Camera vlogs, mobile/WeChat/WeCom sharing brightness calibration, or stylized film palettes. Leave off for desktop software demos where exact UI colors matter.",
-                visual_effect: "Applies OCIO-compatible 6-tetrahedra `.cube` 3D LUT interpolation plus optional exposure, contrast, temperature, halation, vignette, and organic 35mm grain.",
+                visual_effect: "Applies OCIO-compatible 6-tetrahedra `.cube` 3D LUT interpolation plus optional linear-light ASC CDL, exposure, white balance, highlight rolloff, contrast, temperature, halation, vignette, organic 35mm grain, and opt-in linear-light overlay blending.",
                 parameters: vec![
                     ParamDescriptor {
                         key: "preset",
@@ -1263,6 +1294,42 @@ pub fn effect_manifest_registry() -> EffectRegistryReport {
                         range: Some([0.0, 1.0]),
                         choices: None,
                         description: "Warm Kodak 5219-style red-orange highlight bloom.",
+                    },
+                    ParamDescriptor {
+                        key: "white_balance",
+                        param_type: "float",
+                        widget: "slider",
+                        default: json!(0.5),
+                        range: Some([0.0, 1.0]),
+                        choices: None,
+                        description: "Neutral-preserving white balance; 0.5 leaves UI colors exact.",
+                    },
+                    ParamDescriptor {
+                        key: "highlight_rolloff",
+                        param_type: "float",
+                        widget: "slider",
+                        default: json!(0.0),
+                        range: Some([0.0, 1.0]),
+                        choices: None,
+                        description: "Filmic highlight shoulder compression after exposure.",
+                    },
+                    ParamDescriptor {
+                        key: "layer_blend",
+                        param_type: "enum",
+                        widget: "select",
+                        default: json!("over"),
+                        range: None,
+                        choices: Some(vec!["over", "linear_screen", "linear_multiply"]),
+                        description: "Opt-in linear-light blend mode for graphic overlays.",
+                    },
+                    ParamDescriptor {
+                        key: "cdl",
+                        param_type: "object",
+                        widget: "json",
+                        default: Value::Null,
+                        range: None,
+                        choices: None,
+                        description: "Optional ASC CDL (slope, offset, power, saturation) applied in linear light before the 3D LUT.",
                     },
                 ],
             },
@@ -1325,7 +1392,7 @@ pub fn effect_manifest_registry() -> EffectRegistryReport {
                 protocol: "native_rust_rayon",
                 cost_tier: "realtime_cpu",
                 when_to_use: "Between multi-scene cuts or single-source `clip_transitions` to match energy (dissolves for natural vlogs, diagonal slash / RGB glitch for stylized beat drops).",
-                visual_effect: "Blends outgoing and incoming frames using smooth curves, optical film burns, chromatic glitch slices, or glowing angular wipes.",
+                visual_effect: "Blends outgoing and incoming frames using smooth curves, configurable soft wipe edges, directional motion blur, optional equal-power audio crossfades, optical film burns, chromatic glitch slices, or glowing angular wipes.",
                 parameters: vec![
                     ParamDescriptor {
                         key: "kind",
@@ -1356,6 +1423,33 @@ pub fn effect_manifest_registry() -> EffectRegistryReport {
                         range: Some([50.0, 3000.0]),
                         choices: None,
                         description: "Transition duration in milliseconds.",
+                    },
+                    ParamDescriptor {
+                        key: "softness",
+                        param_type: "float",
+                        widget: "slider",
+                        default: json!(0.012),
+                        range: Some([0.0, 0.25]),
+                        choices: None,
+                        description: "Soft edge width for wipe/reveal transitions as a fraction of the canvas.",
+                    },
+                    ParamDescriptor {
+                        key: "motion_blur",
+                        param_type: "float",
+                        widget: "slider",
+                        default: json!(0.0),
+                        range: Some([0.0, 1.0]),
+                        choices: None,
+                        description: "Directional motion blur strength for slides and whip pans.",
+                    },
+                    ParamDescriptor {
+                        key: "audio_crossfade_ms",
+                        param_type: "int",
+                        widget: "slider",
+                        default: json!(0),
+                        range: Some([0.0, 3000.0]),
+                        choices: None,
+                        description: "Equal-power audio crossfade duration centered on clip transitions.",
                     },
                 ],
             },
@@ -1598,6 +1692,9 @@ mod tests {
                     vignette: Some(0.06),
                     grain: Some(0.04),
                     halation: Some(0.10),
+                    white_balance: None,
+                    highlight_rolloff: None,
+                    layer_blend: None,
                     cdl: None,
                 },
                 EditCommand::UpsertCaption {

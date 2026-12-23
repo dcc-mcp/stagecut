@@ -94,7 +94,7 @@ impl Compositor {
     ) -> Result<RgbaImage> {
         let (mut out, view, src_work) = self.compose_base(story, source_frame, story_ms, cache);
         story.luts.apply(&mut out, story_ms);
-        graphics.draw(&mut out, story_ms)?;
+        graphics.draw(&mut out, story_ms, story.layer_blend)?;
         Ok(self.compose_annotations(out, view, Some(&src_work), story, story_ms))
     }
 
@@ -123,7 +123,7 @@ impl Compositor {
             &self.cursor_track, story_ms, story.reduced_motion) {
             lens.apply(&mut out, story.accent_rgb);
         }
-        graphics.draw(&mut out, story_ms)?;
+        graphics.draw(&mut out, story_ms, story.layer_blend)?;
         Ok(self.compose_annotations(out, view, inset.as_ref(), story, story_ms))
     }
 

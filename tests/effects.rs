@@ -573,3 +573,142 @@ fn dense_horizontal_drag_tracks_continuously_without_stop_start_stutter() {
         "expected smooth velocity without stop-start stalls, max={max_d} min={min_d} deltas={deltas:?}"
     );
 }
+#[test]
+fn neutral_color_grade_preserves_ui_pixels_exactly() {
+    let src = stripes();
+    let mut data = script();
+    data["edit"]["color"] = json!({
+        "preset": "none",
+        "white_balance": 0.5,
+        "highlight_rolloff": 0.0,
+        "layer_blend": "over"
+    });
+    let s = story(data);
+    let c = Compositor::new(&s);
+    assert_eq!(c.compose_frame(&s, &src, 100.0), src);
+}
+#[test]
+fn white_balance_and_highlight_rolloff_are_bounded_and_monotonic() {
+    let src = RgbaImage::from_fn(320, 180, |x, _| Rgba([x as u8, x as u8, x as u8, 255]));
+    let grade = |wb: f32, roll: f32| {
+        let mut data = script();
+        data["edit"]["fade_in_ms"] = json!(0);
+        data["edit"]["fade_out_ms"] = json!(0);
+        data["edit"]["color"] = json!({ "white_balance": wb, "highlight_rolloff": roll });
+        let s = story(data);
+        let c = Compositor::new(&s);
+        c.compose_frame(&s, &src, 100.0)
+    };
+    let neutral = grade(0.5, 0.0);
+    assert_eq!(neutral, src);
+    let warm = grade(0.85, 0.0);
+    let rolled = grade(0.5, 1.0);
+    assert_ne!(warm, src);
+    assert_ne!(rolled, src);
+    assert_eq!(rolled[(0, 0)], src[(0, 0)]);
+    // Confirm rolloff compresses an above-knee highlight relative to an unrolled frame.
+    let bright = RgbaImage::from_fn(320, 180, |_, _| Rgba([235, 235, 235, 255]));
+    let rolled_bright = {
+        let mut data = script();
+        data["edit"]["color"] = json!({ "highlight_rolloff": 1.0 });
+        let s = story(data);
+        Compositor::new(&s).compose_frame(&s, &bright, 100.0)
+    };
+    assert!(rolled_bright[(10, 10)][0] < bright[(10, 10)][0]);
+    let cool = grade(0.15, 0.0);
+    assert_ne!(warm, cool);
+    // Warm balance raises red relative to blue at highlights vs. cool balance.
+    let warm_rb = warm[(300, 0)][0] as i32 - warm[(300, 0)][2] as i32;
+    let cool_rb = cool[(300, 0)][0] as i32 - cool[(300, 0)][2] as i32;
+    assert!(cool_rb > warm_rb, "cool R-B={cool_rb}, warm R-B={warm_rb}");
+}
+
+#[test]
+fn linear_light_overlay_blend_modes_are_distinct_and_seal_alpha() {
+    use stagecut::graphics::Graphics;
+    use stagecut::graphics::GraphicLayer;
+
+    let dir = tempdir().unwrap();
+    let overlay_path = dir.path().join("matte.png");
+    RgbaImage::from_pixel(40, 40, Rgba([180, 180, 180, 255]))
+        .save(&overlay_path)
+        .unwrap();
+    let overlay_rel = overlay_path.to_string_lossy().replace('\\', "/");
+    let mut data = script();
+    let graphic: stagecut::screenplay::Graphic = serde_json::from_value(json!({
+        "start_ms": 0, "end_ms": 1000,
+        "rect": {"x": 40, "y": 40, "width": 40, "height": 40},
+        "source": {"kind": "image", "path": overlay_rel}
+    })).unwrap();
+    data["edit"]["graphics"] = json!([graphic]);
+    let layer = GraphicLayer::compile(&graphic, Path::new("."), 320, 180, 1000.0).unwrap();
+    let src = RgbaImage::from_pixel(320, 180, Rgba([100, 100, 100, 255]));
+
+    for (mode, expected_relation) in [("over", None), ("linear_screen", Some(true)), ("linear_multiply", Some(false))] {
+        data["edit"]["color"] = json!({ "layer_blend": mode });
+        let s = story(data.clone());
+        let layers = [layer.clone()];
+        let mut g = Graphics::new(&layers);
+        let mut out = src.clone();
+        g.draw(&mut out, 100.0, s.layer_blend).unwrap();
+        let px = out[(50, 50)];
+        assert_eq!(px[3], 255);
+        match expected_relation {
+            None => assert_eq!(px, Rgba([180, 180, 180, 255])),
+            Some(true) => assert!(px[0] > 180, "linear screen should brighten: {px:?}"),
+            Some(false) => assert!(px[0] < 100, "linear multiply should darken: {px:?}"),
+        }
+    }
+}
+
+#[test]
+fn transition_softness_and_motion_blur_change_midpoints_but_keep_endpoints() {
+    use stagecut::transitions::{
+        blend_transition, blend_transition_with_options, TransitionOptions,
+    };
+    use stagecut::screenplay::TransitionKind;
+    let a = RgbaImage::from_pixel(101, 51, Rgba([0, 0, 0, 255]));
+    let b = RgbaImage::from_pixel(101, 51, Rgba([255, 255, 255, 255]));
+    for kind in [TransitionKind::WipeRight, TransitionKind::SlideLeft] {
+        assert_eq!(
+            blend_transition_with_options(&a, &b, kind, 0.0, TransitionOptions {
+                softness: Some(0.1), motion_blur: Some(0.8)
+            }),
+            a
+        );
+        assert_eq!(
+            blend_transition_with_options(&a, &b, kind, 1.0, TransitionOptions {
+                softness: Some(0.1), motion_blur: Some(0.8)
+            }),
+            b
+        );
+    }
+    let default_wipe = blend_transition(&a, &b, TransitionKind::WipeRight, 0.5);
+    let soft_wipe = blend_transition_with_options(&a, &b, TransitionKind::WipeRight, 0.5,
+        TransitionOptions { softness: Some(0.12), motion_blur: None });
+    assert_ne!(default_wipe, soft_wipe);
+    // Wider feather produces more intermediate gray values at the seam.
+    let partial = |img: &RgbaImage| img.pixels().filter(|p| p[0] > 8 && p[0] < 247).count();
+    assert!(partial(&soft_wipe) > partial(&default_wipe));
+    let sharp_slide = blend_transition(&a, &b, TransitionKind::SlideLeft, 0.5);
+    let blurred_slide = blend_transition_with_options(&a, &b, TransitionKind::SlideLeft, 0.5,
+        TransitionOptions { softness: None, motion_blur: Some(0.9) });
+    assert_ne!(sharp_slide, blurred_slide);
+    assert!(partial(&blurred_slide) > partial(&sharp_slide));
+}
+#[test]
+fn transition_validation_rejects_out_of_range_polish_params() {
+    let mut data = script();
+    data["edit"]["clip_transitions"] = json!([{
+        "after_clip": 0, "kind": "wipe_right", "duration_ms": 300, "softness": 0.5
+    }]);
+    assert!(compile(data, Path::new("story.json")).is_err());
+    let mut data = script();
+    data["edit"]["clip_transitions"] = json!([{
+        "after_clip": 0, "kind": "wipe_right", "duration_ms": 300, "audio_crossfade_ms": 5000
+    }]);
+    assert!(compile(data, Path::new("story.json")).is_err());
+    let mut data = script();
+    data["edit"]["color"] = json!({ "white_balance": 2.0 });
+    assert!(compile(data, Path::new("story.json")).is_err());
+}

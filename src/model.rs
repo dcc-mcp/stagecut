@@ -15,6 +15,7 @@ use crate::screenplay::{
     parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, CaptionPosition,
     CaptionStyle, CaptionTheme, CardSpec, Chapter, ChapterBarPosition, ClipTransition, ColorGrade,
     CompareMode, CompareSide, Cover, CursorStyle, DiagramSpec, Event, FitMode, Inset, KenBurnsSpec,
+    LayerBlendMode,
     Magnifier, Overlay, Platform, Point, Rect, Redaction, RedactionStyle, RenderPreset,
     Scene, Screenplay, ShortcutStyle, SoundConfig, SpeedRamp, Spotlight, TimedCard, TransitionSpec,
     TypingDisplay, VibeMotion, Watermark, WatermarkPosition, MAX_ZOOM,
@@ -287,6 +288,8 @@ pub struct CompiledStory {
     pub fade_out_ms: Option<u32>,
     pub clip_transitions: Vec<ClipTransition>,
     pub color: Option<ColorGrade>,
+    /// Effective overlay blend mode from `edit.color.layer_blend` (defaults to `Over`).
+    pub layer_blend: LayerBlendMode,
     pub stylize: Option<StylizeConfig>,
     pub cards: Vec<TimedCard>,
     pub sound: Option<SoundConfig>,
@@ -944,6 +947,15 @@ impl CompiledStory {
             if tr.duration_ms < 50 || tr.duration_ms > 3000 {
                 bail!("edit.clip_transitions[{i}].duration_ms must be in 50..=3000");
             }
+            if tr.softness.is_some_and(|s| !s.is_finite() || !(0.0..=0.25).contains(&s)) {
+                bail!("edit.clip_transitions[{i}].softness must be in 0.0..=0.25");
+            }
+            if tr.motion_blur.is_some_and(|s| !s.is_finite() || !(0.0..=1.0).contains(&s)) {
+                bail!("edit.clip_transitions[{i}].motion_blur must be in 0.0..=1.0");
+            }
+            if tr.audio_crossfade_ms.is_some_and(|ms| ms > 3000) {
+                bail!("edit.clip_transitions[{i}].audio_crossfade_ms must be in 0..=3000");
+            }
         }
         validate_common_v2(screenplay, &root, story_duration_ms)?;
 
@@ -1006,6 +1018,12 @@ impl CompiledStory {
             fade_out_ms: screenplay.edit.fade_out_ms,
             clip_transitions: screenplay.edit.clip_transitions.clone(),
             color: compiled_color,
+            layer_blend: screenplay
+                .edit
+                .color
+                .as_ref()
+                .and_then(|g| g.layer_blend)
+                .unwrap_or_default(),
             stylize: screenplay.edit.stylize,
             cards: screenplay.edit.cards.clone(),
             sound: screenplay.edit.sound.clone(),
@@ -1431,6 +1449,12 @@ impl CompiledStory {
                 if !(50..=3000).contains(&tr.duration_ms) {
                     bail!("edit.scenes[{i}].transition_in.duration_ms must be in 50..=3000");
                 }
+                if tr.softness.is_some_and(|s| !s.is_finite() || !(0.0..=0.25).contains(&s)) {
+                    bail!("edit.scenes[{i}].transition_in.softness must be in 0.0..=0.25");
+                }
+                if tr.motion_blur.is_some_and(|s| !s.is_finite() || !(0.0..=1.0).contains(&s)) {
+                    bail!("edit.scenes[{i}].transition_in.motion_blur must be in 0.0..=1.0");
+                }
             }
             if let CompiledSceneKind::Clip { audio_gain, .. } = &kind {
                 if !(0.0..=2.0).contains(audio_gain) {
@@ -1640,6 +1664,12 @@ impl CompiledStory {
             fade_out_ms: screenplay.edit.fade_out_ms,
             clip_transitions: Vec::new(),
             color: compiled_color,
+            layer_blend: screenplay
+                .edit
+                .color
+                .as_ref()
+                .and_then(|g| g.layer_blend)
+                .unwrap_or_default(),
             stylize: screenplay.edit.stylize,
             cards: screenplay.edit.cards.clone(),
             sound: screenplay.edit.sound.clone(),
@@ -2011,6 +2041,12 @@ fn compile_color_grade(grade: Option<&ColorGrade>, root: &Path) -> Result<Option
     }
     if !g.halation.is_finite() || !(0.0..=1.0).contains(&g.halation) {
         bail!("halation must be in 0.0..=1.0");
+    }
+    if g.white_balance.is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v)) {
+        bail!("white_balance must be in 0.0..=1.0");
+    }
+    if g.highlight_rolloff.is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v)) {
+        bail!("highlight_rolloff must be in 0.0..=1.0");
     }
     let mut out = g.clone();
     if let Some(raw) = g

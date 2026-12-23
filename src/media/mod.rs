@@ -43,7 +43,7 @@ use crate::media::audio::{
 };
 use crate::model::{CompiledCompareSide, CompiledScene, CompiledSceneKind, CompiledStory};
 use crate::screenplay::{Cover, DesktopPreset, FitMode, KenBurnsSpec, SpeedRamp};
-use crate::transitions::{blend_transition, compose_compare, reframe_to_canvas};
+use crate::transitions::{blend_transition_with_options, compose_compare, reframe_to_canvas};
 
 pub const MAX_RENDER_BYTES: u64 = 100 * 1024 * 1024;
 
@@ -2251,7 +2251,16 @@ fn render_multi_scene_frame(
                     ctx.outgoing = Some((idx, frame));
                 }
                 if let Some((_, frame)) = &ctx.outgoing {
-                    canvas = blend_transition(frame, &canvas, tr.kind, local_ms / tr_dur);
+                    canvas = blend_transition_with_options(
+                        frame,
+                        &canvas,
+                        tr.kind,
+                        local_ms / tr_dur,
+                        crate::transitions::TransitionOptions {
+                            softness: tr.softness,
+                            motion_blur: tr.motion_blur,
+                        },
+                    );
                 }
             } else {
                 ctx.outgoing = None;
@@ -2278,6 +2287,10 @@ fn apply_clip_transition_if_active(
             let end = cut_ms + dur * 0.5;
             if story_ms >= start && story_ms < end {
                 let t = ((story_ms - start) / dur).clamp(0.0, 1.0);
+                let opts = crate::transitions::TransitionOptions {
+                    softness: tr.softness,
+                    motion_blur: tr.motion_blur,
+                };
                 if story_ms < cut_ms {
                     // Blend current outgoing clip toward incoming clip head
                     let next_clip = &story.clips[tr.after_clip + 1];
@@ -2290,7 +2303,13 @@ fn apply_clip_transition_if_active(
                         graphics,
                         None,
                     )?;
-                    return Ok(blend_transition(&current_frame, &in_frame, tr.kind, t));
+                    return Ok(blend_transition_with_options(
+                        &current_frame,
+                        &in_frame,
+                        tr.kind,
+                        t,
+                        opts,
+                    ));
                 } else {
                     let out_src = (prev_clip.source_end_ms - 1).max(prev_clip.source_start_ms) as f64;
                     let out_raw = tail_reader.frame_at(out_src)?;
@@ -2301,7 +2320,13 @@ fn apply_clip_transition_if_active(
                         graphics,
                         None,
                     )?;
-                    return Ok(blend_transition(&out_frame, &current_frame, tr.kind, t));
+                    return Ok(blend_transition_with_options(
+                        &out_frame,
+                        &current_frame,
+                        tr.kind,
+                        t,
+                        opts,
+                    ));
                 }
             }
         }
@@ -2373,10 +2398,86 @@ fn extract_scene_audio(story: &CompiledStory, window: AudioWindow) -> Result<Opt
         }
     }
 
+    // Opt-in equal-power audio crossfade centered on each scene boundary whose
+    // incoming transition declares `audio_crossfade_ms`. Adjacent scene audio is
+    // already linearly summed above, so fade the outgoing tail and incoming head
+    // to preserve constant total power instead of a level bump or hard cut.
+    for (idx, pair) in story.compiled_scenes.windows(2).enumerate() {
+        let (prev, next) = (&pair[0], &pair[1]);
+        let Some(tr) = next.transition_in else {
+            continue;
+        };
+        let Some(xfade_ms) = story.clip_transitions.iter().find(|c| c.after_clip == idx)
+            .and_then(|c| c.audio_crossfade_ms).filter(|ms| *ms > 0) else {
+            continue;
+        };
+        let fade = (xfade_ms.min(tr.duration_ms) as f64) * sample_per_ms;
+        if fade < 1.0 {
+            continue;
+        }
+        let center = (next.story_start_ms as f64 * sample_per_ms).round();
+        let start = (center - fade * 0.5).max(0.0) as i64;
+        let end = (center + fade * 0.5).min(window.end() as f64) as i64;
+        let local_start = start.max(window.start);
+        if local_start >= end {
+            continue;
+        }
+        let mut has_audio = false;
+        for sc in [prev, next] {
+            if matches!(
+                &sc.kind,
+                CompiledSceneKind::Clip { audio_streams, .. } if *audio_streams > 0
+            ) {
+                has_audio = true;
+                break;
+            }
+        }
+        if !has_audio {
+            continue;
+        }
+        has_any = true;
+        for sample in local_start..end {
+            let p = ((sample as f64 - start as f64) / fade).clamp(0.0, 1.0);
+            let (out_gain, in_gain) = equal_power_audio_crossfade_gains(p);
+            let is_out = (sample as f64) < center;
+            let gain = if is_out { out_gain } else { in_gain };
+            let local = window.local(sample).max(0) as usize;
+            if local * 2 + 1 < mixed.len() {
+                mixed[local * 2] *= gain;
+                mixed[local * 2 + 1] *= gain;
+            }
+        }
+    }
+
     if has_any {
         Ok(Some((mixed, 2)))
     } else {
         Ok(None)
+    }
+}
+
+fn equal_power_audio_crossfade_gains(progress: f64) -> (f32, f32) {
+    let p = progress.clamp(0.0, 1.0) as f32;
+    let theta = p * std::f32::consts::FRAC_PI_2;
+    (theta.cos().powi(2), theta.sin().powi(2))
+}
+
+#[cfg(test)]
+mod crossfade_tests {
+    use super::equal_power_audio_crossfade_gains;
+
+    #[test]
+    fn equal_power_crossfade_is_monotonic_and_constant_power() {
+        let (mut out, mut inc) = equal_power_audio_crossfade_gains(0.0);
+        assert_eq!((out, inc), (1.0, 0.0));
+        for step in 1..=10 {
+            let (o, i) = equal_power_audio_crossfade_gains(step as f64 / 10.0);
+            assert!(o <= out && i >= inc);
+            assert!((o + i - 1.0).abs() < 1e-5);
+            out = o;
+            inc = i;
+        }
+        assert!(out < 1e-4 && (inc - 1.0).abs() < 1e-4);
     }
 }
 

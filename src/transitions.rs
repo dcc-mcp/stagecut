@@ -31,12 +31,31 @@ pub(crate) fn apply_fade(img: &mut RgbaImage, alpha: f64) {
         });
 }
 
+/// Optional per-transition polish applied by the renderer. Both fields are opt-in
+/// with defaults that preserve the existing look.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TransitionOptions {
+    pub softness: Option<f32>,
+    pub motion_blur: Option<f32>,
+}
+
 /// Blend between two identically-sized output frames using `kind` at normalized `t` in `[0, 1]`.
-pub(crate) fn blend_transition(
+pub fn blend_transition(
     from: &RgbaImage,
     to: &RgbaImage,
     kind: TransitionKind,
     t: f64,
+) -> RgbaImage {
+    blend_transition_with_options(from, to, kind, t, TransitionOptions::default())
+}
+
+/// Blend with optional soft-edge width and motion-blur strength.
+pub fn blend_transition_with_options(
+    from: &RgbaImage,
+    to: &RgbaImage,
+    kind: TransitionKind,
+    t: f64,
+    opts: TransitionOptions,
 ) -> RgbaImage {
     let t = t.clamp(0.0, 1.0);
     if t <= 0.0 {
@@ -121,21 +140,37 @@ pub(crate) fn blend_transition(
                 -1_i32
             };
             let shift = (e * w as f64).round() as i32 * dir;
+            let blur = opts.motion_blur.unwrap_or(0.0).clamp(0.0, 1.0) as f64;
+            let blur_span = (blur * (1.0 - (2.0 * t - 1.0).abs()) * 0.03 * w as f64).round() as i32;
             dst.par_chunks_exact_mut(stride)
                 .enumerate()
                 .for_each(|(y, row)| {
                     let base = y * stride;
                     for x in 0..sw as i32 {
                         let out_o = x as usize * 4;
-                        let from_x = x + shift;
-                        if from_x >= 0 && from_x < sw as i32 {
-                            let in_o = base + from_x as usize * 4;
-                            row[out_o..out_o + 4].copy_from_slice(&from_raw[in_o..in_o + 4]);
-                        } else {
-                            let to_x = (from_x - dir * sw as i32).clamp(0, sw as i32 - 1) as usize;
-                            let in_o = base + to_x * 4;
-                            row[out_o..out_o + 4].copy_from_slice(&to_raw[in_o..in_o + 4]);
+                        let mut acc = [0u32; 3];
+                        let mut cnt = 0u32;
+                        for dx in [-blur_span, 0, blur_span] {
+                            let from_x = x + shift + dx;
+                            if from_x >= 0 && from_x < sw as i32 {
+                                let in_o = base + from_x as usize * 4;
+                                acc[0] += from_raw[in_o] as u32;
+                                acc[1] += from_raw[in_o + 1] as u32;
+                                acc[2] += from_raw[in_o + 2] as u32;
+                            } else {
+                                let to_x =
+                                    (from_x - dir * sw as i32).clamp(0, sw as i32 - 1) as usize;
+                                let in_o = base + to_x * 4;
+                                acc[0] += to_raw[in_o] as u32;
+                                acc[1] += to_raw[in_o + 1] as u32;
+                                acc[2] += to_raw[in_o + 2] as u32;
+                            }
+                            cnt += 1;
                         }
+                        row[out_o] = (acc[0] / cnt) as u8;
+                        row[out_o + 1] = (acc[1] / cnt) as u8;
+                        row[out_o + 2] = (acc[2] / cnt) as u8;
+                        row[out_o + 3] = 255;
                     }
                 });
         }
@@ -146,24 +181,42 @@ pub(crate) fn blend_transition(
                 -1_i32
             };
             let shift = (e * h as f64).round() as i32 * dir;
+            let blur = opts.motion_blur.unwrap_or(0.0).clamp(0.0, 1.0) as f64;
+            let blur_span = (blur * (1.0 - (2.0 * t - 1.0).abs()) * 0.03 * h as f64).round() as i32;
             dst.par_chunks_exact_mut(stride)
                 .enumerate()
                 .for_each(|(y, row)| {
-                    let from_y = y as i32 + shift;
-                    if from_y >= 0 && from_y < sh as i32 {
-                        let base = from_y as usize * stride;
-                        row.copy_from_slice(&from_raw[base..base + stride]);
-                    } else {
-                        let to_y = (from_y - dir * sh as i32).clamp(0, sh as i32 - 1) as usize;
-                        let base = to_y * stride;
-                        row.copy_from_slice(&to_raw[base..base + stride]);
+                    let mut acc = [0u32; 3];
+                    let mut cnt = 0u32;
+                    for dy in [-blur_span, 0, blur_span] {
+                        let from_y = y as i32 + shift + dy;
+                        let off = if from_y >= 0 && from_y < sh as i32 {
+                            from_y as usize * stride
+                        } else {
+                            (from_y - dir * sh as i32).clamp(0, sh as i32 - 1) as usize * stride
+                        };
+                        for x in 0..sw {
+                            let o = off + x * 4;
+                            acc[0] += from_raw[o] as u32;
+                            acc[1] += from_raw[o + 1] as u32;
+                            acc[2] += from_raw[o + 2] as u32;
+                        }
+                        cnt += 1;
+                    }
+                    for x in 0..sw {
+                        let o = x * 4;
+                        row[o] = (acc[0] / cnt) as u8;
+                        row[o + 1] = (acc[1] / cnt) as u8;
+                        row[o + 2] = (acc[2] / cnt) as u8;
+                        row[o + 3] = 255;
                     }
                 });
         }
         TransitionKind::WhipPan => {
             // Fast horizontal slide combined with bell-shaped horizontal directional blur
             let shift = (e * w as f64).round() as i32;
-            let blur_span = ((1.0 - (2.0 * t - 1.0).abs()) * (w as f64 * 0.035)).round() as i32;
+            let blur = opts.motion_blur.unwrap_or(0.65).clamp(0.0, 1.0) as f64;
+            let blur_span = ((1.0 - (2.0 * t - 1.0).abs()) * (w as f64 * 0.035 * (0.35 + 0.65 * blur))).round() as i32;
             dst.par_chunks_exact_mut(stride)
                 .enumerate()
                 .for_each(|(y, row)| {
@@ -199,11 +252,16 @@ pub(crate) fn blend_transition(
         | TransitionKind::WipeUp | TransitionKind::WipeDown
         | TransitionKind::DiagonalWipe | TransitionKind::BarnDoors
         | TransitionKind::IrisOpen | TransitionKind::IrisClose | TransitionKind::Blinds => {
-            reveal::draw(&mut dst, from_raw, to_raw, sw, sh, kind, e as f32);
+            reveal::draw(
+                &mut dst, from_raw, to_raw, sw, sh, kind, e as f32,
+                opts.softness.unwrap_or(0.012).clamp(0.0, 0.25),
+            );
         }
         TransitionKind::ZoomThrough => {
-            let zoom_a = 1.0 + 0.35 * e;
-            let zoom_b = 1.18 - 0.18 * e;
+            // Optical easing keeps zoom acceleration smooth at the seam endpoints.
+            let ez = crate::motion::cubic_bezier_ease_in_out(t);
+            let zoom_a = 1.0 + 0.35 * ez;
+            let zoom_b = 1.18 - 0.18 * ez;
             let mix = e as f32;
             let inv = 1.0 - mix;
             let hw = w as f64 * 0.5;
@@ -314,6 +372,7 @@ pub(crate) fn blend_transition(
             let wf = w.max(1) as f32;
             let hf = h.max(1) as f32;
             let beam_half = (wf * 0.005).clamp(3.0, 8.0);
+            let feather = (opts.softness.unwrap_or(0.008).clamp(0.0, 0.25) * wf).max(1.0);
             dst.par_chunks_exact_mut(stride)
                 .enumerate()
                 .for_each(|(y, row)| {
@@ -328,10 +387,18 @@ pub(crate) fn blend_transition(
                             row[o + 1] = ((0.88 * core + 0.27 * (1.0 - core)) * 255.0).round() as u8;
                             row[o + 2] = ((0.90 * core + 0.33 * (1.0 - core)) * 255.0).round() as u8;
                             row[o + 3] = 255;
-                        } else if dist < 0.0 {
+                        } else if dist <= -feather {
                             row[o..o + 4].copy_from_slice(&to_raw[base + o..base + o + 4]);
-                        } else {
+                        } else if dist >= feather {
                             row[o..o + 4].copy_from_slice(&from_raw[base + o..base + o + 4]);
+                        } else {
+                            let mix = ((-dist + feather) / (2.0 * feather)).clamp(0.0, 1.0);
+                            for c in 0..3 {
+                                row[o + c] = (to_raw[base + o + c] as f32 * mix
+                                    + from_raw[base + o + c] as f32 * (1.0 - mix))
+                                    .round() as u8;
+                            }
+                            row[o + 3] = 255;
                         }
                     }
                 });

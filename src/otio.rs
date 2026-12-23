@@ -394,7 +394,9 @@ impl Transition {
             json!({
                 "id": id,
                 "transition_kind": kind_val,
-                "duration_ms": spec.duration_ms
+                "duration_ms": spec.duration_ms,
+                "softness": spec.softness,
+                "motion_blur": spec.motion_blur
             }),
         );
         Self {
@@ -425,6 +427,8 @@ impl Transition {
         TransitionSpec {
             kind,
             duration_ms: dur_ms.clamp(50, 3000),
+            softness: sc.and_then(|v| v.get("softness")).and_then(Value::as_f64).map(|v| v as f32),
+            motion_blur: sc.and_then(|v| v.get("motion_blur")).and_then(Value::as_f64).map(|v| v as f32),
         }
     }
 }
@@ -1189,6 +1193,8 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
                         TransitionSpec {
                             kind: ct.kind,
                             duration_ms: ct.duration_ms,
+                            softness: ct.softness,
+                            motion_blur: ct.motion_blur,
                         },
                         fps,
                     )));
@@ -1437,7 +1443,6 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
                 clean.remove("id");
                 clean.remove("enabled");
                 clean.remove("engine");
-                clean.remove("cdl");
                 match eff.effect_name.as_str() {
                     "stagecut.color_grade.v1" => {
                         if let Ok(cg) = serde_json::from_value::<ColorGrade>(Value::Object(clean)) {

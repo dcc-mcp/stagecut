@@ -6,7 +6,7 @@ use std::path::Path;
 use image::RgbaImage;
 use rayon::prelude::*;
 
-use crate::effects::lut3d::{cached_file_lut, cached_preset_lut, LutPreset};
+use crate::effects::lut3d::{cached_file_lut, cached_preset_lut, AscCdl, LutPreset};
 use crate::effects::stylize::apply_halation;
 use crate::screenplay::{ColorGrade, ColorPreset};
 
@@ -31,6 +31,9 @@ pub(crate) fn is_color_grade_active(grade: &ColorGrade) -> bool {
         || grade.vignette > 1e-4
         || grade.grain > 1e-4
         || grade.halation > 1e-4
+        || grade.white_balance.is_some_and(|v| v > 1e-4)
+        || grade.highlight_rolloff.is_some_and(|v| v > 1e-4)
+        || grade.cdl.is_some_and(|c| c != AscCdl::default())
 }
 
 pub(crate) fn apply_color_grade(img: &mut RgbaImage, grade: &ColorGrade, frame_seed: u64) {
@@ -52,6 +55,27 @@ pub(crate) fn apply_color_grade(img: &mut RgbaImage, grade: &ColorGrade, frame_s
         } else if let Some(lut_preset) = preset_to_lut3d(grade.preset) {
             let lut = cached_preset_lut(lut_preset);
             lut.apply_to_image(img, intensity, None);
+        }
+    }
+
+    // 1b. Optional ASC CDL (Slope / Offset / Power / Saturation) in linear light,
+    //     before analytic grading. Identity by default so UI colors stay exact.
+    if let Some(cdl) = grade.cdl.as_ref() {
+        if *cdl != AscCdl::default() {
+            let stride = w as usize * 4;
+            img.as_mut().par_chunks_exact_mut(stride).for_each(|row| {
+                for px in row.chunks_exact_mut(4) {
+                    let linear = [
+                        srgb_to_linear(px[0]),
+                        srgb_to_linear(px[1]),
+                        srgb_to_linear(px[2]),
+                    ];
+                    let graded = cdl.apply(linear);
+                    px[0] = linear_to_srgb(graded[0]);
+                    px[1] = linear_to_srgb(graded[1]);
+                    px[2] = linear_to_srgb(graded[2]);
+                }
+            });
         }
     }
 
@@ -92,7 +116,9 @@ pub(crate) fn apply_color_grade(img: &mut RgbaImage, grade: &ColorGrade, frame_s
         || saturation_delta.abs() > 1e-4
         || temp.abs() > 1e-4
         || vignette > 1e-4
-        || grain > 1e-4;
+        || grain > 1e-4
+        || grade.white_balance.is_some_and(|v| v > 1e-4)
+        || grade.highlight_rolloff.is_some_and(|v| v > 1e-4);
 
     if needs_tone_pass {
         let exp_mult = 2.0_f32.powf(exposure * 1.15);
@@ -122,6 +148,43 @@ pub(crate) fn apply_color_grade(img: &mut RgbaImage, grade: &ColorGrade, frame_s
                         r += temp * 0.08;
                         g += temp * 0.015;
                         b -= temp * 0.09;
+                    }
+
+                    // Optional neutral-preserving white balance: warm highlights,
+                    // cool shadows, with Rec.709 gray left intact at 0.5.
+                    if let Some(wb) = grade.white_balance {
+                        let delta = (wb.clamp(0.0, 1.0) - 0.5) * 2.0;
+                        if delta.abs() > 1e-4 {
+                            let pre_luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+                            let hi = pre_luma.powf(1.4);
+                            let sh = (1.0 - pre_luma).powf(1.4);
+                            r += delta * (0.12 * hi - 0.06 * sh);
+                            g += delta * (0.020 * hi - 0.008 * sh);
+                            b += delta * (-0.06 * hi + 0.12 * sh);
+                        }
+                    }
+
+                    // Optional smooth highlight shoulder after exposure. Identity at 0,
+                    // and monotonic / continuous through the knee to avoid hard clipping.
+                    if let Some(roll) = grade.highlight_rolloff {
+                        let k = roll.clamp(0.0, 1.0);
+                        if k > 1e-4 {
+                            // Smooth C1 shoulder: above the knee, compress the remaining
+                            // headroom by `k` with a continuous slope at the join.
+                            let knee = 0.65;
+                            let shoulder = |c: f32| -> f32 {
+                                if c <= knee {
+                                    c
+                                } else {
+                                    let over = c - knee;
+                                    let span = (1.0 - knee) * (1.0 - 0.75 * k);
+                                    knee + span * (1.0 - (-over / span).exp())
+                                }
+                            };
+                            r = shoulder(r);
+                            g = shoulder(g);
+                            b = shoulder(b);
+                        }
                     }
 
                     match preset {
@@ -193,6 +256,27 @@ pub(crate) fn apply_color_grade(img: &mut RgbaImage, grade: &ColorGrade, frame_s
     if grade.halation > 1e-4 {
         apply_halation(img, grade.halation);
     }
+}
+
+#[inline]
+pub(crate) fn srgb_to_linear(u8_value: u8) -> f32 {
+    let v = u8_value as f32 / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+pub(crate) fn linear_to_srgb(v: f32) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let s = if v <= 0.0031308 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 #[inline]

@@ -9,9 +9,10 @@ pub(super) fn draw(
     height: usize,
     kind: TransitionKind,
     progress: f32,
+    feather: f32,
 ) {
     let stride = width * 4;
-    let feather = 0.012;
+    let feather = feather.clamp(0.0, 0.25);
     let edge = progress * (1.0 + feather);
     dst.par_chunks_mut(stride)
         .enumerate()
@@ -41,16 +42,24 @@ pub(super) fn draw(
                     _ => unreachable!("only spatial reveals use a distance mask"),
                 };
                 let i = row * stride + col * 4;
-                if distance >= edge {
+                if feather <= 1e-6 {
+                    if distance < edge {
+                        pixel.copy_from_slice(&to[i..i + 4]);
+                    } else {
+                        pixel.copy_from_slice(&from[i..i + 4]);
+                    }
+                } else if distance >= edge {
                     pixel.copy_from_slice(&from[i..i + 4]);
                 } else if distance <= edge - feather {
                     pixel.copy_from_slice(&to[i..i + 4]);
                 } else {
                     let mix = (edge - distance) / feather;
-                    for c in 0..4 {
-                        pixel[c] = (from[i + c] as f32 * (1.0 - mix) + to[i + c] as f32 * mix)
-                            .round() as u8;
-                    }
+                    pixel[0] = (from[i] as f32 * (1.0 - mix) + to[i] as f32 * mix).round() as u8;
+                    pixel[1] =
+                        (from[i + 1] as f32 * (1.0 - mix) + to[i + 1] as f32 * mix).round() as u8;
+                    pixel[2] =
+                        (from[i + 2] as f32 * (1.0 - mix) + to[i + 2] as f32 * mix).round() as u8;
+                    pixel[3] = 255;
                 }
             }
         });

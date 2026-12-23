@@ -142,6 +142,8 @@ pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
             Some(TransitionSpec {
                 kind: transition_cycle[idx % transition_cycle.len()],
                 duration_ms: if idx % 2 == 1 { 260 } else { 320 },
+                softness: None,
+                motion_blur: None,
             })
         };
 
