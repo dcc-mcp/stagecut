@@ -1535,7 +1535,7 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
                         pending_transition.take().unwrap_or((None, None));
                     if let (Some(spec), Some(audio_ms)) = (transition_in, audio_crossfade_ms) {
                         clip_transitions.push(crate::screenplay::ClipTransition {
-                            after_clip: clip_transitions.len(),
+                            after_clip: scenes.len().saturating_sub(1),
                             kind: spec.kind,
                             duration_ms: spec.duration_ms,
                             softness: spec.softness,
@@ -1965,5 +1965,33 @@ mod tests {
         assert_eq!(tr.after_clip, 0);
         assert_eq!(tr.audio_crossfade_ms, Some(250));
         assert_eq!(tr.softness, Some(0.1));
+    }
+
+    #[test]
+    fn skipped_boundary_keeps_correct_after_clip_index() {
+        let sp: Screenplay = serde_json::from_value(json!({
+            "version": 1,
+            "recording": { "path": "media/demo.mp4" },
+            "edit": {
+                "cover": { "at_ms": 0 },
+                "clips": [
+                    { "start_ms": 0, "end_ms": 1000 },
+                    { "start_ms": 1000, "end_ms": 2000 },
+                    { "start_ms": 2000, "end_ms": 3000 }
+                ],
+                "clip_transitions": [{
+                    "after_clip": 1,
+                    "kind": "crossfade",
+                    "duration_ms": 300,
+                    "audio_crossfade_ms": 250
+                }]
+            },
+            "render": { "preset": "wechat", "fps": 30, "fit": true }
+        }))
+        .unwrap();
+        let exported = otio_to_screenplay(&otio_from_screenplay(&sp, None)).unwrap();
+        assert_eq!(exported.edit.clip_transitions.len(), 1);
+        assert_eq!(exported.edit.clip_transitions[0].after_clip, 1);
+        assert_eq!(exported.edit.clip_transitions[0].audio_crossfade_ms, Some(250));
     }
 }

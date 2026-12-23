@@ -183,9 +183,9 @@ pub(crate) fn apply_color_grade(img: &mut RgbaImage, grade: &ColorGrade, frame_s
                                     knee + span * (1.0 - (-over / span).exp())
                                 }
                             };
-                            r = shoulder(r);
-                            g = shoulder(g);
-                            b = shoulder(b);
+                            r += k * (shoulder(r) - r);
+                            g += k * (shoulder(g) - g);
+                            b += k * (shoulder(b) - b);
                         }
                     }
 

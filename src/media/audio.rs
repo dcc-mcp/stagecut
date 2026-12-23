@@ -374,6 +374,9 @@ pub fn extract_filtered_audio_f32(
         let mut decoded_frames = 0usize;
         let mut has_overlap = false;
         let (mut pcm, expected_len) = pcm_buffer(target_samples, channels)?;
+        if target_samples <= 0 {
+            return Ok((pcm, channels));
+        }
 
         // Seek near the requested interval and stop once the filter graph is full,
         // so short crossfade windows do not scan the entire source recording.

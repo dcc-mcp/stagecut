@@ -679,27 +679,27 @@ fn transition_softness_and_motion_blur_change_midpoints_but_keep_endpoints() {
     for kind in [TransitionKind::WipeRight, TransitionKind::SlideLeft] {
         assert_eq!(
             blend_transition_with_options(&a, &b, kind, 0.0, TransitionOptions {
-                softness: Some(0.1), motion_blur: Some(0.8)
+                softness: Some(0.1), motion_blur: Some(0.8), ..Default::default()
             }),
             a
         );
         assert_eq!(
             blend_transition_with_options(&a, &b, kind, 1.0, TransitionOptions {
-                softness: Some(0.1), motion_blur: Some(0.8)
+                softness: Some(0.1), motion_blur: Some(0.8), ..Default::default()
             }),
             b
         );
     }
     let default_wipe = blend_transition(&a, &b, TransitionKind::WipeRight, 0.5);
     let soft_wipe = blend_transition_with_options(&a, &b, TransitionKind::WipeRight, 0.5,
-        TransitionOptions { softness: Some(0.12), motion_blur: None });
+        TransitionOptions { softness: Some(0.12), motion_blur: None, ..Default::default() });
     assert_ne!(default_wipe, soft_wipe);
     // Wider feather produces more intermediate gray values at the seam.
     let partial = |img: &RgbaImage| img.pixels().filter(|p| p[0] > 8 && p[0] < 247).count();
     assert!(partial(&soft_wipe) > partial(&default_wipe));
     let sharp_slide = blend_transition(&a, &b, TransitionKind::SlideLeft, 0.5);
     let blurred_slide = blend_transition_with_options(&a, &b, TransitionKind::SlideLeft, 0.5,
-        TransitionOptions { softness: None, motion_blur: Some(0.9) });
+        TransitionOptions { softness: None, motion_blur: Some(0.9), ..Default::default() });
     assert_ne!(sharp_slide, blurred_slide);
     assert!(partial(&blurred_slide) > partial(&sharp_slide));
 }
@@ -764,14 +764,14 @@ fn vertical_slides_keep_rows_distinct_and_draw_incoming_frames() {
     let b = RgbaImage::from_fn(80, 60, |_, y| Rgba([0, y as u8, 255, 255]));
     for kind in [TransitionKind::SlideUp, TransitionKind::SlideDown] {
         assert_eq!(blend_transition_with_options(&a, &b, kind, 0.0, TransitionOptions {
-            softness: None, motion_blur: Some(0.9)
+            softness: None, motion_blur: Some(0.9), ..Default::default()
         }), a);
         assert_eq!(blend_transition_with_options(&a, &b, kind, 1.0, TransitionOptions {
-            softness: None, motion_blur: Some(0.9)
+            softness: None, motion_blur: Some(0.9), ..Default::default()
         }), b);
         for (label, opts) in [
             ("sharp", TransitionOptions::default()),
-            ("blurred", TransitionOptions { softness: None, motion_blur: Some(0.9) }),
+            ("blurred", TransitionOptions { softness: None, motion_blur: Some(0.9), ..Default::default() }),
         ] {
             let mid = blend_transition_with_options(&a, &b, kind, 0.5, opts);
             // Every row must vary with y; the previous scalar accumulator collapsed rows.
@@ -783,7 +783,7 @@ fn vertical_slides_keep_rows_distinct_and_draw_incoming_frames() {
         assert_ne!(
             blend_transition(&a, &b, kind, 0.5),
             blend_transition_with_options(&a, &b, kind, 0.5, TransitionOptions {
-                softness: None, motion_blur: Some(0.9)
+                softness: None, motion_blur: Some(0.9), ..Default::default()
             })
         );
     }

@@ -37,6 +37,8 @@ pub(crate) fn apply_fade(img: &mut RgbaImage, alpha: f64) {
 pub struct TransitionOptions {
     pub softness: Option<f32>,
     pub motion_blur: Option<f32>,
+    /// Opt in to cubic in/out easing for `ZoomThrough` instead of the original smootherstep curve.
+    pub cubic_zoom_easing: bool,
 }
 
 /// Blend between two identically-sized output frames using `kind` at normalized `t` in `[0, 1]`.
@@ -285,8 +287,12 @@ pub fn blend_transition_with_options(
             );
         }
         TransitionKind::ZoomThrough => {
-            // Optical easing keeps zoom acceleration smooth at the seam endpoints.
-            let ez = crate::motion::cubic_bezier_ease_in_out(t);
+            // Preserve smootherstep by default; opt in to cubic in/out easing.
+            let ez = if opts.cubic_zoom_easing {
+                crate::motion::cubic_bezier_ease_in_out(t)
+            } else {
+                e
+            };
             let zoom_a = 1.0 + 0.35 * ez;
             let zoom_b = 1.18 - 0.18 * ez;
             let mix = e as f32;
@@ -399,7 +405,9 @@ pub fn blend_transition_with_options(
             let wf = w.max(1) as f32;
             let hf = h.max(1) as f32;
             let beam_half = (wf * 0.005).clamp(3.0, 8.0);
-            let feather = (opts.softness.unwrap_or(0.008).clamp(0.0, 0.25) * wf).max(1.0);
+            let feather = opts
+                .softness
+                .map_or(0.0, |s| (s.clamp(0.0, 0.25) * wf).max(1.0));
             dst.par_chunks_exact_mut(stride)
                 .enumerate()
                 .for_each(|(y, row)| {
@@ -414,7 +422,7 @@ pub fn blend_transition_with_options(
                             row[o + 1] = ((0.88 * core + 0.27 * (1.0 - core)) * 255.0).round() as u8;
                             row[o + 2] = ((0.90 * core + 0.33 * (1.0 - core)) * 255.0).round() as u8;
                             row[o + 3] = 255;
-                        } else if dist <= -feather {
+                        } else if dist < -feather {
                             row[o..o + 4].copy_from_slice(&to_raw[base + o..base + o + 4]);
                         } else if dist >= feather {
                             row[o..o + 4].copy_from_slice(&from_raw[base + o..base + o + 4]);

@@ -283,7 +283,7 @@ impl AudioCrossfade {
             let read_low = window_start.max(bounds.0).max(clip_low);
             let read_high = window_end.min(bounds.1).min(clip_high);
             let read_len = (read_high - read_low).max(0);
-            let pad = (window_start - read_low).max(0);
+            let pad = (read_low - window_start).max(0);
             let (pcm, ch) = crate::media::audio::extract_filtered_audio_f32(
                 path,
                 track,
@@ -1932,6 +1932,22 @@ impl CompiledStory {
                         out_scene.audio_source(),
                         in_scene.audio_source(),
                     )
+                    .map(|mut cf| {
+                        let sample_per_ms = 48.0;
+                        let half_samples =
+                            (cf.duration_ms * 0.5 * sample_per_ms).round() as i64;
+                        let center_sample = (cf.center_ms * sample_per_ms).round() as i64;
+                        let actual_start = center_sample - half_samples;
+                        let story_offset = cf.center_ms - out_scene.story_start_ms;
+                        cf.outgoing_source_center_ms =
+                            (cf.outgoing_source_center_ms as f64 + (actual_start as f64
+                                / sample_per_ms - story_offset)).round() as i64;
+                        let in_story_offset = cf.center_ms - in_scene.story_start_ms;
+                        cf.incoming_source_center_ms =
+                            (cf.incoming_source_center_ms as f64 + (actual_start as f64
+                                / sample_per_ms - in_story_offset)).round() as i64;
+                        cf
+                    })
                 })
                 .collect(),
             color: compiled_color,
