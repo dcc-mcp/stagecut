@@ -887,6 +887,7 @@ mod tests {
                 ..Default::default()
             },
             render: Render { fps: 30, ..Default::default() },
+            matting: None,
         }
     }
 

@@ -913,6 +913,12 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
             "cover".to_string(),
             serde_json::to_value(screenplay.edit.cover).unwrap_or(Value::Null),
         );
+        if let Some(matting) = &screenplay.matting {
+            sc.insert(
+                "matting".to_string(),
+                serde_json::to_value(matting).unwrap_or(Value::Null),
+            );
+        }
         // Scene overlays are expressed in final canvas coordinates. Recording
         // overlays use a different coordinate system and cannot be copied here.
         if !screenplay.edit.scenes.is_empty() {
@@ -1692,9 +1698,15 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
         },
     };
 
+    let matting = sc_root
+        .and_then(|v| v.get("matting"))
+        .map(|v| serde_json::from_value(v.clone()).context("Invalid StageCut matting metadata"))
+        .transpose()?;
+
     Ok(Screenplay {
         version: 1,
         recording: Recording::default(),
+        matting,
         edit: Edit {
             crop: None,
             backdrop: global_backdrop,

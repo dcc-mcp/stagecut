@@ -1835,7 +1835,7 @@ pub fn compose_frame_at_ms(story: &CompiledStory, at_ms: i64) -> Result<RgbaImag
 
 /// Shared bounded decode state for a sequence of review frames. Backward
 /// seeks reopen only the affected video. Never retain a sheet of full canvases.
-pub(crate) struct PreviewSession<'a> {
+pub struct PreviewSession<'a> {
     story: &'a CompiledStory,
     compositor: Compositor,
     graphics: Graphics<'a>,

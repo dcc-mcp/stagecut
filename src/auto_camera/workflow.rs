@@ -123,6 +123,7 @@ fn new_recording(recording: Recording, fps: u32, info: &VideoInfo) -> Screenplay
     Screenplay {
         version: 1,
         recording,
+        matting: None,
         edit: Edit {
             clips: vec![Clip {
                 start_ms: 0,

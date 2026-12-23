@@ -5,13 +5,11 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
-use stagecut::analyze_ref::{
-    analyze_reference_with_options, parse_crop_spec, AnalyzeRefOptions,
-};
+use stagecut::analyze_ref::{analyze_reference_with_options, parse_crop_spec, AnalyzeRefOptions};
 use stagecut::annotation::annotate_screenshot;
 use stagecut::audit::{audit_with_regions, MotionRegion};
 use stagecut::auto_camera::{direct_recording, DirectorOptions};
@@ -22,9 +20,11 @@ use stagecut::library::{
     delete_library_item, find_library_item, list_library_entries, resolve_template_spec,
     save_library_item_from_file, LibraryKind, LibraryScope,
 };
+use stagecut::matting::{generate_matte, resolve_matte_source, MatteInput};
 use stagecut::media::beats::detect_beats;
 use stagecut::media::{
-    available_video_formats, inspect_video, is_video_path, render_screenplay_range, render_with_encoder, render_single_frame,
+    available_video_formats, inspect_video, is_video_path, render_screenplay_range,
+    render_single_frame, render_with_encoder,
 };
 use stagecut::model::CompiledStory;
 use stagecut::motion::sample_motion_curve;
@@ -45,8 +45,8 @@ use stagecut::qa::{
 };
 use stagecut::record::{run_record, run_screenshot, CursorMode, RecordRequest, ScreenshotRequest};
 use stagecut::screenplay::{
-    load_screenplay, screenplay_schema, CaptionPosition, CaptionTheme,
-    ColorPreset, DesktopPreset, RenderPreset, DEFAULT_FPS,
+    load_screenplay, screenplay_schema, CaptionPosition, CaptionTheme, ColorPreset, DesktopPreset,
+    RenderPreset, DEFAULT_FPS,
 };
 use stagecut::smart_cut::{self, SmartCutOptions};
 use stagecut::terminal::record_cli_to_cast;
@@ -533,6 +533,48 @@ enum Command {
         output: Option<PathBuf>,
     },
 
+    /// Generate an opt-in RGBA presenter cutout from an alpha sequence or local ONNX sidecar
+    Matte {
+        screenplay: PathBuf,
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+        /// Named `edit.sources` key, or empty for the primary recording
+        #[arg(long)]
+        source: Option<String>,
+        /// Presenter ROI in source pixels as `x,y,width,height` (defaults to `matting.roi`)
+        #[arg(long)]
+        roi: Option<String>,
+        /// Existing numbered RGBA PNG directory carrying alpha
+        #[arg(long, conflicts_with_all = ["onnx_program", "onnx_model"])]
+        alpha_sequence: Option<PathBuf>,
+        /// Authorized local ONNX segmentation runner accepting `<model> <w> <h>` and raw RGBA on stdin
+        #[arg(long, requires = "onnx_model")]
+        onnx_program: Option<PathBuf>,
+        /// Local ONNX model file (opt-in; never downloaded)
+        #[arg(long, requires = "onnx_program")]
+        onnx_model: Option<PathBuf>,
+        /// Extra arguments forwarded to the ONNX sidecar
+        #[arg(long, requires = "onnx_program")]
+        onnx_arg: Vec<String>,
+        /// Minimum mean alpha before a frame falls back (0..=1)
+        #[arg(long)]
+        min_confidence: Option<f64>,
+        /// Matte edge feather radius in source pixels (0..=32)
+        #[arg(long)]
+        feather: Option<f32>,
+        /// Maximum tolerated fallback frame ratio (0..=1)
+        #[arg(long)]
+        max_fallback_ratio: Option<f64>,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Duration to matte in milliseconds (defaults to the source duration)
+        #[arg(long)]
+        duration_ms: Option<i64>,
+        /// Write an editable screenplay with the generated layer bound under `edit.graphics`
+        #[arg(long)]
+        out_screenplay: Option<PathBuf>,
+    },
+
     /// Print the AI-friendly self-describing EffectManifest & plugin protocol registry
     Registry,
 
@@ -834,7 +876,10 @@ fn resolve_cli_range(
     match (start_ms, end_ms) {
         (None, None) => Ok(None),
         (Some(s), Some(e)) => Ok(Some((s, e))),
-        (Some(s), None) => Ok(Some((s, story_duration_ms.ceil().max((s + 1) as f64) as i64))),
+        (Some(s), None) => Ok(Some((
+            s,
+            story_duration_ms.ceil().max((s + 1) as f64) as i64,
+        ))),
         (None, Some(e)) => Ok(Some((0, e))),
     }
 }
@@ -860,13 +905,23 @@ fn supports_update_notice(command: &Command) -> bool {
 fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
     let compact = cli.json;
     match cli.command {
-        Command::Storyboard { board, screenplay, output } => {
+        Command::Storyboard {
+            board,
+            screenplay,
+            output,
+        } => {
             let report = stagecut::storyboard::process(
-                &board, screenplay.as_deref().zip(output.as_deref()),
+                &board,
+                screenplay.as_deref().zip(output.as_deref()),
             )?;
             emit_json(&report, compact)?;
         }
-        Command::Delivery { platform, source_fps, style, uplink_mbps } => {
+        Command::Delivery {
+            platform,
+            source_fps,
+            style,
+            uplink_mbps,
+        } => {
             if let Some(id) = platform {
                 let plan = stagecut::delivery::plan(&id, source_fps, &style, uplink_mbps)?;
                 emit_json(&plan, compact)?;
@@ -874,17 +929,24 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
                 emit_json(&stagecut::delivery::TARGETS, compact)?;
             }
         }
-        Command::Template { action, source, sha256, inputs, output } => {
+        Command::Template {
+            action,
+            source,
+            sha256,
+            inputs,
+            output,
+        } => {
             if let Some(action) = action {
                 if source.is_some() || output.is_some() || sha256.is_some() || !inputs.is_empty() {
                     bail!("Do not mix template file bindings with instantiate");
                 }
                 return run_template_action(action, compact);
             }
-            let Some(source) = source else { bail!("Provide a template file, HTTPS URL or instantiate subcommand"); };
-            let report = stagecut::template::load(
-                &source, sha256.as_deref(), &inputs, output.as_deref(),
-            )?;
+            let Some(source) = source else {
+                bail!("Provide a template file, HTTPS URL or instantiate subcommand");
+            };
+            let report =
+                stagecut::template::load(&source, sha256.as_deref(), &inputs, output.as_deref())?;
             emit_json(&report, compact)?;
         }
         Command::Schema => {
@@ -899,7 +961,9 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
         } => match action {
             Some(action) => {
                 if check || apply || auto {
-                    bail!("--check, --apply, and --auto cannot be combined with `update` subcommands");
+                    bail!(
+                        "--check, --apply, and --auto cannot be combined with `update` subcommands"
+                    );
                 }
                 match action {
                     UpdateAction::Check => emit_json(&update::check()?, compact)?,
@@ -936,7 +1000,11 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             };
             emit_json(&report, compact)?;
         }
-        Command::EnsureCua { status, yes, browser } => {
+        Command::EnsureCua {
+            status,
+            yes,
+            browser,
+        } => {
             let mut report = cua::ensure(status, yes)?;
             if browser {
                 report["browser"] = cua::browser_status()?;
@@ -1048,7 +1116,11 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             let range = resolve_cli_range(start_ms, end_ms, story.story_duration_ms)?;
             let output = output.unwrap_or_else(|| screenplay.with_extension("mp4"));
             let report = render_with_encoder(
-                &story, &output, narration.as_deref(), range, nvenc_ffmpeg.as_deref(),
+                &story,
+                &output,
+                narration.as_deref(),
+                range,
+                nvenc_ffmpeg.as_deref(),
             )?;
             emit_json(&report, compact)?;
         }
@@ -1064,7 +1136,13 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             let info = inspect_video(&video)?;
             emit_json(&info, compact)?;
         }
-        Command::Audit { video, region, threshold, start_ms, end_ms } => {
+        Command::Audit {
+            video,
+            region,
+            threshold,
+            start_ms,
+            end_ms,
+        } => {
             let report = audit_with_regions(&video, &region, threshold, start_ms, end_ms)?;
             emit_json(&report, compact)?;
         }
@@ -1130,13 +1208,38 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             emit_json(&report, compact)?;
         }
         Command::AutoCamera {
-            input, output, dry_run: _, zoom, dwell_ms, response_ms,
-            cursor_idle_ms, mouse_badges, spotlight, magnifier, visual, focus_mode, focus_track,
-            replace_camera, replace_spotlights, max_spotlights, trim_idle,
+            input,
+            output,
+            dry_run: _,
+            zoom,
+            dwell_ms,
+            response_ms,
+            cursor_idle_ms,
+            mouse_badges,
+            spotlight,
+            magnifier,
+            visual,
+            focus_mode,
+            focus_track,
+            replace_camera,
+            replace_spotlights,
+            max_spotlights,
+            trim_idle,
         } => {
             let options = DirectorOptions {
-                zoom, dwell_ms, response_ms, cursor_idle_ms, mouse_badges, spotlight, magnifier, visual,
-                focus_mode, focus_track, replace_camera, replace_spotlights, max_spotlights,
+                zoom,
+                dwell_ms,
+                response_ms,
+                cursor_idle_ms,
+                mouse_badges,
+                spotlight,
+                magnifier,
+                visual,
+                focus_mode,
+                focus_track,
+                replace_camera,
+                replace_spotlights,
+                max_spotlights,
                 trim_idle,
             };
             let report = direct_recording(&input, output.as_deref(), &options)?;
@@ -1224,7 +1327,9 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
                         "ocean" => DesktopPreset::Ocean,
                         "dusk" => DesktopPreset::Dusk,
                         "dawn" => DesktopPreset::Dawn,
-                        other => bail!("Unknown backdrop preset '{other}' (use ocean, dusk, or dawn)"),
+                        other => {
+                            bail!("Unknown backdrop preset '{other}' (use ocean, dusk, or dawn)")
+                        }
                     };
                 }
                 if let Some(cp) = caption_position {
@@ -1244,7 +1349,10 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
                     };
                 }
                 let saved_at = save_profile(&p)?;
-                emit_json(&serde_json::json!({"path": saved_at, "profile": p}), compact)?;
+                emit_json(
+                    &serde_json::json!({"path": saved_at, "profile": p}),
+                    compact,
+                )?;
             }
         },
         Command::Narrate {
@@ -1273,20 +1381,122 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             })?;
             emit_json(&report, compact)?;
         }
-        Command::Preset { action } => match action.unwrap_or(PresetAction::List) {
-            PresetAction::List => {
-                emit_json(&list_presets(), compact)?;
+        Command::Preset { action } => {
+            match action.unwrap_or(PresetAction::List) {
+                PresetAction::List => {
+                    emit_json(&list_presets(), compact)?;
+                }
+                PresetAction::Show { name } => {
+                    let Some(preset) = find_preset(&name) else {
+                        bail!("Unknown preset '{name}'. Run `stagecut preset list` to inspect options.");
+                    };
+                    emit_json(&preset, compact)?;
+                }
             }
-            PresetAction::Show { name } => {
-                let Some(preset) = find_preset(&name) else {
-                    bail!("Unknown preset '{name}'. Run `stagecut preset list` to inspect options.");
-                };
-                emit_json(&preset, compact)?;
-            }
-        },
+        }
         Command::Project { action } => run_project_action(action, compact)?,
         Command::Library { action } => run_library_action(action, compact)?,
         Command::Lut { action } => run_lut_action(action, compact)?,
+        Command::Matte {
+            screenplay,
+            output,
+            source,
+            roi,
+            alpha_sequence,
+            onnx_program,
+            onnx_model,
+            onnx_arg,
+            min_confidence,
+            feather,
+            max_fallback_ratio,
+            fps,
+            duration_ms,
+            out_screenplay,
+        } => {
+            let sp = load_screenplay(&screenplay)?;
+            let mut config = sp.matting.clone().ok_or_else(|| {
+                anyhow::anyhow!("Screenplay requires an explicit `matting` block")
+            })?;
+            if let Some(source) = source {
+                config.source = source;
+            }
+            if let Some(value) = min_confidence {
+                config.min_confidence = value;
+            }
+            if let Some(value) = feather {
+                config.feather = value;
+            }
+            if let Some(value) = max_fallback_ratio {
+                config.max_fallback_ratio = value;
+            }
+            if let Some(roi) = roi.as_deref() {
+                let parts: Vec<f64> = roi
+                    .split(',')
+                    .map(|s| {
+                        s.trim()
+                            .parse::<f64>()
+                            .with_context(|| format!("Parse roi `{roi}`"))
+                    })
+                    .collect::<Result<_>>()?;
+                if parts.len() != 4 {
+                    bail!("roi must be `x,y,width,height` in source pixels");
+                }
+                config.roi = stagecut::screenplay::Rect {
+                    x: parts[0],
+                    y: parts[1],
+                    width: parts[2],
+                    height: parts[3],
+                };
+            }
+            let video = resolve_matte_source(&sp, &screenplay, &config.source)?;
+            let info = stagecut::media::inspect_video(&video)?;
+            let clip_limit = sp
+                .edit
+                .clips
+                .first()
+                .map(|clip| clip.end_ms)
+                .unwrap_or(i64::MAX);
+            let duration = duration_ms
+                .unwrap_or_else(|| info.duration_ms.round().min(clip_limit as f64) as i64)
+                .min(clip_limit);
+            let input = match (alpha_sequence, onnx_program, onnx_model) {
+                (Some(directory), None, None) => MatteInput::AlphaSequence { directory },
+                (None, Some(program), Some(model)) => MatteInput::OnnxSidecar {
+                    program,
+                    model,
+                    args: onnx_arg,
+                },
+                _ => bail!("Provide either --alpha-sequence or --onnx-program with --onnx-model"),
+            };
+            let report = generate_matte(&screenplay, &sp, &config, input, &output, duration, fps)?;
+            if let Some(target) = out_screenplay {
+                let mut edited = sp;
+                edited.matting = Some(config);
+                if let Some(graphic) = report.graphic.clone() {
+                    edited.edit.graphics.push(graphic);
+                }
+                let rebased = rebase_screenplay_paths(&edited, &screenplay, &target)?;
+                let target_dir = target
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                std::fs::create_dir_all(target_dir)
+                    .with_context(|| format!("Create output directory {}", target_dir.display()))?;
+                // Stage the JSON in the target directory and atomically rename it
+                // into place so an interrupted write cannot truncate an existing
+                // screenplay (including the input screenplay itself).
+                let mut tmp = tempfile::NamedTempFile::new_in(target_dir)
+                    .with_context(|| format!("Stage {}", target.display()))?;
+                serde_json::to_writer_pretty(&mut tmp, &rebased)
+                    .with_context(|| format!("Serialize {}", target.display()))?;
+                use std::io::Write;
+                tmp.flush()
+                    .with_context(|| format!("Flush {}", target.display()))?;
+                tmp.persist(&target)
+                    .with_context(|| format!("Replace {}", target.display()))?;
+            }
+            emit_json(&report, compact)?;
+        }
         Command::Registry => {
             let reg = effect_manifest_registry();
             emit_json(&reg, compact)?;
@@ -1304,6 +1514,129 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Construct a relative path from `base` to `target` using pure lexical
+/// components, so cross-directory rebasing works without adding a dependency.
+fn relative_path_from(base: &std::path::Path, target: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+
+    let norm = |p: &std::path::Path| -> Vec<std::ffi::OsString> {
+        let mut parts = Vec::new();
+        for comp in p.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if parts.last().is_some_and(|last| last != "..") {
+                        parts.pop();
+                    } else {
+                        parts.push(comp.as_os_str().to_os_string());
+                    }
+                }
+                other => parts.push(other.as_os_str().to_os_string()),
+            }
+        }
+        parts
+    };
+    let base_parts = norm(base);
+    let target_parts = norm(target);
+    // Different Windows drive roots have no relative path between them.
+    if base_parts.first() != target_parts.first()
+        && base_parts
+            .first()
+            .is_some_and(|root| root.to_string_lossy().len() == 2 && root.to_string_lossy().ends_with(':'))
+    {
+        return target.to_path_buf();
+    }
+    let common = base_parts
+        .iter()
+        .zip(&target_parts)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut out = std::path::PathBuf::new();
+    for _ in common..base_parts.len() {
+        out.push("..");
+    }
+    for part in &target_parts[common..] {
+        out.push(part);
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
+/// Rebase relative asset paths when an output screenplay is written to a
+/// different directory than the input screenplay.
+fn rebase_screenplay_paths(
+    story: &stagecut::screenplay::Screenplay,
+    source_path: &std::path::Path,
+    target_path: &std::path::Path,
+) -> Result<stagecut::screenplay::Screenplay> {
+    use serde_json::Value;
+
+    let source_dir = source_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let target_dir = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let source_anchor = std::path::absolute(source_dir)?;
+    let target_abs = std::path::absolute(target_dir)?;
+    if source_anchor == target_abs {
+        return Ok(story.clone());
+    }
+    // Resolve the existing target directory through symlinks when it exists,
+    // so a symlinked export directory still resolves assets from its real
+    // location rather than from the symlink's parent.
+    let target_anchor = std::fs::canonicalize(&target_abs).unwrap_or_else(|_| target_abs.clone());
+    let mut value = serde_json::to_value(story)?;
+    fn visit_assets(
+        value: &mut Value,
+        visit: &mut impl FnMut(&mut String) -> Result<()>,
+    ) -> Result<()> {
+        match value {
+            Value::Object(fields) => {
+                for (key, field) in fields {
+                    if matches!(
+                        key.as_str(),
+                        "path" | "image" | "logo" | "font_path" | "lut_path" | "directory"
+                    ) {
+                        if let Value::String(path) = field {
+                            visit(path)?;
+                            continue;
+                        }
+                    }
+                    visit_assets(field, visit)?;
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    visit_assets(item, visit)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    visit_assets(&mut value, &mut |path| {
+        let trimmed = path.trim();
+        if !trimmed.is_empty()
+            && !std::path::Path::new(trimmed).is_absolute()
+            && !trimmed.contains("://")
+            && !trimmed.starts_with("slot:")
+        {
+            let src = std::path::absolute(source_dir.join(trimmed))?;
+            let rel = relative_path_from(&target_anchor, &src)
+                .to_string_lossy()
+                .replace('\\', "/");
+            *path = rel;
+        }
+        Ok(())
+    })?;
+    Ok(serde_json::from_value(value)?)
 }
 
 #[inline(never)]
@@ -1324,7 +1657,9 @@ fn run_project_action(action: ProjectAction, compact: bool) -> Result<()> {
             }
             let tl = if let Some(sp_path) = from_screenplay {
                 let sp = load_screenplay(&sp_path)?;
-                let base = sp_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                let base = sp_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."));
                 let sp = stagecut::template::resolve_project_assets(&sp, base)?;
                 let timeline = otio_from_screenplay(&sp, name.as_deref());
                 for warning in validate_otio(&timeline, None)?.warnings {
@@ -1460,13 +1795,8 @@ fn run_library_action(action: Option<LibraryAction>, compact: bool) -> Result<()
             scope,
             preview,
         } => {
-            let saved = save_library_item_from_file(
-                &cwd,
-                &file,
-                scope,
-                id.as_deref(),
-                preview.as_deref(),
-            )?;
+            let saved =
+                save_library_item_from_file(&cwd, &file, scope, id.as_deref(), preview.as_deref())?;
             emit_json(&saved, compact)?;
         }
         LibraryAction::Delete { id, scope } => {
@@ -1505,8 +1835,14 @@ fn run_template_action(action: TemplateAction, compact: bool) -> Result<()> {
                 };
                 bindings.insert(k.trim().to_string(), v.to_string());
             }
-            let receipt =
-                instantiate_template_from(&cwd, &tpl, &bindings, &out, fps, preset.map(Into::into))?;
+            let receipt = instantiate_template_from(
+                &cwd,
+                &tpl,
+                &bindings,
+                &out,
+                fps,
+                preset.map(Into::into),
+            )?;
             emit_json(
                 &serde_json::json!({
                     "project": out.to_string_lossy(),
@@ -1591,9 +1927,15 @@ fn main() -> ExitCode {
     } else {
         None
     };
-    let recording = matches!(&cli.command, Command::Record { .. } | Command::EncodeCapture { .. });
+    let recording = matches!(
+        &cli.command,
+        Command::Record { .. } | Command::EncodeCapture { .. }
+    );
     if json_err && matches!(&cli.command, Command::Record { list: false, .. }) {
-        eprintln!("{}", serde_json::json!({"stagecut_runtime": update::runtime_info()}));
+        eprintln!(
+            "{}",
+            serde_json::json!({"stagecut_runtime": update::runtime_info()})
+        );
     } else if recording && !json_err {
         eprintln!("{}", update::runtime_info());
     } else if !json_err {
@@ -1624,6 +1966,78 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebase_screenplay_paths_rewrites_relative_assets_for_new_directory() {
+        use serde_json::json;
+        let sp: stagecut::screenplay::Screenplay = serde_json::from_value(json!({
+            "version": 1,
+            "recording": { "path": "media/source.webm" },
+            "edit": {
+                "graphics": [{
+                    "start_ms": 0,
+                    "end_ms": 100,
+                    "rect": { "x": 0, "y": 0, "width": 10, "height": 10 },
+                    "source": { "kind": "sequence", "directory": "matte-frames", "fps": 30 }
+                }]
+            },
+            "render": { "width": 320, "height": 180, "fps": 10 }
+        }))
+        .unwrap();
+        let rebased = rebase_screenplay_paths(
+            &sp,
+            std::path::Path::new("a/b/in.json"),
+            std::path::Path::new("a/out.json"),
+        )
+        .unwrap();
+        assert_eq!(rebased.recording.path, "b/media/source.webm");
+        match &rebased.edit.graphics[0].source {
+            stagecut::screenplay::GraphicSource::Sequence { directory, .. } => {
+                assert_eq!(directory, "b/matte-frames");
+            }
+            other => panic!("expected sequence, got {other:?}"),
+        }
+
+        let same = rebase_screenplay_paths(
+            &sp,
+            std::path::Path::new("a/in.json"),
+            std::path::Path::new("a/out.json"),
+        )
+        .unwrap();
+        assert_eq!(same.recording.path, "media/source.webm");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_path_from_keeps_absolute_target_across_drives() {
+        let target = std::path::Path::new("D:/media/source.webm");
+        assert_eq!(relative_path_from(std::path::Path::new("C:/a/b"), target), target);
+    }
+
+    #[test]
+    fn matte_source_override_distinguishes_omitted_and_empty() {
+        let omitted = Cli::try_parse_from(["stagecut", "matte", "in.json", "-o", "out"]).unwrap();
+        let empty =
+            Cli::try_parse_from(["stagecut", "matte", "in.json", "-o", "out", "--source", ""])
+                .unwrap();
+        let named = Cli::try_parse_from([
+            "stagecut",
+            "matte",
+            "in.json",
+            "-o",
+            "out",
+            "--source",
+            "presenter",
+        ])
+        .unwrap();
+        let source_of = |cli: Cli| match cli.command {
+            Command::Matte { source, .. } => source,
+            _ => panic!("expected matte command"),
+        };
+        assert_eq!(source_of(omitted), None);
+        assert_eq!(source_of(empty), Some(String::new()));
+        assert_eq!(source_of(named), Some("presenter".into()));
+    }
 
     #[test]
     fn parses_update_and_policy_commands() {
@@ -1719,7 +2133,10 @@ mod tests {
             ["stagecut", "doctor"].as_slice(),
             ["stagecut", "record", "--list"].as_slice(),
             ["stagecut", "screenshot", "--screen", "0", "-o", "out.png"].as_slice(),
-            ["stagecut", "annotate", "in.png", "ann.json", "-o", "out.png"].as_slice(),
+            [
+                "stagecut", "annotate", "in.png", "ann.json", "-o", "out.png",
+            ]
+            .as_slice(),
             ["stagecut", "encode-capture", "manifest.json"].as_slice(),
             ["stagecut", "render", "sp.json"].as_slice(),
             ["stagecut", "ensure-cua", "--status"].as_slice(),
@@ -1735,7 +2152,10 @@ mod tests {
             ["stagecut", "schema"].as_slice(),
             ["stagecut", "validate", "sp.json"].as_slice(),
             ["stagecut", "inspect", "v.mp4"].as_slice(),
-            ["stagecut", "frame", "sp.json", "--at-ms", "0", "-o", "f.png"].as_slice(),
+            [
+                "stagecut", "frame", "sp.json", "--at-ms", "0", "-o", "f.png",
+            ]
+            .as_slice(),
             ["stagecut", "motion", "sp.json"].as_slice(),
             ["stagecut", "update", "check"].as_slice(),
         ] {
