@@ -337,7 +337,10 @@ fn rejects_output_and_alpha_sequence_same_directory() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(&alpha, &alias).unwrap();
     #[cfg(windows)]
-    std::os::windows::fs::symlink_dir(&alpha, &alias).unwrap();
+    if std::os::windows::fs::symlink_dir(&alpha, &alias).is_err() {
+        eprintln!("skipping symlink alias assertion: directory symlinks require elevated privileges");
+        return;
+    }
     let err = generate_matte(
         &path,
         &sp,
@@ -475,7 +478,7 @@ fn transparent_pixels_and_fallback_frames_have_zero_rgb() {
 
     // Low-confidence fallback must blank the whole frame, RGB included.
     let alpha0 = root.join("alpha-zero");
-    make_alpha_sequence(&alpha0, 32, 32, 5, 0);
+    make_alpha_sequence(&alpha0, 32, 32, 3, 0);
     let mut config = config;
     config.min_confidence = 0.45;
     config.max_fallback_ratio = 1.0;
@@ -486,7 +489,7 @@ fn transparent_pixels_and_fallback_frames_have_zero_rgb() {
         &config,
         MatteInput::AlphaSequence { directory: alpha0 },
         &fallback_dir,
-        500,
+        300,
         10,
     )
     .unwrap();
@@ -704,3 +707,113 @@ fn report_json_uses_correct_schema_name() {
     let parsed: Value = report;
     assert_eq!(parsed["schema"].as_str(), Some("stagecut.matte.v1"));
 }
+
+#[test]
+fn clip_end_ms_bounds_generated_graphic_and_explicit_duration() {
+    if !ffmpeg_available() {
+        eprintln!("skipping matting clip-bound test: ffmpeg unavailable");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    // 1000 ms source but the edit only keeps the first 300 ms.
+    make_source_video(&root.join("source.webm"), 160, 90, 10, 10);
+    make_alpha_sequence(&root.join("alpha"), 32, 32, 10, 255);
+    let mut sp = base_screenplay(root);
+    sp.edit.clips = vec![stagecut::screenplay::Clip {
+        start_ms: 0,
+        end_ms: 300,
+        speed: 1.0,
+    }];
+    let path = write_screenplay(root, &sp);
+    let config = sp.matting.clone().unwrap();
+    let out_dir = root.join("matte-frames");
+    let input = MatteInput::AlphaSequence {
+        directory: root.join("alpha"),
+    };
+
+    // Explicit duration beyond clip.end_ms must be rejected at the boundary.
+    let err = generate_matte(&path, &sp, &config, input.clone(), &out_dir, 500, 10)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("exceeds edit.clips[0].end_ms"), "{err}");
+    assert!(!out_dir.exists());
+
+    // Source 1000 ms on a 300 ms edit must clamp to clip.end_ms and compile cleanly.
+    let default_duration = 1000.min(sp.edit.clips[0].end_ms);
+    let report = generate_matte(&path, &sp, &config, input, &out_dir, default_duration, 10).unwrap();
+    assert_eq!(report.frames, 3);
+    let graphic = report.graphic.unwrap();
+    assert_eq!(graphic.end_ms, 300);
+    sp.edit.graphics.push(graphic);
+    let edited_path = write_screenplay(root, &sp);
+    let compiled = stagecut::model::CompiledStory::compile_auto(&sp, &edited_path);
+    assert!(compiled.is_ok(), "{:?}", compiled.err());
+}
+
+#[test]
+fn out_screenplay_atomically_replaces_existing_file() {
+    if !ffmpeg_available() {
+        eprintln!("skipping matting atomic screenplay test: ffmpeg unavailable");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    make_source_video(&root.join("source.webm"), 160, 90, 10, 3);
+    make_alpha_sequence(&root.join("alpha"), 32, 32, 3, 255);
+    let mut sp = base_screenplay(root);
+    sp.edit.clips[0].end_ms = 1000;
+    let path = write_screenplay(root, &sp);
+    let config = sp.matting.clone().unwrap();
+    let out_dir = root.join("matte-frames");
+    let report = generate_matte(
+        &path,
+        &sp,
+        &config,
+        MatteInput::AlphaSequence {
+            directory: root.join("alpha"),
+        },
+        &out_dir,
+        300,
+        10,
+    )
+    .unwrap();
+
+    // Exercise the CLI with --out-screenplay pointing at the original screenplay.
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_stagecut"))
+        .args([
+            "matte",
+            "--json",
+            path.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--alpha-sequence",
+            root.join("alpha").to_str().unwrap(),
+            "--out-screenplay",
+            path.to_str().unwrap(),
+            "--duration-ms",
+            "300",
+            "--fps",
+            "10",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "stagecut matte CLI failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    let edited: Screenplay = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(edited.edit.graphics.len(), 1);
+    assert_eq!(edited.edit.graphics[0].end_ms, report.graphic.unwrap().end_ms);
+    // No temporary JSON files should remain beside the replaced screenplay.
+    assert_eq!(
+        fs::read_dir(root)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+            .count(),
+        0
+    );
+}
+

@@ -1700,7 +1700,8 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
 
     let matting = sc_root
         .and_then(|v| v.get("matting"))
-        .and_then(|v| serde_json::from_value(v.clone()).ok());
+        .map(|v| serde_json::from_value(v.clone()).context("Invalid StageCut matting metadata"))
+        .transpose()?;
 
     Ok(Screenplay {
         version: 1,

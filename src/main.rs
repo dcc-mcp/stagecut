@@ -1450,7 +1450,15 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             }
             let video = resolve_matte_source(&sp, &screenplay, &config.source)?;
             let info = stagecut::media::inspect_video(&video)?;
-            let duration = duration_ms.unwrap_or_else(|| info.duration_ms.round() as i64);
+            let clip_limit = sp
+                .edit
+                .clips
+                .first()
+                .map(|clip| clip.end_ms)
+                .unwrap_or(i64::MAX);
+            let duration = duration_ms
+                .unwrap_or_else(|| info.duration_ms.round().min(clip_limit as f64) as i64)
+                .min(clip_limit);
             let input = match (alpha_sequence, onnx_program, onnx_model) {
                 (Some(directory), None, None) => MatteInput::AlphaSequence { directory },
                 (None, Some(program), Some(model)) => MatteInput::OnnxSidecar {
@@ -1468,9 +1476,24 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
                     edited.edit.graphics.push(graphic);
                 }
                 let rebased = rebase_screenplay_paths(&edited, &screenplay, &target)?;
-                let json = serde_json::to_string_pretty(&rebased)?;
-                std::fs::write(&target, json)
-                    .with_context(|| format!("Write {}", target.display()))?;
+                let target_dir = target
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                std::fs::create_dir_all(target_dir)
+                    .with_context(|| format!("Create output directory {}", target_dir.display()))?;
+                // Stage the JSON in the target directory and atomically rename it
+                // into place so an interrupted write cannot truncate an existing
+                // screenplay (including the input screenplay itself).
+                let mut tmp = tempfile::NamedTempFile::new_in(target_dir)
+                    .with_context(|| format!("Stage {}", target.display()))?;
+                serde_json::to_writer_pretty(&mut tmp, &rebased)
+                    .with_context(|| format!("Serialize {}", target.display()))?;
+                use std::io::Write;
+                tmp.flush()
+                    .with_context(|| format!("Flush {}", target.display()))?;
+                tmp.persist(&target)
+                    .with_context(|| format!("Replace {}", target.display()))?;
             }
             emit_json(&report, compact)?;
         }
@@ -1517,6 +1540,14 @@ fn relative_path_from(base: &std::path::Path, target: &std::path::Path) -> std::
     };
     let base_parts = norm(base);
     let target_parts = norm(target);
+    // Different Windows drive roots have no relative path between them.
+    if base_parts.first() != target_parts.first()
+        && base_parts
+            .first()
+            .is_some_and(|root| root.to_string_lossy().len() == 2 && root.to_string_lossy().ends_with(':'))
+    {
+        return target.to_path_buf();
+    }
     let common = base_parts
         .iter()
         .zip(&target_parts)
@@ -1969,6 +2000,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(same.recording.path, "media/source.webm");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_path_from_keeps_absolute_target_across_drives() {
+        let target = std::path::Path::new("D:/media/source.webm");
+        assert_eq!(relative_path_from(std::path::Path::new("C:/a/b"), target), target);
     }
 
     #[test]

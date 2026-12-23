@@ -150,10 +150,13 @@ pub fn generate_matte(
     if !screenplay.edit.scenes.is_empty() {
         bail!("matting requires a recording timeline without edit.scenes");
     }
+    let clip_limit_ms = validate_matte_clips(&screenplay.edit.clips)?;
+    if duration_ms > clip_limit_ms {
+        bail!("matting duration_ms {} exceeds edit.clips[0].end_ms {}", duration_ms, clip_limit_ms);
+    }
     let video_path = config.resolve_source(root, &screenplay.edit.sources, &screenplay.recording.path)?;
     let info = inspect_video(&video_path)?;
-    let clip_end = (duration_ms as f64).min(info.duration_ms);
-    validate_matte_clips(&screenplay.edit.clips)?;
+    let clip_end = (duration_ms as f64).min(info.duration_ms).min(clip_limit_ms as f64);
     if let MatteInput::AlphaSequence { directory } = &input {
         ensure_distinct_output(out_directory, directory)?;
     }
@@ -292,7 +295,14 @@ pub fn generate_matte(
                 roi_y,
                 source_crop,
             )?;
-            seal_redactions_in_roi(&mut roi, &opaque_redactions, story_ms, roi_x, roi_y);
+            seal_redactions_in_roi(
+                &mut roi,
+                &opaque_redactions,
+                screenplay.edit.style.redaction_style,
+                story_ms,
+                roi_x,
+                roi_y,
+            );
             // Transparent fallback and fully transparent pixels are completely
             // blank: matting is an effect, never a privacy mask.
             for (px, a) in roi.pixels_mut().zip(&softened) {
@@ -403,9 +413,10 @@ fn ensure_distinct_output(out_directory: &Path, alpha_directory: &Path) -> Resul
 }
 
 /// Validate the clip timeline for exact story-clock support: a single
-/// zero-origin, speed-one clip. Non-zero starts, cuts and retimed input are
-/// rejected at the boundary rather than emitting a misaligned graphic.
-fn validate_matte_clips(clips: &[Clip]) -> Result<()> {
+/// zero-origin, speed-one clip with a positive end. Non-zero starts, cuts and
+/// retimed input are rejected at the boundary rather than emitting a misaligned
+/// graphic. Returns the story-duration bound imposed by `edit.clips[0].end_ms`.
+fn validate_matte_clips(clips: &[Clip]) -> Result<i64> {
     if clips.len() != 1 {
         bail!("matting requires a single edit.clips entry; cuts are not supported");
     }
@@ -413,7 +424,10 @@ fn validate_matte_clips(clips: &[Clip]) -> Result<()> {
     if clip.start_ms != 0 || (clip.speed - 1.0).abs() > f64::EPSILON {
         bail!("matting requires edit.clips[0] with start_ms = 0 and speed = 1; retimed input is not supported");
     }
-    Ok(())
+    if clip.end_ms <= 0 {
+        bail!("matting requires edit.clips[0].end_ms to be positive");
+    }
+    Ok(clip.end_ms)
 }
 
 fn source_crop_for_matte(screenplay: &Screenplay, width: u32, height: u32) -> Crop {
@@ -512,11 +526,11 @@ fn guard_roi_redactions(
 fn seal_redactions_in_roi(
     roi: &mut RgbaImage,
     redactions: &[Redaction],
+    default: RedactionStyle,
     story_ms: f64,
     roi_x: u32,
     roi_y: u32,
 ) {
-    let default = RedactionStyle::Frosted;
     let offset_x = f64::from(roi_x);
     let offset_y = f64::from(roi_y);
     for red in redactions {
@@ -681,6 +695,7 @@ fn commit_staged_frames(staging: &Path, out_directory: &Path) -> Result<()> {
         stamp
     ));
     let mut moved = Vec::new();
+    let mut committed = Vec::new();
     let commit = (|| -> Result<()> {
         for entry in fs::read_dir(out_directory)? {
             let entry = entry?;
@@ -702,7 +717,9 @@ fn commit_staged_frames(staging: &Path, out_directory: &Path) -> Result<()> {
         for entry in fs::read_dir(staging)? {
             let entry = entry?;
             let name = entry.file_name();
-            fs::rename(entry.path(), out_directory.join(&name))?;
+            let to = out_directory.join(&name);
+            fs::rename(entry.path(), &to)?;
+            committed.push(to);
         }
         Ok(())
     })();
@@ -713,10 +730,15 @@ fn commit_staged_frames(staging: &Path, out_directory: &Path) -> Result<()> {
             Ok(())
         }
         Err(err) => {
+            // Remove newly committed frames before restoring the prior set.
+            for path in committed {
+                let _ = fs::remove_file(path);
+            }
             for (from, to) in moved.into_iter().rev() {
                 let _ = fs::rename(from, to);
             }
             let _ = fs::remove_dir_all(&backup);
+            let _ = fs::remove_dir_all(staging);
             Err(err)
         }
     }
