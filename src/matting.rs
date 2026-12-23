@@ -160,6 +160,13 @@ pub fn generate_matte(
     if let MatteInput::AlphaSequence { directory } = &input {
         ensure_distinct_output(out_directory, directory)?;
     }
+    let parent = out_directory.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("Create matte output parent {}", parent.display()))?;
+    let input_guard = match &input {
+        MatteInput::AlphaSequence { directory } => vec![std::path::absolute(directory)?],
+        MatteInput::OnnxSidecar { .. } => Vec::new(),
+    };
     let opaque_redactions = active_opaque_redactions(screenplay);
     let source_crop = source_crop_for_matte(screenplay, info.width, info.height);
     let camera = compile_camera_for_matte(
@@ -188,6 +195,31 @@ pub fn generate_matte(
         || roi_y.saturating_add(roi_h) > source_crop.y.saturating_add(source_crop.height)
     {
         bail!("matting.roi must lie inside edit.crop");
+    }
+    // A source-derived cutout is drawn at a fixed crop-to-canvas rectangle, so
+    // any active opaque redaction inside the ROI can be disclosed even when it
+    // falls outside the current camera view. Require every opaque redaction to
+    // be visible in the camera view throughout the frame's display interval.
+    let total_frames = ((clip_end / 1000.0) * f64::from(fps)).ceil().max(1.0) as usize;
+    let roi_rect = Rect {
+        x: f64::from(roi_x),
+        y: f64::from(roi_y),
+        width: f64::from(roi_w),
+        height: f64::from(roi_h),
+    };
+    for red in &opaque_redactions {
+        for frame in 0..total_frames {
+            let story_ms = ((frame as f64) * 1000.0 / f64::from(fps)).min(clip_end);
+            let display_end_ms = (((frame + 1) as f64) * 1000.0 / f64::from(fps)).min(clip_end);
+            if !redaction_overlaps_display(red, story_ms, display_end_ms) {
+                continue;
+            }
+            if rects_overlap(roi_rect, red.rect)
+                && !redaction_in_camera_view(red.rect, &camera, story_ms, source_crop)
+            {
+                bail!("matting.roi overlaps an opaque redaction outside the camera view; remove the overlap before extracting a cutout");
+            }
+        }
     }
 
     let source_kind = match &input {
@@ -221,9 +253,8 @@ pub fn generate_matte(
 
     // Stage frames beside the requested output directory so the fallback gate
     // can reject the batch without destroying previously emitted PNGs.
-    let parent = out_directory.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .with_context(|| format!("Create matte output parent {}", parent.display()))?;
+    let out_abs = std::path::absolute(out_directory)?;
+    let staged_frames = staging_frame_paths(out_directory, &out_abs)?;
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
@@ -240,7 +271,6 @@ pub fn generate_matte(
     fs::create_dir_all(&staging)
         .with_context(|| format!("Create staging directory {}", staging.display()))?;
     let staged = (|| -> Result<MatteReport> {
-        let total_frames = ((clip_end / 1000.0) * f64::from(fps)).ceil().max(1.0) as usize;
         let mut reader = VideoReader::open(&video_path)?;
         let mut frame_metrics = Vec::with_capacity(total_frames);
         let mut accepted_frames = 0usize;
@@ -310,8 +340,7 @@ pub fn generate_matte(
                 roi_y,
                 source_crop,
             )?;
-            seal_redactions_in_roi(
-                &mut roi,
+            let active = active_roi_redactions(
                 &opaque_redactions,
                 screenplay.edit.style.redaction_style,
                 story_ms,
@@ -319,6 +348,7 @@ pub fn generate_matte(
                 roi_x,
                 roi_y,
             );
+            seal_redactions_in_roi(&mut roi, &active);
             // Transparent fallback and fully transparent pixels are completely
             // blank: matting is an effect, never a privacy mask.
             for (px, a) in roi.pixels_mut().zip(&softened) {
@@ -412,7 +442,7 @@ pub fn generate_matte(
         }
     };
 
-    commit_staged_frames(&staging, out_directory)
+    commit_staged_frames(&staging, out_directory, &staged_frames, &input_guard)
         .with_context(|| format!("Commit matte frames to {}", out_directory.display()))?;
     Ok(report)
 }
@@ -426,6 +456,31 @@ fn ensure_distinct_output(out_directory: &Path, alpha_directory: &Path) -> Resul
         bail!("--output must not equal --alpha-sequence");
     }
     Ok(())
+}
+
+/// Collect owned PNG frame paths directly inside `out_directory`, resolving
+/// symlinks so an input directory reached through an alias is never treated as
+/// stale output.
+fn staging_frame_paths(out_directory: &Path, out_abs: &Path) -> Result<Vec<PathBuf>> {
+    let mut frames = Vec::new();
+    if !out_directory.is_dir() {
+        return Ok(frames);
+    }
+    let out_canonical = fs::canonicalize(out_abs).unwrap_or_else(|_| out_abs.to_path_buf());
+    let mut entries: Vec<PathBuf> = fs::read_dir(&out_canonical)?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<_>>()?;
+    entries.sort();
+    for path in entries {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+            && path.is_file()
+        {
+            frames.push(path);
+        }
+    }
+    Ok(frames)
 }
 
 /// Validate the clip timeline for exact story-clock support: a single
@@ -547,29 +602,50 @@ fn guard_roi_redactions(
 /// Seal source-space opaque redactions on a ROI before it is encoded into a
 /// shareable cutout. The final compositor still restores opaque masks over
 /// `edit.graphics`, but pre-sealing prevents raw pixels from leaking into the
-/// exported PNG sequence.
-fn seal_redactions_in_roi(
-    roi: &mut RgbaImage,
+/// exported PNG sequence. All opaque cores are sealed together before any
+/// filter samples neighbouring pixels, matching the renderer's batch ordering
+/// for frosted masks.
+fn active_roi_redactions(
     redactions: &[Redaction],
     default: RedactionStyle,
     story_ms: f64,
     display_end_ms: f64,
     roi_x: u32,
     roi_y: u32,
-) {
+) -> Vec<(Rect, RedactionStyle)> {
     let offset_x = f64::from(roi_x);
     let offset_y = f64::from(roi_y);
-    for red in redactions {
-        if !redaction_overlaps_display(red, story_ms, display_end_ms) {
-            continue;
+    redactions
+        .iter()
+        .filter(|red| redaction_overlaps_display(red, story_ms, display_end_ms))
+        .map(|red| {
+            (
+                Rect {
+                    x: red.rect.x - offset_x,
+                    y: red.rect.y - offset_y,
+                    width: red.rect.width,
+                    height: red.rect.height,
+                },
+                red.style.unwrap_or(default),
+            )
+        })
+        .collect()
+}
+
+fn seal_redactions_in_roi(roi: &mut RgbaImage, active: &[(Rect, RedactionStyle)]) {
+    // Seal all opaque cores before any filter samples adjacent pixels.
+    for (rect, _) in active {
+        crate::compositor::fill_opaque_rect(roi, *rect);
+    }
+    for (rect, style) in active {
+        if *style == RedactionStyle::Frosted {
+            crate::compositor::apply_frosted_redaction(roi, *rect);
         }
-        let rect = Rect {
-            x: red.rect.x - offset_x,
-            y: red.rect.y - offset_y,
-            width: red.rect.width,
-            height: red.rect.height,
-        };
-        crate::compositor::apply_redaction(roi, rect, red.style.unwrap_or(default));
+    }
+    for (rect, style) in active {
+        if *style == RedactionStyle::SolidBlack {
+            crate::compositor::fill_opaque_rect(roi, *rect);
+        }
     }
 }
 
@@ -701,11 +777,17 @@ fn graphic_binding(
     })
 }
 
-fn commit_staged_frames(staging: &Path, out_directory: &Path) -> Result<()> {
+fn commit_staged_frames(
+    staging: &Path,
+    out_directory: &Path,
+    prior_frames: &[PathBuf],
+    input_guard: &[PathBuf],
+) -> Result<()> {
     fs::create_dir_all(out_directory)
         .with_context(|| format!("Create matte output {}", out_directory.display()))?;
-    // Move prior PNGs into a sibling backup first: if any rename fails, restore
-    // them before returning so a failed rerun cannot leave a half-updated set.
+    // Move stale owned PNGs into a sibling backup first: if any rename fails,
+    // restore them before returning so a failed rerun cannot leave a
+    // half-updated set. Input paths and directories are never deleted.
     let parent = out_directory.parent().unwrap_or_else(|| Path::new("."));
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -720,30 +802,46 @@ fn commit_staged_frames(staging: &Path, out_directory: &Path) -> Result<()> {
         std::process::id(),
         stamp
     ));
+    let mut staged_names = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(staging)? {
+        staged_names.insert(entry?.file_name());
+    }
     let mut moved = Vec::new();
     let mut committed = Vec::new();
     let commit = (|| -> Result<()> {
-        for entry in fs::read_dir(out_directory)? {
-            let entry = entry?;
-            if entry
-                .path()
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-            {
-                if moved.is_empty() {
-                    fs::create_dir_all(&backup)?;
-                }
-                let name = entry.file_name();
-                let from = entry.path();
-                let to = backup.join(&name);
-                fs::rename(&from, &to)?;
-                moved.push((to, from));
+        for from in prior_frames {
+            let name = from
+                .file_name()
+                .ok_or_else(|| anyhow!("Matte frame missing file name"))?;
+            if staged_names.contains(name) || input_guard.iter().any(|input| input == from) {
+                continue;
             }
+            let canonical = fs::canonicalize(from).unwrap_or_else(|_| from.clone());
+            if input_guard
+                .iter()
+                .any(|input| canonical.starts_with(input) || input.starts_with(&canonical))
+            {
+                continue;
+            }
+            if moved.is_empty() {
+                fs::create_dir_all(&backup)?;
+            }
+            let to = backup.join(name);
+            fs::rename(from, &to)?;
+            moved.push((to, from.clone()));
         }
         for entry in fs::read_dir(staging)? {
             let entry = entry?;
             let name = entry.file_name();
             let to = out_directory.join(&name);
+            if to.exists() {
+                if moved.is_empty() {
+                    fs::create_dir_all(&backup)?;
+                }
+                let saved = backup.join(&name);
+                fs::rename(&to, &saved)?;
+                moved.push((saved, to.clone()));
+            }
             fs::rename(entry.path(), &to)?;
             committed.push(to);
         }

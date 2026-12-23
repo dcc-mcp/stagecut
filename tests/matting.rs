@@ -863,6 +863,94 @@ fn redaction_between_matte_samples_is_sealed() {
 }
 
 #[test]
+fn opaque_redaction_outside_camera_view_is_not_baked_into_cutout() {
+    if !ffmpeg_available() {
+        eprintln!("skipping matting camera redaction test: ffmpeg unavailable");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    make_colored_source_video(&root.join("source.webm"), 160, 90, 10, 3);
+    make_alpha_sequence(&root.join("alpha"), 32, 32, 3, 255);
+    let mut sp = base_screenplay(root);
+    // Camera centered at (120, 45) with zoom 2 excludes (0,0)-(32,32), but
+    // that region lies inside the extracted ROI and must not leak into PNGs.
+    sp.edit.camera = vec![stagecut::screenplay::Camera {
+        at_ms: 0,
+        center: stagecut::screenplay::Point { x: 120.0, y: 45.0 },
+        zoom: 2.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        perspective: 1200.0,
+    }];
+    sp.edit.redactions.push(stagecut::screenplay::Redaction {
+        start_ms: 0,
+        end_ms: 300,
+        rect: stagecut::screenplay::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 16.0,
+            height: 16.0,
+        },
+        style: Some(stagecut::screenplay::RedactionStyle::SolidBlack),
+        strength: None,
+        label: None,
+    });
+    let path = write_screenplay(root, &sp);
+    let config = sp.matting.clone().unwrap();
+    let out_dir = root.join("matte-frames");
+    let err = generate_matte(
+        &path,
+        &sp,
+        &config,
+        MatteInput::AlphaSequence {
+            directory: root.join("alpha"),
+        },
+        &out_dir,
+        300,
+        10,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("opaque redaction"), "{err}");
+    assert!(!out_dir.exists());
+}
+
+#[test]
+fn nested_alpha_sequence_is_never_deleted_as_stale_output() {
+    if !ffmpeg_available() {
+        eprintln!("skipping matting nested alpha test: ffmpeg unavailable");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    make_source_video(&root.join("source.webm"), 160, 90, 10, 3);
+    let out_dir = root.join("matte-frames");
+    let alpha_dir = out_dir.join("input.png");
+    make_alpha_sequence(&alpha_dir, 32, 32, 3, 255);
+    let sp = base_screenplay(root);
+    let path = write_screenplay(root, &sp);
+    let config = sp.matting.clone().unwrap();
+    let report = generate_matte(
+        &path,
+        &sp,
+        &config,
+        MatteInput::AlphaSequence {
+            directory: alpha_dir.clone(),
+        },
+        &out_dir,
+        300,
+        10,
+    )
+    .unwrap();
+    assert_eq!(report.output_frames, 3);
+    assert!(alpha_dir.is_dir(), "alpha input directory was deleted");
+    assert!(alpha_dir.join("1.png").is_file());
+    for i in 1..=3 {
+        assert!(out_dir.join(format!("{i}.png")).is_file());
+    }
+}
+
+#[test]
 fn matting_rejects_roi_outside_edit_crop() {
     if !ffmpeg_available() {
         eprintln!("skipping matting crop containment test: ffmpeg unavailable");
