@@ -2294,7 +2294,7 @@ fn render_multi_scene_frame(
                         crate::transitions::TransitionOptions {
                             softness: tr.softness,
                             motion_blur: tr.motion_blur,
-                            ..Default::default()
+                            cubic_zoom_easing: tr.cubic_zoom_easing,
                         },
                     );
                 }
@@ -2326,7 +2326,7 @@ fn apply_clip_transition_if_active(
                 let opts = crate::transitions::TransitionOptions {
                     softness: tr.softness,
                     motion_blur: tr.motion_blur,
-                    ..Default::default()
+                    cubic_zoom_easing: tr.cubic_zoom_easing,
                 };
                 if story_ms < cut_ms {
                     // Blend current outgoing clip toward incoming clip head

@@ -1206,7 +1206,6 @@ impl CompiledStory {
                             .min(source_end);
                     cf.outgoing_trim_ms = (out_clip.source_start_ms.max(source_start), source_end);
                     cf.incoming_trim_ms = (in_clip.source_start_ms.max(source_start), source_end);
-                    shift_crossfade_source_centers(&mut cf, center_ms);
                     cf
                 })
             })

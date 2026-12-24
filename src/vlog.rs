@@ -144,6 +144,7 @@ pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
                 duration_ms: if idx % 2 == 1 { 260 } else { 320 },
                 softness: None,
                 motion_blur: None,
+                cubic_zoom_easing: false,
             })
         };
 

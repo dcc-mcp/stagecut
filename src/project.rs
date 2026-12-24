@@ -853,6 +853,7 @@ pub fn apply_commands(
                                 duration_ms: dur,
                                 softness: None,
                                 motion_blur: None,
+                                cubic_zoom_easing: false,
                             },
                             fps,
                         )));

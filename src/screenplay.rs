@@ -1555,6 +1555,9 @@ pub struct TransitionSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0, max = 1.0))]
     pub motion_blur: Option<f32>,
+    /// Opt in to cubic in/out easing for `ZoomThrough` (default false preserves the original curve).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cubic_zoom_easing: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1581,6 +1584,9 @@ pub struct ClipTransition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0, max = 3000))]
     pub audio_crossfade_ms: Option<u32>,
+    /// Opt in to cubic in/out easing for `ZoomThrough` (default false preserves the original curve).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cubic_zoom_easing: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]

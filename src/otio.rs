@@ -406,6 +406,7 @@ impl Transition {
                 "duration_ms": spec.duration_ms,
                 "softness": spec.softness,
                 "motion_blur": spec.motion_blur,
+                "cubic_zoom_easing": spec.cubic_zoom_easing,
                 "audio_crossfade_ms": audio_crossfade_ms
             }),
         );
@@ -439,6 +440,10 @@ impl Transition {
             duration_ms: dur_ms.clamp(50, 3000),
             softness: sc.and_then(|v| v.get("softness")).and_then(Value::as_f64).map(|v| v as f32),
             motion_blur: sc.and_then(|v| v.get("motion_blur")).and_then(Value::as_f64).map(|v| v as f32),
+            cubic_zoom_easing: sc
+                .and_then(|v| v.get("cubic_zoom_easing"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         }
     }
 
@@ -1217,6 +1222,7 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
                                 duration_ms: ct.duration_ms,
                                 softness: ct.softness,
                                 motion_blur: ct.motion_blur,
+                                cubic_zoom_easing: ct.cubic_zoom_easing,
                             },
                             fps,
                             ct.audio_crossfade_ms,
@@ -1540,6 +1546,7 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
                             duration_ms: spec.duration_ms,
                             softness: spec.softness,
                             motion_blur: spec.motion_blur,
+                            cubic_zoom_easing: spec.cubic_zoom_easing,
                             audio_crossfade_ms: Some(audio_ms),
                         });
                     }
@@ -1993,5 +2000,30 @@ mod tests {
         assert_eq!(exported.edit.clip_transitions.len(), 1);
         assert_eq!(exported.edit.clip_transitions[0].after_clip, 1);
         assert_eq!(exported.edit.clip_transitions[0].audio_crossfade_ms, Some(250));
+    }
+
+    #[test]
+    fn cubic_zoom_easing_survives_otio_roundtrip() {
+        let sp: Screenplay = serde_json::from_value(json!({
+            "version": 1,
+            "edit": {
+                "cover": { "at_ms": 0 },
+                "scenes": [
+                    { "kind": "card", "duration_ms": 1000, "card": { "kind": "title_card", "title": "A" } },
+                    { "kind": "card", "duration_ms": 1000, "card": { "kind": "title_card", "title": "B" },
+                      "transition_in": { "kind": "zoom_through", "duration_ms": 300,
+                                         "cubic_zoom_easing": true } }
+                ]
+            },
+            "render": { "preset": "wechat", "fps": 30, "fit": true }
+        }))
+        .unwrap();
+        let exported = otio_to_screenplay(&otio_from_screenplay(&sp, None)).unwrap();
+        match &exported.edit.scenes[1] {
+            crate::screenplay::Scene::Card { transition_in, .. } => {
+                assert_eq!(transition_in.unwrap().cubic_zoom_easing, true);
+            }
+            other => panic!("expected card scene, got {other:?}"),
+        }
     }
 }
