@@ -4,6 +4,38 @@
 
 StageCut turns marked screenshots and keywords into timed spotlights, camera moves and highlights. The walkthrough shows desktop framing, double-click feedback and shortcut keys using edited Chrome capture frames.
 
+## [0.13.0](https://github.com/dcc-mcp/stagecut/compare/v0.12.0...v0.13.0) (2026-12-24)
+
+
+### Features
+
+* **audio:** add opt-in deterministic audio polish for promotional copies ([#61](https://github.com/dcc-mcp/stagecut/issues/61)) ([d58322d](https://github.com/dcc-mcp/stagecut/commit/d58322dd35f6cb2356f39e614deccf59d12fdb01))
+* **compositing:** polish transitions, linear-light grading and audio crossfades ([e9cc1d0](https://github.com/dcc-mcp/stagecut/commit/e9cc1d08e19a9b7bbb62c0ac3e9e91a7b5231d20))
+* **compositing:** polish transitions, linear-light grading and audio crossfades ([25e414a](https://github.com/dcc-mcp/stagecut/commit/25e414a48e636e6adf33eb78974e9c3dc25693c2))
+* evidence-aware smart cuts and per-scene cadence reporting ([#60](https://github.com/dcc-mcp/stagecut/issues/60)) ([4ba2124](https://github.com/dcc-mcp/stagecut/commit/4ba2124e83039bae8f4dffef0eda70811c60ba3d))
+* **matting:** add opt-in subject matting and transparent overlays ([ed6ff09](https://github.com/dcc-mcp/stagecut/commit/ed6ff096bf2d4b2e2e369ea7b2d32e6b086c0f8f))
+* **matting:** add opt-in subject matting and transparent overlays ([f46129f](https://github.com/dcc-mcp/stagecut/commit/f46129fa38e0d771f3b26a8d7bcfa30e704e9f56))
+
+
+### Bug Fixes
+
+* **compositing:** address review findings on blurs, audio crossfades and grading ([5dd2564](https://github.com/dcc-mcp/stagecut/commit/5dd2564c66c1da8dd9af87afde8e90467d205324))
+* **compositing:** address review findings on crossfades, grading and transitions ([456a1a0](https://github.com/dcc-mcp/stagecut/commit/456a1a074150cc0baacbab09aef1b4b2e31de9a3))
+* **compositing:** address second-round review findings on parity and crossfades ([598cbfa](https://github.com/dcc-mcp/stagecut/commit/598cbfa78d6027d09a498122104326dbbf581e9f))
+* **compositing:** correct clipped crossfade centers and alpha compositing ([ae91060](https://github.com/dcc-mcp/stagecut/commit/ae910603cdef8dee5bae03cf438e49bd037d5513))
+* **compositing:** expose cubic zoom easing and avoid double-shifting v1 crossfade ([0beee67](https://github.com/dcc-mcp/stagecut/commit/0beee67b74da0144028135662da9abcffb099c58))
+* **compositing:** use real overlapping audio crossfades and validate v2 transitions ([7978f1b](https://github.com/dcc-mcp/stagecut/commit/7978f1b890ea161419fa36347c96df08c1c14c04))
+* **compositing:** wire v1 crossfades and fix windowed overlap alignment ([96e7b1c](https://github.com/dcc-mcp/stagecut/commit/96e7b1c0a066a21d87478ebe74bed7d62ddbc539))
+* **matting:** align FFmpeg test guard with bundled runtime ([174f251](https://github.com/dcc-mcp/stagecut/commit/174f251cbd48e7d2810be4f636aad7205a820da6))
+* **matting:** bound clip duration and replace screenplay atomically ([39ea89b](https://github.com/dcc-mcp/stagecut/commit/39ea89b8088632d0fd84bc3a17582c1363486f47))
+* **matting:** handle bare relative output directory and guard paths ([5f24ca4](https://github.com/dcc-mcp/stagecut/commit/5f24ca4be6dc92ab3e6b8321e034483ee907492d))
+* **matting:** harden alpha safety, redaction exposure, and timeline contract ([1a5cfde](https://github.com/dcc-mcp/stagecut/commit/1a5cfde65138dc7c134bde97b3bbd49359d2c288))
+* **matting:** keep smart_cut test fixture aligned with screenplay field ([deebc2e](https://github.com/dcc-mcp/stagecut/commit/deebc2e802894efe8dc6337b9bfe7d61243efd42))
+* **matting:** protect cutouts from redaction leaks and preserve alpha inputs ([30058e0](https://github.com/dcc-mcp/stagecut/commit/30058e0ce7170544c69c9493826fc68eae58ad65))
+* **matting:** resolve edit.sources, bind canvas graphics, and guard fallback ([c30c863](https://github.com/dcc-mcp/stagecut/commit/c30c8636d9005f531bc1952f91e1778c1fc2f1f5))
+* **matting:** tighten redaction intervals, ROI bounds, camera keys, and path rebasing ([64420b4](https://github.com/dcc-mcp/stagecut/commit/64420b4327d69870b97c900e677c145e94bf6479))
+* **matting:** trigger PR head refresh ([b3374a8](https://github.com/dcc-mcp/stagecut/commit/b3374a8655bcb62ade11bd00bf4e6a5a808dfa8c))
+
 ## [0.12.0](https://github.com/dcc-mcp/stagecut/compare/v0.11.1...v0.12.0) (2026-12-20)
 
 
