@@ -8,10 +8,10 @@ use image::imageops::{overlay, replace, resize, FilterType};
 use image::{DynamicImage, RgbaImage};
 
 use crate::scaling::Crop;
-use crate::screenplay::{Graphic, GraphicSource, MAX_FPS};
+use crate::screenplay::{Graphic, GraphicSource, LayerBlendMode, MAX_FPS};
 
 #[derive(Debug, Clone)]
-pub(crate) struct GraphicLayer {
+pub struct GraphicLayer {
     start_ms: i64,
     end_ms: i64,
     rect: Crop,
@@ -20,7 +20,7 @@ pub(crate) struct GraphicLayer {
 }
 
 impl GraphicLayer {
-    pub(crate) fn compile(
+    pub fn compile(
         graphic: &Graphic,
         root: &Path,
         width: u32,
@@ -120,20 +120,25 @@ pub(crate) fn sequence_frames(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(numbered.into_iter().map(|(_, path)| path).collect())
 }
 
-pub(crate) struct Graphics<'a> {
+pub struct Graphics<'a> {
     layers: &'a [GraphicLayer],
     cache: Vec<Option<(usize, RgbaImage, bool)>>,
 }
 
 impl<'a> Graphics<'a> {
-    pub(crate) fn new(layers: &'a [GraphicLayer]) -> Self {
+    pub fn new(layers: &'a [GraphicLayer]) -> Self {
         Self {
             layers,
             cache: vec![None; layers.len()],
         }
     }
 
-    pub(crate) fn draw(&mut self, out: &mut RgbaImage, story_ms: f64) -> Result<()> {
+    pub fn draw(
+        &mut self,
+        out: &mut RgbaImage,
+        story_ms: f64,
+        blend: LayerBlendMode,
+    ) -> Result<()> {
         for (layer, cached) in self.layers.iter().zip(&mut self.cache) {
             if story_ms < layer.start_ms as f64 || story_ms >= layer.end_ms as f64 {
                 *cached = None;
@@ -155,14 +160,85 @@ impl<'a> Graphics<'a> {
                 *cached = Some((index, pixels, opaque));
             }
             if let Some((_, pixels, opaque)) = cached {
-                if *opaque {
+                if *opaque && blend == LayerBlendMode::Over {
                     replace(out, pixels, layer.rect.x.into(), layer.rect.y.into());
-                } else {
+                } else if blend == LayerBlendMode::Over {
                     overlay(out, pixels, layer.rect.x.into(), layer.rect.y.into());
+                } else {
+                    blend_linear_layer(out, pixels, layer.rect.x, layer.rect.y, blend);
                 }
             }
         }
         Ok(())
+    }
+}
+
+/// sRGB transfer functions used only for opt-in linear-light overlay blending.
+#[inline]
+fn srgb_to_linear(u8_value: u8) -> f32 {
+    let v = u8_value as f32 / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb(v: f32) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let s = if v <= 0.0031308 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn blend_linear_layer(
+    out: &mut RgbaImage,
+    pixels: &RgbaImage,
+    left: u32,
+    top: u32,
+    blend: LayerBlendMode,
+) {
+    for (y, row) in pixels.rows().enumerate() {
+        let oy = top + y as u32;
+        if oy >= out.height() {
+            break;
+        }
+        for (x, src) in row.enumerate() {
+            let ox = left + x as u32;
+            if ox >= out.width() || src[3] == 0 {
+                continue;
+            }
+            let dst = out.get_pixel_mut(ox, oy);
+            // Premultiplied linear-light "over": both source and destination alpha
+            // weight the blend so hidden colors in a transparent destination cannot
+            // leak into an opaque result.
+            let sa = src[3] as f32 / 255.0;
+            let da = dst[3] as f32 / 255.0;
+            let out_a = sa + da * (1.0 - sa);
+            for c in 0..3 {
+                let db = srgb_to_linear(dst[c]);
+                let sb = srgb_to_linear(src[c]);
+                let blended = match blend {
+                    LayerBlendMode::Over => sb,
+                    LayerBlendMode::LinearScreen => 1.0 - (1.0 - db) * (1.0 - sb),
+                    LayerBlendMode::LinearMultiply => db * sb,
+                };
+                // W3C premultiplied compositing: destination RGB contributes only
+                // where destination alpha is present, and the blended term is
+                // weighted by the overlap of both alphas.
+                let premul = sb * sa * (1.0 - da) + db * da * (1.0 - sa) + blended * sa * da;
+                dst[c] = if out_a > 1e-6 {
+                    linear_to_srgb((premul / out_a).clamp(0.0, 1.0))
+                } else {
+                    0
+                };
+            }
+            dst[3] = 255;
+        }
     }
 }
 
@@ -205,5 +281,44 @@ mod tests {
         input.put_pixel(0, 0, Rgba([255, 0, 0, 255]));
         let scaled = resize_graphic(input, 1, 1);
         assert_eq!(*scaled.get_pixel(0, 0), Rgba([255, 0, 0, 128]));
+    }
+
+    fn blend_one(dst: Rgba<u8>, src: Rgba<u8>, blend: LayerBlendMode) -> Rgba<u8> {
+        let mut out = RgbaImage::from_pixel(1, 1, dst);
+        blend_linear_layer(
+            &mut out,
+            &RgbaImage::from_pixel(1, 1, src),
+            0,
+            0,
+            blend,
+        );
+        *out.get_pixel(0, 0)
+    }
+
+    #[test]
+    fn linear_layer_blend_does_not_leak_hidden_destination_rgb() {
+        let hidden_red = Rgba([255, 0, 0, 0]);
+        let opaque_black = Rgba([0, 0, 0, 255]);
+        for blend in [
+            LayerBlendMode::Over,
+            LayerBlendMode::LinearScreen,
+            LayerBlendMode::LinearMultiply,
+        ] {
+            assert_eq!(
+                blend_one(hidden_red, opaque_black, blend),
+                opaque_black,
+                "{blend:?} leaked hidden destination RGB"
+            );
+        }
+        // Semi-transparent destination contributes only its weighted alpha.
+        let out = blend_one(Rgba([255, 0, 0, 128]), opaque_black, LayerBlendMode::LinearScreen);
+        assert_eq!(out[3], 255);
+        // With 50% destination alpha, the hidden red contributes half of its linear value.
+        assert_eq!(out[0], 188, "unexpected semi-transparent blend: {out:?}");
+        // Opaque destination keeps the exact pre-existing blend result.
+        assert_eq!(
+            blend_one(Rgba([255, 0, 0, 255]), opaque_black, LayerBlendMode::LinearScreen),
+            Rgba([255, 0, 0, 255])
+        );
     }
 }

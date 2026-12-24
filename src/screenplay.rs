@@ -1413,6 +1413,36 @@ pub struct ColorGrade {
     #[serde(default)]
     #[schemars(range(min = 0.0, max = 1.0))]
     pub halation: f32,
+    /// Optional white-balance correction in `0.0..=1.0`. Neutral gray (0.5) leaves UI colors intact;
+    /// values above 0.5 warm the highlights and cool the shadows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub white_balance: Option<f32>,
+    /// Optional filmic highlight roll-off in `0.0..=1.0` applied after exposure.
+    /// Zero is off; positive values compress highlights smoothly toward white without clipping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub highlight_rolloff: Option<f32>,
+    /// Optional linear-light sRGB blend mode for graphic overlays.
+    /// Omit to keep the existing sRGB over operator and preserve UI colors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_blend: Option<LayerBlendMode>,
+    /// Optional ASC CDL (Slope / Offset / Power / Saturation) applied in linear light
+    /// before the 3D LUT. Omit for identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdl: Option<crate::effects::lut3d::AscCdl>,
+}
+
+/// Opt-in overlay blend modes. Default is plain sRGB over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerBlendMode {
+    #[default]
+    Over,
+    /// Linear-light additive screen, suitable for luminous overlays and mattes.
+    LinearScreen,
+    /// Linear-light multiply, suitable for shadow shading and vignette mattes.
+    LinearMultiply,
 }
 
 impl Default for ColorGrade {
@@ -1428,6 +1458,10 @@ impl Default for ColorGrade {
             vignette: 0.0,
             grain: 0.0,
             halation: 0.0,
+            white_balance: None,
+            highlight_rolloff: None,
+            layer_blend: None,
+            cdl: None,
         }
     }
 }
@@ -1503,7 +1537,7 @@ pub enum TransitionKind {
     DipToWhite,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TransitionSpec {
     #[serde(default)]
@@ -1511,9 +1545,22 @@ pub struct TransitionSpec {
     #[serde(default = "default_transition_ms")]
     #[schemars(range(min = 50, max = 3000))]
     pub duration_ms: u32,
+    /// Optional soft edge width for wipe/reveal transitions in 0..=0.25 of the canvas.
+    /// Omit to use the kind's calibrated default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 0.25))]
+    pub softness: Option<f32>,
+    /// Optional motion-blur strength during slides and whip pans in 0..=1.
+    /// Omit to use the kind's calibrated default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub motion_blur: Option<f32>,
+    /// Opt in to cubic in/out easing for `ZoomThrough` (default false preserves the original curve).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cubic_zoom_easing: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ClipTransition {
     /// Zero-based index of the clip after which this transition applies.
@@ -1523,6 +1570,23 @@ pub struct ClipTransition {
     #[serde(default = "default_transition_ms")]
     #[schemars(range(min = 50, max = 3000))]
     pub duration_ms: u32,
+    /// Optional soft edge width for wipe/reveal transitions in 0..=0.25 of the canvas.
+    /// Omit to use the kind's calibrated default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 0.25))]
+    pub softness: Option<f32>,
+    /// Optional motion-blur strength during slides and whip pans in 0..=1.
+    /// Omit to use the kind's calibrated default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub motion_blur: Option<f32>,
+    /// Equal-power audio crossfade duration across the cut in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 3000))]
+    pub audio_crossfade_ms: Option<u32>,
+    /// Opt in to cubic in/out easing for `ZoomThrough` (default false preserves the original curve).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cubic_zoom_easing: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]

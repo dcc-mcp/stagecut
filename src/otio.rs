@@ -386,6 +386,15 @@ pub struct Transition {
 
 impl Transition {
     pub fn from_stagecut(id: &str, spec: TransitionSpec, rate: f64) -> Self {
+        Self::from_stagecut_with_audio(id, spec, rate, None)
+    }
+
+    pub fn from_stagecut_with_audio(
+        id: &str,
+        spec: TransitionSpec,
+        rate: f64,
+        audio_crossfade_ms: Option<u32>,
+    ) -> Self {
         let half_s = (spec.duration_ms as f64 / 2000.0).max(0.025);
         let kind_val = serde_json::to_value(spec.kind).unwrap_or_else(|_| json!("crossfade"));
         let mut metadata = Map::new();
@@ -394,7 +403,11 @@ impl Transition {
             json!({
                 "id": id,
                 "transition_kind": kind_val,
-                "duration_ms": spec.duration_ms
+                "duration_ms": spec.duration_ms,
+                "softness": spec.softness,
+                "motion_blur": spec.motion_blur,
+                "cubic_zoom_easing": spec.cubic_zoom_easing,
+                "audio_crossfade_ms": audio_crossfade_ms
             }),
         );
         Self {
@@ -425,7 +438,21 @@ impl Transition {
         TransitionSpec {
             kind,
             duration_ms: dur_ms.clamp(50, 3000),
+            softness: sc.and_then(|v| v.get("softness")).and_then(Value::as_f64).map(|v| v as f32),
+            motion_blur: sc.and_then(|v| v.get("motion_blur")).and_then(Value::as_f64).map(|v| v as f32),
+            cubic_zoom_easing: sc
+                .and_then(|v| v.get("cubic_zoom_easing"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         }
+    }
+
+    pub fn stagecut_audio_crossfade_ms(&self) -> Option<u32> {
+        self.metadata
+            .get("stagecut")
+            .and_then(|v| v.get("audio_crossfade_ms"))
+            .and_then(Value::as_u64)
+            .map(|v| v.min(3000) as u32)
     }
 }
 
@@ -1001,11 +1028,14 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
                     | Scene::Diagram { transition_in, .. } => *transition_in,
                 };
                 if let Some(spec) = tr {
-                    v1.children.push(TrackItem::Transition(Transition::from_stagecut(
-                        &format!("tr_{:02}", idx),
-                        spec,
-                        fps,
-                    )));
+                    v1.children.push(TrackItem::Transition(
+                        Transition::from_stagecut_with_audio(
+                            &format!("tr_{:02}", idx),
+                            spec,
+                            fps,
+                            None,
+                        ),
+                    ));
                 }
             }
             match scene {
@@ -1184,14 +1214,20 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
                     .iter()
                     .find(|t| t.after_clip + 1 == idx)
                 {
-                    v1.children.push(TrackItem::Transition(Transition::from_stagecut(
-                        &format!("tr_{:02}", idx),
-                        TransitionSpec {
-                            kind: ct.kind,
-                            duration_ms: ct.duration_ms,
-                        },
-                        fps,
-                    )));
+                    v1.children.push(TrackItem::Transition(
+                        Transition::from_stagecut_with_audio(
+                            &format!("tr_{:02}", idx),
+                            TransitionSpec {
+                                kind: ct.kind,
+                                duration_ms: ct.duration_ms,
+                                softness: ct.softness,
+                                motion_blur: ct.motion_blur,
+                                cubic_zoom_easing: ct.cubic_zoom_easing,
+                            },
+                            fps,
+                            ct.audio_crossfade_ms,
+                        ),
+                    ));
                 }
             }
             let dur_ms = (c.end_ms - c.start_ms).max(100);
@@ -1437,7 +1473,6 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
                 clean.remove("id");
                 clean.remove("enabled");
                 clean.remove("engine");
-                clean.remove("cdl");
                 match eff.effect_name.as_str() {
                     "stagecut.color_grade.v1" => {
                         if let Ok(cg) = serde_json::from_value::<ColorGrade>(Value::Object(clean)) {
@@ -1484,14 +1519,16 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
     // Extract V1 scenes and media sources
     let mut sources: BTreeMap<String, Recording> = BTreeMap::new();
     let mut scenes: Vec<Scene> = Vec::new();
-    let mut pending_transition: Option<TransitionSpec> = None;
+    let mut clip_transitions: Vec<crate::screenplay::ClipTransition> = Vec::new();
+    let mut pending_transition: Option<(Option<TransitionSpec>, Option<u32>)> = None;
     let mut src_counter = 0usize;
 
     if let Some(v1) = timeline.track_by_role("primary_video") {
         for item in &v1.children {
             match item {
                 TrackItem::Transition(t) => {
-                    pending_transition = Some(t.stagecut_spec());
+                    pending_transition =
+                        Some((Some(t.stagecut_spec()), t.stagecut_audio_crossfade_ms()));
                 }
                 TrackItem::Gap(_) => {}
                 TrackItem::Clip(c) => {
@@ -1500,7 +1537,19 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
                         .and_then(|v| v.get("scene_kind"))
                         .and_then(Value::as_str)
                         .unwrap_or("clip");
-                    let transition_in = pending_transition.take();
+                    let (transition_in, audio_crossfade_ms) =
+                        pending_transition.take().unwrap_or((None, None));
+                    if let (Some(spec), Some(audio_ms)) = (transition_in, audio_crossfade_ms) {
+                        clip_transitions.push(crate::screenplay::ClipTransition {
+                            after_clip: scenes.len().saturating_sub(1),
+                            kind: spec.kind,
+                            duration_ms: spec.duration_ms,
+                            softness: spec.softness,
+                            motion_blur: spec.motion_blur,
+                            cubic_zoom_easing: spec.cubic_zoom_easing,
+                            audio_crossfade_ms: Some(audio_ms),
+                        });
+                    }
 
                     if scene_kind == "generator" {
                         if let Some(mut s) = sc
@@ -1727,7 +1776,7 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
             style,
             fade_in_ms,
             fade_out_ms,
-            clip_transitions: Vec::new(),
+            clip_transitions,
             camera_auto: None,
             luts: overlays.luts,
             color: global_color,
@@ -1892,5 +1941,89 @@ mod tests {
             Some(StylizePreset::ValorantGraphic)
         );
         assert_eq!(exported.render.preset, Some(RenderPreset::Wechat));
+    }
+
+    #[test]
+    fn v1_audio_crossfade_survives_otio_roundtrip() {
+        let sp: Screenplay = serde_json::from_value(json!({
+            "version": 1,
+            "recording": { "path": "media/demo.mp4" },
+            "edit": {
+                "cover": { "at_ms": 0 },
+                "clips": [
+                    { "start_ms": 0, "end_ms": 1000 },
+                    { "start_ms": 1000, "end_ms": 2000 }
+                ],
+                "clip_transitions": [{
+                    "after_clip": 0,
+                    "kind": "wipe_right",
+                    "duration_ms": 300,
+                    "softness": 0.1,
+                    "audio_crossfade_ms": 250
+                }]
+            },
+            "render": { "preset": "wechat", "fps": 30, "fit": true }
+        }))
+        .unwrap();
+        let tl = otio_from_screenplay(&sp, Some("Audio Crossfade"));
+        let exported = otio_to_screenplay(&tl).unwrap();
+        assert_eq!(exported.edit.clip_transitions.len(), 1);
+        let tr = &exported.edit.clip_transitions[0];
+        assert_eq!(tr.after_clip, 0);
+        assert_eq!(tr.audio_crossfade_ms, Some(250));
+        assert_eq!(tr.softness, Some(0.1));
+    }
+
+    #[test]
+    fn skipped_boundary_keeps_correct_after_clip_index() {
+        let sp: Screenplay = serde_json::from_value(json!({
+            "version": 1,
+            "recording": { "path": "media/demo.mp4" },
+            "edit": {
+                "cover": { "at_ms": 0 },
+                "clips": [
+                    { "start_ms": 0, "end_ms": 1000 },
+                    { "start_ms": 1000, "end_ms": 2000 },
+                    { "start_ms": 2000, "end_ms": 3000 }
+                ],
+                "clip_transitions": [{
+                    "after_clip": 1,
+                    "kind": "crossfade",
+                    "duration_ms": 300,
+                    "audio_crossfade_ms": 250
+                }]
+            },
+            "render": { "preset": "wechat", "fps": 30, "fit": true }
+        }))
+        .unwrap();
+        let exported = otio_to_screenplay(&otio_from_screenplay(&sp, None)).unwrap();
+        assert_eq!(exported.edit.clip_transitions.len(), 1);
+        assert_eq!(exported.edit.clip_transitions[0].after_clip, 1);
+        assert_eq!(exported.edit.clip_transitions[0].audio_crossfade_ms, Some(250));
+    }
+
+    #[test]
+    fn cubic_zoom_easing_survives_otio_roundtrip() {
+        let sp: Screenplay = serde_json::from_value(json!({
+            "version": 1,
+            "edit": {
+                "cover": { "at_ms": 0 },
+                "scenes": [
+                    { "kind": "card", "duration_ms": 1000, "card": { "kind": "title_card", "title": "A" } },
+                    { "kind": "card", "duration_ms": 1000, "card": { "kind": "title_card", "title": "B" },
+                      "transition_in": { "kind": "zoom_through", "duration_ms": 300,
+                                         "cubic_zoom_easing": true } }
+                ]
+            },
+            "render": { "preset": "wechat", "fps": 30, "fit": true }
+        }))
+        .unwrap();
+        let exported = otio_to_screenplay(&otio_from_screenplay(&sp, None)).unwrap();
+        match &exported.edit.scenes[1] {
+            crate::screenplay::Scene::Card { transition_in, .. } => {
+                assert_eq!(transition_in.unwrap().cubic_zoom_easing, true);
+            }
+            other => panic!("expected card scene, got {other:?}"),
+        }
     }
 }

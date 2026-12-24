@@ -720,6 +720,9 @@ pub fn build_reference_template(analysis: &ReferenceAnalysis, id: &str) -> Templ
         vignette: None,
         grain: None,
         halation: None,
+        white_balance: None,
+        highlight_rolloff: None,
+        layer_blend: None,
         cdl: None,
     });
 
