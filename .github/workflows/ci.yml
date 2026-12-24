@@ -56,8 +56,10 @@ jobs:
               curl -fsSL "$base/$archive" -o "$RUNNER_TEMP/$archive"
               curl -fsSL "$base/SHA256SUMS.txt" -o "$RUNNER_TEMP/SHA256SUMS.txt"
               (cd "$RUNNER_TEMP" && grep "  $archive\$" SHA256SUMS.txt | sha256sum -c -)
-              powershell -NoProfile -Command "Expand-Archive -LiteralPath '$RUNNER_TEMP/$archive' -DestinationPath '$lib_dir' -Force"
-              echo "STAGECUT_FFMPEG_DIR=$(cygpath -w "$lib_dir")" >> "$GITHUB_ENV"
+              powershell -NoProfile -Command "Expand-Archive -LiteralPath '$RUNNER_TEMP/$archive' -DestinationPath '$lib_dir' -ErrorAction Stop"
+              installed="$lib_dir/stagecut-${version}-windows-x86_64"
+              echo "STAGECUT_FFMPEG_DIR=$(cygpath -w "$installed")" >> "$GITHUB_ENV"
+              echo "$installed" >> "$GITHUB_PATH"
               ;;
           esac
 

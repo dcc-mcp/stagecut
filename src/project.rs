@@ -543,8 +543,8 @@ pub fn apply_commands(
                     .and_then(Value::as_object_mut)
                     .ok_or_else(|| anyhow!("Effect '{effect_id}' missing stagecut metadata"))?;
 
-                let reset_lut_input_space = *reset_lut_input_space
-                    || (lut_input_space.is_some() && !sc.contains_key("lut_input_space"));
+                let reset_lut_input_space = lut_input_space.is_some()
+                    && !sc.contains_key("lut_input_space");
                 let reset_white_balance = white_balance.is_some()
                     && !sc.contains_key("white_balance");
                 let reset_highlight_rolloff = highlight_rolloff.is_some()
