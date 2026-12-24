@@ -638,14 +638,14 @@ fn compose_contact_sheet(
     let fonts = FontChain::default_ui();
 
     let mut motion_mads = Vec::with_capacity(frames.len());
-    let mut frame_scopes = Vec::with_capacity(frames.len());
+    let mut frame_scopes = crate::color_scopes::ColorScopeAccumulator::default();
     let mut prev_sig: Option<FrameSignature> = None;
     let mut timestamps = Vec::with_capacity(frames.len());
 
     for (idx, item) in frames.enumerate() {
         let (ts, frame) = item?;
         timestamps.push(ts);
-        frame_scopes.push(crate::color_scopes::ColorScopes::from_image(&frame));
+        frame_scopes.add(&crate::color_scopes::ColorScopes::from_image(&frame));
         let sig = FrameSignature::extract(ts as f64, &frame);
         let mad = prev_sig
             .as_ref()
@@ -709,7 +709,7 @@ fn compose_contact_sheet(
         dimensions: [sheet_w, sheet_h],
         motion_mads: if show_motion_delta { motion_mads } else { Vec::new() },
         blind_review_checklist: blind.then(default_blind_review_checklist),
-        color_scopes: crate::color_scopes::ColorScopes::average(&frame_scopes)?,
+        color_scopes: frame_scopes.finish()?,
     })
 }
 

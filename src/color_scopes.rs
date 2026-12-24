@@ -17,6 +17,87 @@ const LUMA_BINS: usize = 16;
 const HIST_BINS: usize = 16;
 const HUE_BINS: usize = 12;
 
+/// Bounded running sums used to aggregate color scopes across a frame stream.
+#[derive(Debug, Clone, Default)]
+pub struct ColorScopeAccumulator {
+    frames: usize,
+    samples: usize,
+    mean_rgb: [f64; 3],
+    mean_luma: f64,
+    luma_stddev: f64,
+    luma_percentiles: [f64; 5],
+    rgb_histogram: [[f64; HIST_BINS]; 3],
+    luma_waveform: [f64; LUMA_BINS],
+    /// Unnormalized saturation-weighted hue mass per bin (normalized on `finish`).
+    hue_mass: [f64; HUE_BINS],
+    mean_saturation: f64,
+    neutral_fraction: f64,
+    mean_rb_bias: f64,
+    clipped_white_fraction: f64,
+    crushed_black_fraction: f64,
+}
+
+impl ColorScopeAccumulator {
+    pub fn add(&mut self, frame: &ColorScopes) {
+        self.frames += 1;
+        self.samples += frame.samples;
+        for c in 0..3 {
+            self.mean_rgb[c] += frame.mean_rgb[c] as f64;
+            for b in 0..HIST_BINS {
+                self.rgb_histogram[c][b] += frame.rgb_histogram[c][b] as f64;
+            }
+        }
+        self.mean_luma += frame.mean_luma as f64;
+        self.luma_stddev += frame.luma_stddev as f64;
+        for b in 0..5 {
+            self.luma_percentiles[b] += frame.luma_percentiles[b] as f64;
+        }
+        for b in 0..LUMA_BINS {
+            self.luma_waveform[b] += frame.luma_waveform[b] as f64;
+        }
+        for b in 0..HUE_BINS {
+            self.hue_mass[b] += frame.hue_distribution[b] as f64 * frame.samples as f64;
+        }
+        self.mean_saturation += frame.mean_saturation as f64;
+        self.neutral_fraction += frame.neutral_fraction as f64;
+        self.mean_rb_bias += frame.mean_rb_bias as f64;
+        self.clipped_white_fraction += frame.clipped_white_fraction as f64;
+        self.crushed_black_fraction += frame.crushed_black_fraction as f64;
+    }
+
+    pub fn finish(&self) -> Result<ColorScopes> {
+        if self.frames == 0 {
+            bail!("cannot average an empty scope series");
+        }
+        let n = self.frames as f64;
+        let mut hue_distribution = [0.0_f32; HUE_BINS];
+        let mut hue_sum = 0.0_f64;
+        for b in 0..HUE_BINS {
+            hue_sum += self.hue_mass[b];
+        }
+        if hue_sum > 0.0 {
+            for b in 0..HUE_BINS {
+                hue_distribution[b] = (self.hue_mass[b] / hue_sum) as f32;
+            }
+        }
+        Ok(ColorScopes {
+            samples: self.samples,
+            mean_rgb: self.mean_rgb.map(|v| (v / n) as f32),
+            mean_luma: (self.mean_luma / n) as f32,
+            luma_stddev: (self.luma_stddev / n) as f32,
+            luma_percentiles: self.luma_percentiles.map(|v| (v / n) as f32),
+            rgb_histogram: self.rgb_histogram.map(|row| row.map(|v| (v / n) as f32)),
+            luma_waveform: self.luma_waveform.map(|v| (v / n) as f32),
+            hue_distribution,
+            mean_saturation: (self.mean_saturation / n) as f32,
+            neutral_fraction: (self.neutral_fraction / n) as f32,
+            mean_rb_bias: (self.mean_rb_bias / n) as f32,
+            clipped_white_fraction: (self.clipped_white_fraction / n) as f32,
+            crushed_black_fraction: (self.crushed_black_fraction / n) as f32,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ColorScopes {
     /// Number of pixels sampled (bounded by `SCOPE_SAMPLES`).
@@ -126,13 +207,11 @@ impl ColorScopes {
         for v in &mut hue_distribution {
             hue_sum += *v;
         }
+        // Achromatic pixels carry no hue weight; leave the distribution at zero.
         if hue_sum > 0.0 {
             for v in &mut hue_distribution {
                 *v /= hue_sum;
             }
-        } else {
-            // A fully achromatic frame has no dominant hue; keep the distribution normalized.
-            hue_distribution[0] = 1.0;
         }
 
         let mean_y = sum_r * 0.2126 / samples as f64
@@ -183,66 +262,11 @@ impl ColorScopes {
         if frames.is_empty() {
             bail!("cannot average an empty scope series");
         }
-        let n = frames.len() as f32;
-        let mut rgb_histogram = [[0.0_f32; HIST_BINS]; 3];
-        let mut luma_waveform = [0.0_f32; LUMA_BINS];
-        let mut hue_distribution = [0.0_f32; HUE_BINS];
-        let mut mean_rgb = [0.0_f32; 3];
-        let mut mean_luma = 0.0_f32;
-        let mut luma_stddev = 0.0_f32;
-        let mut luma_percentiles = [0.0_f32; 5];
-        let mut samples = 0usize;
+        let mut acc = ColorScopeAccumulator::default();
         for f in frames {
-            samples += f.samples;
-            for c in 0..3 {
-                mean_rgb[c] += f.mean_rgb[c];
-                for b in 0..HIST_BINS {
-                    rgb_histogram[c][b] += f.rgb_histogram[c][b];
-                }
-            }
-            mean_luma += f.mean_luma;
-            luma_stddev += f.luma_stddev;
-            for b in 0..5 {
-                luma_percentiles[b] += f.luma_percentiles[b];
-            }
-            for b in 0..LUMA_BINS {
-                luma_waveform[b] += f.luma_waveform[b];
-            }
-            for b in 0..HUE_BINS {
-                hue_distribution[b] += f.hue_distribution[b];
-            }
+            acc.add(f);
         }
-        for v in &mut mean_rgb {
-            *v /= n;
-        }
-        for row in &mut rgb_histogram {
-            for v in row {
-                *v /= n;
-            }
-        }
-        for v in &mut luma_waveform {
-            *v /= n;
-        }
-        for v in &mut hue_distribution {
-            *v /= n;
-        }
-        Ok(Self {
-            samples,
-            mean_rgb,
-            mean_luma: mean_luma / n,
-            luma_stddev: luma_stddev / n,
-            luma_percentiles: luma_percentiles.map(|v| v / n),
-            rgb_histogram,
-            luma_waveform,
-            hue_distribution,
-            mean_saturation: frames.iter().map(|f| f.mean_saturation).sum::<f32>() / n,
-            neutral_fraction: frames.iter().map(|f| f.neutral_fraction).sum::<f32>() / n,
-            mean_rb_bias: frames.iter().map(|f| f.mean_rb_bias).sum::<f32>() / n,
-            clipped_white_fraction: frames.iter().map(|f| f.clipped_white_fraction).sum::<f32>()
-                / n,
-            crushed_black_fraction: frames.iter().map(|f| f.crushed_black_fraction).sum::<f32>()
-                / n,
-        })
+        acc.finish()
     }
 
     /// Maximum absolute difference of the mean RGB channels against another frame.
@@ -280,8 +304,12 @@ mod tests {
         assert!(s.mean_rb_bias.abs() < 1e-3);
         assert_eq!(s.rgb_histogram[0], s.rgb_histogram[1]);
         assert_eq!(s.rgb_histogram[1], s.rgb_histogram[2]);
-        assert!((s.hue_distribution.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+        assert!(s.hue_distribution.iter().all(|v| *v == 0.0));
         assert!(s.mean_saturation < 1e-4);
+
+        let cyan = ColorScopes::from_image(&RgbaImage::from_pixel(16, 16, Rgba([0, 200, 200, 255])));
+        let avg = ColorScopes::average(&[s, cyan]).unwrap();
+        assert!(avg.hue_distribution[6] > 0.99, "averaged hue must be cyan, not red: {:?}", avg.hue_distribution);
     }
 
     #[test]

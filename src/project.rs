@@ -76,6 +76,8 @@ pub enum EditCommand {
         #[serde(default)]
         lut_input_space: Option<crate::effects::lut3d::LutInputSpace>,
         #[serde(default)]
+        reset_lut_input_space: bool,
+        #[serde(default)]
         lut_intensity: Option<f32>,
         #[serde(default)]
         exposure: Option<f32>,
@@ -519,6 +521,7 @@ pub fn apply_commands(
                 preset,
                 lut_path,
                 lut_input_space,
+                reset_lut_input_space,
                 lut_intensity,
                 exposure,
                 contrast,
@@ -540,8 +543,8 @@ pub fn apply_commands(
                     .and_then(Value::as_object_mut)
                     .ok_or_else(|| anyhow!("Effect '{effect_id}' missing stagecut metadata"))?;
 
-                let reset_lut_input_space = lut_input_space.is_some()
-                    && !sc.contains_key("lut_input_space");
+                let reset_lut_input_space = *reset_lut_input_space
+                    || (lut_input_space.is_some() && !sc.contains_key("lut_input_space"));
                 let reset_white_balance = white_balance.is_some()
                     && !sc.contains_key("white_balance");
                 let reset_highlight_rolloff = highlight_rolloff.is_some()
@@ -557,12 +560,8 @@ pub fn apply_commands(
                     lut_path: sc.get("lut_path").and_then(Value::as_str).map(str::to_owned),
                     lut_input_space: sc
                         .get("lut_input_space")
-                        .and_then(|v| serde_json::from_value(v.clone()).ok())
-                        .or(if reset_lut_input_space {
-                            Some(crate::effects::lut3d::LutInputSpace::Srgb)
-                        } else {
-                            None
-                        }),
+                        .and_then(|v| serde_json::from_value(v.clone()).ok()),
+                    reset_lut_input_space,
                     lut_intensity: sc
                         .get("lut_intensity")
                         .and_then(Value::as_f64)
@@ -1741,6 +1740,7 @@ mod tests {
                     preset: Some(ColorPreset::MobileBrightFilm),
                     lut_path: None,
                     lut_input_space: None,
+                    reset_lut_input_space: false,
                     lut_intensity: Some(0.95),
                     exposure: None,
                     contrast: None,

@@ -140,26 +140,11 @@ pub(crate) fn parse_lut_input_header(key: &str, value: &str) -> Option<LutInputD
     if let Some(space) = LutInputSpace::from_metadata(value) {
         return Some(LutInputDeclaration::Declared(space));
     }
-    let lower = value.to_ascii_lowercase();
-    let space = if lower.contains("pq") || lower.contains("2020") {
-        Some(LutInputSpace::PqRec2020)
-    } else if lower.contains("hlg") {
-        Some(LutInputSpace::HlgRec2020)
-    } else if lower.contains("linear") {
-        Some(LutInputSpace::LinearRec709)
-    } else if lower.contains("srgb") || lower.contains("709") {
-        Some(LutInputSpace::Srgb)
+    Some(LutInputDeclaration::Unsupported(if is_tf {
+        "unsupported .cube input transfer function"
     } else {
-        None
-    };
-    match space {
-        Some(space) => Some(LutInputDeclaration::Declared(space)),
-        None => Some(LutInputDeclaration::Unsupported(if is_tf {
-            "unsupported .cube input transfer function"
-        } else {
-            "unsupported .cube input color space"
-        })),
-    }
+        "unsupported .cube input color space"
+    }))
 }
 
 /// Standard Iridas `.cube` 3D Lookup Table (`R` varies fastest, then `G`, then `B`).

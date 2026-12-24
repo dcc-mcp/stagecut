@@ -1907,14 +1907,48 @@ impl<'a> PreviewSession<'a> {
                 story, &self.compositor, &mut self.graphics, &mut tail, ms, composed,
             )?;
         }
-        // Opaque masks always win over alpha-blended transitions and graphic overlays.
-        crate::effects::apply_masks(
-            &mut composed,
-            story.redactions.iter().filter(|r| {
-                r.style.unwrap_or(story.redaction_style).opaque()
-                    && crate::compositor::is_interval_active(ms, r.start_ms, r.end_ms)
-            }).map(|r| crate::effects::Mask::from_redaction(r, story.redaction_style)),
+        let region = story.output_region;
+        let pose = crate::motion::evaluate_camera_pose(&story.camera, ms, story.reduced_motion);
+        let view = crate::scaling::View::from_camera(
+            story.crop, pose.state, region.width, region.height,
+        ).positioned_in(region);
+        let mut opaque = story.redactions.iter().filter(|r| {
+            r.style.unwrap_or(story.redaction_style).opaque()
+                && crate::compositor::is_interval_active(ms, r.start_ms, r.end_ms)
+        }).peekable();
+        let mut corners = Vec::new();
+        if opaque.peek().is_some() {
+            if let Some(bg) = &story.backdrop {
+                bg.for_each_corner(region, |x, y, _| {
+                    let at = (region.x + x, region.y + y);
+                    corners.push((at, composed[at]));
+                });
+            }
+        }
+        let mut mapped = Vec::new();
+        for r in opaque {
+            let [x, y, w, h] = view.map_rect(r.rect.x, r.rect.y, r.rect.width, r.rect.height);
+            let left = x.max(region.x as f64);
+            let top = y.max(region.y as f64);
+            let right = (x + w).min((region.x + region.width) as f64);
+            let bottom = (y + h).min((region.y + region.height) as f64);
+            if right > left && bottom > top {
+                mapped.push(crate::effects::Mask {
+                    rect: crate::screenplay::Rect {
+                        x: left, y: top, width: right - left, height: bottom - top,
+                    },
+                    style: r.style.unwrap_or(story.redaction_style),
+                    strength: r.strength,
+                });
+            }
+        }
+        crate::effects::apply_masks_inside(
+            &mut composed, mapped.into_iter(),
+            [region.x, region.y, region.x + region.width, region.y + region.height],
         );
+        for (at, pixel) in corners {
+            composed[at] = pixel;
+        }
         Ok(composed)
     }
 }

@@ -81,7 +81,7 @@ impl Compositor {
     ) -> RgbaImage {
         let (mut out, view, src_work) = self.compose_base(story, source_frame, story_ms, None);
         story.luts.apply(&mut out, story_ms);
-        self.compose_annotations(out, view, Some(&src_work), story, story_ms)
+        self.compose_annotations(out, view, Some(&src_work), story, story_ms, false)
     }
 
     pub(crate) fn compose_with_graphics(
@@ -95,7 +95,7 @@ impl Compositor {
         let (mut out, view, src_work) = self.compose_base(story, source_frame, story_ms, cache);
         story.luts.apply(&mut out, story_ms);
         graphics.draw(&mut out, story_ms, story.layer_blend)?;
-        Ok(self.compose_annotations(out, view, Some(&src_work), story, story_ms))
+        Ok(self.compose_annotations(out, view, Some(&src_work), story, story_ms, false))
     }
 
     /// Apply story-level HUD overlays (captions, timed cards, chapters, watermark, global fades)
@@ -116,16 +116,7 @@ impl Compositor {
         // Protect both outgoing and incoming frames before any alpha blend,
         // PiP copy, or soft-focus sampling can cross a privacy boundary.
         apply_masks(&mut out, active_masks(story, story_ms));
-        if transition_active {
-            let opaque: Vec<_> = active_masks(story, story_ms)
-                .filter(|m| m.style.opaque())
-                .collect();
-            if !opaque.is_empty() {
-                let mut sealed = out.clone();
-                apply_masks(&mut sealed, opaque.into_iter());
-                out = sealed;
-            }
-        }
+        let sealed = transition_active;
         let inset = story.insets.iter()
             .any(|i| is_interval_active(story_ms, i.start_ms, i.end_ms))
             .then(|| out.clone());
@@ -136,7 +127,7 @@ impl Compositor {
             lens.apply(&mut out, story.accent_rgb);
         }
         graphics.draw(&mut out, story_ms, story.layer_blend)?;
-        Ok(self.compose_annotations(out, view, inset.as_ref(), story, story_ms))
+        Ok(self.compose_annotations(out, view, inset.as_ref(), story, story_ms, sealed))
     }
 
     fn compose_base<'a>(
@@ -262,6 +253,7 @@ impl Compositor {
         src_work: Option<&RgbaImage>,
         story: &CompiledStory,
         story_ms: f64,
+        sealed_for_transition: bool,
     ) -> RgbaImage {
         let scale_ui = (story.output_height as f32 / 540.0).clamp(0.6, 2.0);
 
@@ -387,10 +379,8 @@ impl Compositor {
 
         out = self.compose_hud_layers(out, story, story_ms, scale_ui, src_work);
 
-        if !story.compiled_scenes.is_empty() {
+        if sealed_for_transition {
             apply_masks(&mut out, active_masks(story, story_ms).filter(|m| m.style.opaque()));
-            apply_story_fades(&mut out, story, story_ms);
-            return out;
         }
 
         // 6. Restore opaque masks over annotations, without drawing outside the camera view.

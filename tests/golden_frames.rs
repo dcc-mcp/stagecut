@@ -139,11 +139,9 @@ fn golden_frames_match_within_tolerance() {
     for spec in cases(dir) {
         let actual = render_case(&spec, dir);
         let path = golden_path(&spec.name);
-        if update || !path.exists() {
+        if update {
             actual.save(&path).unwrap();
-            if update {
-                continue;
-            }
+            continue;
         }
         let expected = image::open(&path).unwrap().into_rgba8();
         compare(&spec, &actual, &expected);

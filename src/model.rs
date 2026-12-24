@@ -594,9 +594,7 @@ impl CompiledStory {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let resolved = resolve_rel(root, Path::new(&screenplay.recording.path));
-        let source_path = std::fs::canonicalize(&resolved)
-            .map(|p| PathBuf::from(crate::ffmpeg_ffi::clean_ffmpeg_path(&p.to_string_lossy())))
-            .unwrap_or(resolved);
+        let source_path = std::fs::canonicalize(&resolved).unwrap_or(resolved);
 
         let src_w = video_info.width;
         let src_h = video_info.height;
@@ -2427,6 +2425,16 @@ fn compile_color_grade(grade: Option<&ColorGrade>, root: &Path) -> Result<Option
         // Parse and cache upfront so invalid `.cube` files fail during `validate`.
         let lut = cached_file_lut(&resolved)?;
         let declared_space = g.lut_input_space.unwrap_or(crate::effects::lut3d::LutInputSpace::Srgb);
+        if matches!(
+            declared_space,
+            crate::effects::lut3d::LutInputSpace::PqRec2020
+                | crate::effects::lut3d::LutInputSpace::HlgRec2020
+        ) {
+            bail!(
+                "color.lut_input_space={} is HDR and unsupported by the SDR grading path",
+                declared_space.as_str()
+            );
+        }
         if declared_space == crate::effects::lut3d::LutInputSpace::LinearRec709
             && lut.input_space != crate::effects::lut3d::LutInputSpace::LinearRec709
         {

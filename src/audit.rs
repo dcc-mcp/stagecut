@@ -20,7 +20,7 @@ use anyhow::{bail, Result};
 use image::RgbaImage;
 use serde::Serialize;
 
-use crate::color_scopes::ColorScopes;
+use crate::color_scopes::{ColorScopeAccumulator, ColorScopes};
 use crate::media::audio::{extract_filtered_audio_f32, AUDIO_SAMPLE_RATE};
 use crate::media::{inspect_video, VideoReader};
 use crate::qa::LintSeverity;
@@ -242,7 +242,7 @@ pub struct VideoFrameAnalyzer {
     last_cut_ms: Option<f64>,
     flash_frames_ms: Vec<i64>,
     is_black: Vec<bool>,
-    frame_scopes: Vec<ColorScopes>,
+    frame_scopes: ColorScopeAccumulator,
 }
 
 impl VideoFrameAnalyzer {
@@ -260,17 +260,17 @@ impl VideoFrameAnalyzer {
             last_cut_ms: None,
             flash_frames_ms: Vec::new(),
             is_black: Vec::new(),
-            frame_scopes: Vec::new(),
+            frame_scopes: ColorScopeAccumulator::default(),
         }
     }
 
     /// Objective color statistics for every frame pushed so far.
     pub fn color_scopes(&self) -> Result<ColorScopes> {
-        ColorScopes::average(&self.frame_scopes)
+        self.frame_scopes.finish()
     }
 
     pub fn push_frame(&mut self, pts_ms: f64, img: &RgbaImage) {
-        self.frame_scopes.push(ColorScopes::from_image(img));
+        self.frame_scopes.add(&ColorScopes::from_image(img));
         let sig = FrameSignature::extract(pts_ms, img);
         self.push_signature(sig);
         // Only inspect pixels when the compact signature would call this a

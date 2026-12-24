@@ -883,7 +883,7 @@ fn cube_lut_input_space_metadata_is_validated_and_explicitly_opted_in() {
     let linear = cube("INPUT_COLORSPACE \"Linear Rec.709\"\nINPUT_TRANSFER_FUNCTION linear");
     assert_eq!(CubeLut3D::parse_str(&linear).unwrap().input_space, LutInputSpace::LinearRec709);
     for hdr in [
-        cube("INPUT_COLORSPACE Rec.2020\nINPUT_TRANSFER_FUNCTION PQ"),
+        cube("INPUT_COLORSPACE Rec.2020 PQ\nINPUT_TRANSFER_FUNCTION PQ"),
         cube("INPUT_TRANSFER_FUNCTION HLG"),
     ] {
         let err = CubeLut3D::parse_str(&hdr).unwrap_err().to_string();
