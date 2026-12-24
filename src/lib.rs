@@ -4,6 +4,7 @@ pub mod audit;
 pub mod auto_camera;
 mod backdrop;
 pub mod capture;
+pub mod color_scopes;
 pub(crate) mod cards;
 pub mod compositor;
 pub mod delivery;

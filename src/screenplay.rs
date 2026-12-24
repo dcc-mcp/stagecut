@@ -1384,6 +1384,10 @@ pub struct ColorGrade {
     /// Optional external Iridas `.cube` 3D LUT path (relative to screenplay or absolute).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lut_path: Option<String>,
+    /// Declared input color space / transfer function of external `lut_path` LUTs.
+    /// Omit to require sRGB; `linear_rec709` opts into sRGB->linear decoding before lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lut_input_space: Option<crate::effects::lut3d::LutInputSpace>,
     /// Blend intensity for `lut_path` or 3D LUT presets in `0.0..=1.0` (default: 1.0).
     #[serde(
         default = "default_one_f32",
@@ -1450,6 +1454,7 @@ impl Default for ColorGrade {
         Self {
             preset: ColorPreset::None,
             lut_path: None,
+            lut_input_space: None,
             lut_intensity: 1.0,
             exposure: 0.0,
             contrast: 0.0,

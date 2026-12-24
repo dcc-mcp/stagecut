@@ -6,7 +6,7 @@ use std::path::Path;
 use image::RgbaImage;
 use rayon::prelude::*;
 
-use crate::effects::lut3d::{cached_file_lut, cached_preset_lut, AscCdl, LutPreset};
+use crate::effects::lut3d::{cached_file_lut, cached_preset_lut, AscCdl, LutInputSpace, LutPreset};
 use crate::effects::stylize::apply_halation;
 use crate::screenplay::{ColorGrade, ColorPreset};
 
@@ -19,6 +19,12 @@ fn preset_to_lut3d(preset: ColorPreset) -> Option<LutPreset> {
         ColorPreset::ValorantGraphic => Some(LutPreset::ValorantGraphic),
         _ => None,
     }
+}
+
+fn bail_invalid_linear_lut() {
+    // Render paths are infallible; compile validation guarantees this never triggers
+    // for a validated screenplay. Surface the contract loudly if a caller bypasses it.
+    unreachable!("linear 3D LUT requires explicit color.lut_input_space=linear_rec709");
 }
 
 pub(crate) fn is_color_grade_active(grade: &ColorGrade) -> bool {
@@ -71,11 +77,17 @@ pub(crate) fn apply_color_grade(img: &mut RgbaImage, grade: &ColorGrade, frame_s
     if intensity > 1e-4 {
         if let Some(raw_path) = grade.lut_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if let Ok(lut) = cached_file_lut(Path::new(raw_path)) {
-                lut.apply_to_image(img, intensity, None);
+                if lut.input_space == LutInputSpace::LinearRec709
+                    && grade.lut_input_space != Some(LutInputSpace::LinearRec709)
+                {
+                    bail_invalid_linear_lut();
+                }
+                let linear_input = grade.lut_input_space == Some(LutInputSpace::LinearRec709);
+                lut.apply_to_image(img, intensity, None, linear_input);
             }
         } else if let Some(lut_preset) = preset_to_lut3d(grade.preset) {
             let lut = cached_preset_lut(lut_preset);
-            lut.apply_to_image(img, intensity, None);
+            lut.apply_to_image(img, intensity, None, false);
         }
     }
 

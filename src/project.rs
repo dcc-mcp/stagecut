@@ -74,6 +74,8 @@ pub enum EditCommand {
         #[serde(default)]
         lut_path: Option<String>,
         #[serde(default)]
+        lut_input_space: Option<crate::effects::lut3d::LutInputSpace>,
+        #[serde(default)]
         lut_intensity: Option<f32>,
         #[serde(default)]
         exposure: Option<f32>,
@@ -516,6 +518,7 @@ pub fn apply_commands(
                 enabled,
                 preset,
                 lut_path,
+                lut_input_space,
                 lut_intensity,
                 exposure,
                 contrast,
@@ -537,6 +540,8 @@ pub fn apply_commands(
                     .and_then(Value::as_object_mut)
                     .ok_or_else(|| anyhow!("Effect '{effect_id}' missing stagecut metadata"))?;
 
+                let reset_lut_input_space = lut_input_space.is_some()
+                    && !sc.contains_key("lut_input_space");
                 let reset_white_balance = white_balance.is_some()
                     && !sc.contains_key("white_balance");
                 let reset_highlight_rolloff = highlight_rolloff.is_some()
@@ -550,6 +555,14 @@ pub fn apply_commands(
                         .get("preset")
                         .and_then(|v| serde_json::from_value(v.clone()).ok()),
                     lut_path: sc.get("lut_path").and_then(Value::as_str).map(str::to_owned),
+                    lut_input_space: sc
+                        .get("lut_input_space")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .or(if reset_lut_input_space {
+                            Some(crate::effects::lut3d::LutInputSpace::Srgb)
+                        } else {
+                            None
+                        }),
                     lut_intensity: sc
                         .get("lut_intensity")
                         .and_then(Value::as_f64)
@@ -596,6 +609,11 @@ pub fn apply_commands(
                 }
                 if let Some(lp) = lut_path {
                     sc.insert("lut_path".to_string(), json!(lp));
+                }
+                if let Some(space) = lut_input_space {
+                    sc.insert("lut_input_space".to_string(), serde_json::to_value(space)?);
+                } else if reset_lut_input_space {
+                    sc.remove("lut_input_space");
                 }
                 if let Some(li) = lut_intensity {
                     sc.insert("lut_intensity".to_string(), json!(li.clamp(0.0, 1.0)));
@@ -1264,7 +1282,7 @@ pub fn effect_manifest_registry() -> EffectRegistryReport {
                 protocol: "cube_lut_tetrahedral",
                 cost_tier: "realtime_cpu",
                 when_to_use: "Camera vlogs, mobile/WeChat/WeCom sharing brightness calibration, or stylized film palettes. Leave off for desktop software demos where exact UI colors matter.",
-                visual_effect: "Applies OCIO-compatible 6-tetrahedra `.cube` 3D LUT interpolation plus optional linear-light ASC CDL, exposure, white balance, highlight rolloff, contrast, temperature, halation, vignette, organic 35mm grain, and opt-in linear-light overlay blending.",
+                visual_effect: "Applies OCIO-compatible 6-tetrahedra `.cube` 3D LUT interpolation with input color-space / transfer-function validation plus optional linear-light ASC CDL, exposure, white balance, highlight rolloff, contrast, temperature, halation, vignette, organic 35mm grain, and opt-in linear-light overlay blending.",
                 parameters: vec![
                     ParamDescriptor {
                         key: "preset",
@@ -1296,6 +1314,15 @@ pub fn effect_manifest_registry() -> EffectRegistryReport {
                         range: None,
                         choices: None,
                         description: "Optional external Iridas `.cube` 3D LUT file path (up to 65^3).",
+                    },
+                    ParamDescriptor {
+                        key: "lut_input_space",
+                        param_type: "enum",
+                        widget: "select",
+                        default: json!("srgb"),
+                        range: None,
+                        choices: Some(vec!["srgb", "linear_rec709"]),
+                        description: "Declared input color space / transfer function of the external LUT. Linear Rec.709 is opt-in; HDR PQ/HLG inputs are rejected.",
                     },
                     ParamDescriptor {
                         key: "lut_intensity",
@@ -1470,6 +1497,15 @@ pub fn effect_manifest_registry() -> EffectRegistryReport {
                         range: Some([0.0, 3000.0]),
                         choices: None,
                         description: "Equal-power audio crossfade duration centered on clip transitions.",
+                    },
+                    ParamDescriptor {
+                        key: "cubic_zoom_easing",
+                        param_type: "bool",
+                        widget: "toggle",
+                        default: json!(false),
+                        range: None,
+                        choices: None,
+                        description: "Use cubic ease-in/out for zoom_through transitions instead of the default smoothstep.",
                     },
                 ],
             },
@@ -1704,6 +1740,7 @@ mod tests {
                     enabled: Some(true),
                     preset: Some(ColorPreset::MobileBrightFilm),
                     lut_path: None,
+                    lut_input_space: None,
                     lut_intensity: Some(0.95),
                     exposure: None,
                     contrast: None,

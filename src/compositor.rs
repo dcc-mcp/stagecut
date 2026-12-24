@@ -106,14 +106,26 @@ impl Compositor {
         story: &CompiledStory,
         story_ms: f64,
         graphics: &mut Graphics<'_>,
+        transition_active: bool,
     ) -> Result<RgbaImage> {
         let view = View {
             crop_x0: 0, crop_y0: 0, crop_x1: out.width(), crop_y1: out.height(),
             left: 0.0, top: 0.0, step_x: 1.0, step_y: 1.0,
         };
         story.luts.apply(&mut out, story_ms);
-        // Protect the source before copying a PiP or sampling a soft focus.
+        // Protect both outgoing and incoming frames before any alpha blend,
+        // PiP copy, or soft-focus sampling can cross a privacy boundary.
         apply_masks(&mut out, active_masks(story, story_ms));
+        if transition_active {
+            let opaque: Vec<_> = active_masks(story, story_ms)
+                .filter(|m| m.style.opaque())
+                .collect();
+            if !opaque.is_empty() {
+                let mut sealed = out.clone();
+                apply_masks(&mut sealed, opaque.into_iter());
+                out = sealed;
+            }
+        }
         let inset = story.insets.iter()
             .any(|i| is_interval_active(story_ms, i.start_ms, i.end_ms))
             .then(|| out.clone());

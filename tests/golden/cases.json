@@ -1,0 +1,236 @@
+[
+  {
+    "name": "default_sdr",
+    "at_ms": 100,
+    "tolerance": 0,
+    "screenplay": {
+      "version": 1,
+      "recording": {
+        "path": "color_chart.mp4"
+      },
+      "edit": {
+        "clips": [
+          {
+            "start_ms": 0,
+            "end_ms": 1000
+          }
+        ],
+        "cover": {
+          "at_ms": 0
+        },
+        "color": {
+          "preset": "none",
+          "white_balance": 0.5,
+          "highlight_rolloff": 0,
+          "layer_blend": "over"
+        }
+      },
+      "render": {
+        "width": 320,
+        "height": 180
+      }
+    }
+  },
+  {
+    "name": "opt_in_grade",
+    "at_ms": 100,
+    "tolerance": 0,
+    "screenplay": {
+      "version": 1,
+      "recording": {
+        "path": "color_chart.mp4"
+      },
+      "edit": {
+        "clips": [
+          {
+            "start_ms": 0,
+            "end_ms": 1000
+          }
+        ],
+        "cover": {
+          "at_ms": 0
+        },
+        "color": {
+          "preset": "mobile_bright_film",
+          "lut_intensity": 0.75,
+          "white_balance": 0.7
+        }
+      },
+      "render": {
+        "width": 320,
+        "height": 180
+      }
+    }
+  },
+  {
+    "name": "default_text",
+    "at_ms": 100,
+    "tolerance": 0,
+    "screenplay": {
+      "version": 1,
+      "recording": {
+        "path": "color_chart.mp4"
+      },
+      "edit": {
+        "clips": [
+          {
+            "start_ms": 0,
+            "end_ms": 1000
+          }
+        ],
+        "cover": {
+          "at_ms": 0
+        },
+        "captions": [
+          {
+            "start_ms": 0,
+            "end_ms": 1000,
+            "text": "Color & Privacy Golden"
+          }
+        ],
+        "color": {
+          "preset": "none",
+          "white_balance": 0.5,
+          "highlight_rolloff": 0,
+          "layer_blend": "over"
+        }
+      },
+      "render": {
+        "width": 320,
+        "height": 180
+      }
+    }
+  },
+  {
+    "name": "opt_in_white_balance",
+    "at_ms": 100,
+    "tolerance": 0,
+    "screenplay": {
+      "version": 1,
+      "recording": {
+        "path": "color_chart.mp4"
+      },
+      "edit": {
+        "clips": [
+          {
+            "start_ms": 0,
+            "end_ms": 1000
+          }
+        ],
+        "cover": {
+          "at_ms": 0
+        },
+        "captions": [
+          {
+            "start_ms": 0,
+            "end_ms": 1000,
+            "text": "Color & Privacy Golden"
+          }
+        ],
+        "color": {
+          "preset": "none",
+          "white_balance": 0.85,
+          "highlight_rolloff": 0.6
+        }
+      },
+      "render": {
+        "width": 320,
+        "height": 180
+      }
+    }
+  },
+  {
+    "name": "default_alpha",
+    "at_ms": 100,
+    "tolerance": 0,
+    "screenplay": {
+      "version": 1,
+      "recording": {
+        "path": "color_chart.mp4"
+      },
+      "edit": {
+        "clips": [
+          {
+            "start_ms": 0,
+            "end_ms": 1000
+          }
+        ],
+        "cover": {
+          "at_ms": 0
+        },
+        "graphics": [
+          {
+            "start_ms": 0,
+            "end_ms": 1000,
+            "rect": {
+              "x": 120,
+              "y": 60,
+              "width": 48,
+              "height": 48
+            },
+            "source": {
+              "kind": "image",
+              "path": "golden/alpha_overlay.png"
+            }
+          }
+        ],
+        "color": {
+          "preset": "none",
+          "white_balance": 0.5,
+          "highlight_rolloff": 0,
+          "layer_blend": "over"
+        }
+      },
+      "render": {
+        "width": 320,
+        "height": 180
+      }
+    }
+  },
+  {
+    "name": "opt_in_layer_blend",
+    "at_ms": 100,
+    "tolerance": 0,
+    "screenplay": {
+      "version": 1,
+      "recording": {
+        "path": "color_chart.mp4"
+      },
+      "edit": {
+        "clips": [
+          {
+            "start_ms": 0,
+            "end_ms": 1000
+          }
+        ],
+        "cover": {
+          "at_ms": 0
+        },
+        "graphics": [
+          {
+            "start_ms": 0,
+            "end_ms": 1000,
+            "rect": {
+              "x": 120,
+              "y": 60,
+              "width": 48,
+              "height": 48
+            },
+            "source": {
+              "kind": "image",
+              "path": "golden/alpha_overlay.png"
+            }
+          }
+        ],
+        "color": {
+          "preset": "none",
+          "layer_blend": "linear_screen"
+        }
+      },
+      "render": {
+        "width": 320,
+        "height": 180
+      }
+    }
+  }
+]

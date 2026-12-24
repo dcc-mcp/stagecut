@@ -30,7 +30,12 @@ fn compile(data: Value, path: &Path) -> anyhow::Result<CompiledStory> {
         codec: "h264".into(),
         pixel_format: "yuv420p".into(),
     };
-    CompiledStory::compile(&sp, path, &info)
+    let root = if path == Path::new("story.json") {
+        Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests"))
+    } else {
+        path
+    };
+    CompiledStory::compile(&sp, root, &info)
 }
 
 fn story(data: Value) -> CompiledStory {
@@ -853,4 +858,118 @@ fn cdl_negative_offset_is_valid_while_non_finite_is_rejected() {
     let mut data = script();
     data["edit"]["color"] = json!({ "cdl": { "slope": [-1.0, 1.0, 1.0] } });
     assert!(compile(data, Path::new("story.json")).is_err());
+}
+
+#[test]
+fn cube_lut_input_space_metadata_is_validated_and_explicitly_opted_in() {
+    use stagecut::effects::lut3d::{build_preset_lut, CubeLut3D, LutInputSpace, LutPreset};
+    use image::Rgba;
+
+    let identity = build_preset_lut(LutPreset::Identity, 2).unwrap();
+    let entries = identity
+        .data
+        .iter()
+        .map(|c| format!("{:.6} {:.6} {:.6}", c[0], c[1], c[2]))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let cube = |header: &str| format!("{header}\nLUT_3D_SIZE 2\n{entries}\n");
+
+    // Missing metadata defaults to display-encoded sRGB.
+    assert_eq!(CubeLut3D::parse_str(&cube("")).unwrap().input_space, LutInputSpace::Srgb);
+    assert_eq!(
+        CubeLut3D::parse_str(&cube("INPUT_COLORSPACE \"sRGB\"\nINPUT_TRANSFER_FUNCTION srgb")).unwrap().input_space,
+        LutInputSpace::Srgb
+    );
+    let linear = cube("INPUT_COLORSPACE \"Linear Rec.709\"\nINPUT_TRANSFER_FUNCTION linear");
+    assert_eq!(CubeLut3D::parse_str(&linear).unwrap().input_space, LutInputSpace::LinearRec709);
+    for hdr in [
+        cube("INPUT_COLORSPACE Rec.2020\nINPUT_TRANSFER_FUNCTION PQ"),
+        cube("INPUT_TRANSFER_FUNCTION HLG"),
+    ] {
+        let err = CubeLut3D::parse_str(&hdr).unwrap_err().to_string();
+        assert!(err.contains("HDR"), "expected HDR rejection, got {err}");
+    }
+    assert!(CubeLut3D::parse_str(&cube("INPUT_COLORSPACE sRGB\nINPUT_TRANSFER_FUNCTION linear")).is_err());
+    assert!(CubeLut3D::parse_str(&cube("INPUT_COLORSPACE ACEScg")).is_err());
+
+    let dir = tempdir().unwrap();
+    let src = RgbaImage::from_pixel(8, 8, Rgba([128, 128, 128, 255]));
+    let mut srgb_img = src.clone();
+    let mut linear_img = src.clone();
+    let srgb_path = dir.path().join("srgb.cube");
+    let linear_path = dir.path().join("linear.cube");
+    fs::write(&srgb_path, cube("INPUT_COLORSPACE sRGB")).unwrap();
+    fs::write(&linear_path, &linear).unwrap();
+    let srgb_lut = CubeLut3D::parse_file(&srgb_path).unwrap();
+    let linear_lut = CubeLut3D::parse_file(&linear_path).unwrap();
+    srgb_lut.apply_to_image(&mut srgb_img, 1.0, None, false);
+    linear_lut.apply_to_image(&mut linear_img, 1.0, None, false);
+    assert_eq!(srgb_img, src, "sRGB identity LUT must be bit exact");
+    assert_eq!(linear_img, src, "linear identity LUT must roundtrip sRGB transfer exactly");
+
+    let mut data = script();
+    data["edit"]["color"] = json!({ "lut_path": linear_path.to_string_lossy() });
+    let err = format!("{:#}", compile(data.clone(), Path::new("story.json")).unwrap_err());
+    assert!(err.contains("lut_input_space"), "expected opt-in error, got {err}");
+    data["edit"]["color"]["lut_input_space"] = json!("linear_rec709");
+    assert!(compile(data.clone(), Path::new("story.json")).is_ok());
+    data["edit"]["color"]["lut_input_space"] = json!("srgb");
+    assert!(compile(data, Path::new("story.json")).is_err());
+}
+
+#[test]
+fn color_scopes_detect_cast_and_grading_changes() {
+    use stagecut::color_scopes::ColorScopes;
+    use stagecut::media::PreviewSession;
+
+    let mut data = script();
+    data["recording"]["path"] = json!(format!("{}/tests/golden/color_chart.mp4", env!("CARGO_MANIFEST_DIR")).replace("\\", "/"));
+    data["edit"]["color"] = json!({"preset": "none"});
+    let neutral = story(data.clone());
+    let neutral_scopes = ColorScopes::from_image(&PreviewSession::new(&neutral).frame(100.0).unwrap());
+    assert!(neutral_scopes.samples > 0);
+    assert!(neutral_scopes.rgb_histogram.iter().all(|row| (row.iter().sum::<f32>() - 1.0).abs() < 1e-3));
+    assert!((neutral_scopes.luma_waveform.iter().sum::<f32>() - 1.0).abs() < 1e-3);
+
+    data["edit"]["color"] = json!({"preset": "mobile_bright_film", "lut_intensity": 0.9});
+    let graded = story(data);
+    let graded_scopes = ColorScopes::from_image(&PreviewSession::new(&graded).frame(100.0).unwrap());
+    assert!(graded_scopes.mean_luma > neutral_scopes.mean_luma + 5.0);
+    assert!(neutral_scopes.mean_rgb_delta(&graded_scopes) > 5.0);
+}
+
+#[test]
+fn opaque_privacy_masks_survive_transitions_and_alpha_overlays() {
+    use stagecut::media::PreviewSession;
+
+    let mut data = script();
+    data["recording"]["path"] = json!(format!("{}/tests/golden/color_chart.mp4", env!("CARGO_MANIFEST_DIR")).replace("\\", "/"));
+    data["edit"]["graphics"] = json!([{
+        "start_ms": 0, "end_ms": 1000,
+        "rect": {"x": 120, "y": 60, "width": 48, "height": 48},
+        "source": {"kind": "image", "path": format!("{}/tests/golden/alpha_overlay.png", env!("CARGO_MANIFEST_DIR")).replace("\\", "/")}
+    }]);
+    data["edit"]["color"] = json!({"preset": "none", "layer_blend": "linear_screen"});
+    data["edit"]["redactions"] = json!([{
+        "start_ms": 0, "end_ms": 1000,
+        "rect": {"x": 120, "y": 60, "width": 48, "height": 48},
+        "style": "solid_black"
+    }]);
+    data["edit"]["scenes"] = json!([
+        {"kind": "clip", "source": "default", "start_ms": 0, "end_ms": 500, "color": {"preset": "none"}},
+        {"kind": "clip", "source": "default", "start_ms": 0, "end_ms": 500, "color": {"preset": "none"},
+         "transition_in": {"kind": "crossfade", "duration_ms": 200}}
+    ]);
+    let s = story(data);
+    let mut session = PreviewSession::new(&s);
+    // Transition start (400ms), midpoint (500ms), and end (600ms).
+    for at_ms in [400.0, 500.0, 600.0] {
+        let frame = session.frame(at_ms).unwrap();
+        for y in 62..106 {
+            for x in 122..166 {
+                assert_eq!(frame[(x, y)], Rgba([0, 0, 0, 255]), "mask leaked at {at_ms}ms ({x},{y})");
+            }
+        }
+        assert_ne!(frame[(10, 10)], Rgba([0, 0, 0, 255]), "unrelated pixels must remain visible");
+    }
 }

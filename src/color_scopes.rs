@@ -1,0 +1,325 @@
+//! Objective color scopes for grading verification and blind review.
+//!
+//! Computes compact, deterministic statistics from displayed RGB pixels so
+//! reviewers can quantify unexpected color casts without relying on subjective
+//! eyeballing: per-channel histograms, Rec.709 luma waveform, chroma/hue
+//! distribution, neutral-axis bias, and luminance percentile spread.
+//!
+//! Sampling is uniformly strided to a bounded budget (`SCOPE_SAMPLES`), which
+//! keeps the cost O(1) per frame for streaming video audits.
+
+use anyhow::{Result, bail};
+use image::RgbaImage;
+use serde::Serialize;
+
+const SCOPE_SAMPLES: usize = 24_576; // 128 x 192 deterministic grid
+const LUMA_BINS: usize = 16;
+const HIST_BINS: usize = 16;
+const HUE_BINS: usize = 12;
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ColorScopes {
+    /// Number of pixels sampled (bounded by `SCOPE_SAMPLES`).
+    pub samples: usize,
+    /// Mean displayed R, G, B in `0..=255`.
+    pub mean_rgb: [f32; 3],
+    /// Mean Rec.709 luma in `0..=255`.
+    pub mean_luma: f32,
+    /// Standard deviation of Rec.709 luma in `0..=255`.
+    pub luma_stddev: f32,
+    /// Luma percentiles in `0..=255`: `[p01, p05, p50, p95, p99]`.
+    pub luma_percentiles: [f32; 5],
+    /// Per-channel normalized histograms (R, G, B), `HIST_BINS` entries each.
+    pub rgb_histogram: [[f32; HIST_BINS]; 3],
+    /// Normalized Rec.709 luma waveform (16 display-referred bands).
+    pub luma_waveform: [f32; LUMA_BINS],
+    /// Normalized saturation-weighted hue distribution (12 bins of 30 degrees).
+    pub hue_distribution: [f32; HUE_BINS],
+    /// Mean HSV saturation in `0..=1`.
+    pub mean_saturation: f32,
+    /// Fraction of near-neutral pixels (saturation <= 0.08 and luma in `16..=239`).
+    pub neutral_fraction: f32,
+    /// Mean `R - B` across all sampled pixels; detects an unwanted warm/cool cast.
+    pub mean_rb_bias: f32,
+    /// Fraction of fully or nearly clipped white pixels (all channels >= 250).
+    pub clipped_white_fraction: f32,
+    /// Fraction of crushed black pixels (all channels <= 5).
+    pub crushed_black_fraction: f32,
+}
+
+impl ColorScopes {
+    /// Measure objective color statistics from an RGBA frame. Alpha is ignored.
+    pub fn from_image(img: &RgbaImage) -> Self {
+        let w = img.width().max(1) as usize;
+        let h = img.height().max(1) as usize;
+        let total = w.saturating_mul(h);
+        let stride = (total / SCOPE_SAMPLES).max(1);
+        let raw = img.as_raw();
+
+        let mut rgb_histogram = [[0.0_f32; HIST_BINS]; 3];
+        let mut luma_waveform = [0.0_f32; LUMA_BINS];
+        let mut hue_distribution = [0.0_f32; HUE_BINS];
+        let mut luma_values = Vec::with_capacity(SCOPE_SAMPLES);
+        let mut sum_r = 0.0_f64;
+        let mut sum_g = 0.0_f64;
+        let mut sum_b = 0.0_f64;
+        let mut sum_sat = 0.0_f64;
+        let mut sum_rb = 0.0_f64;
+        let mut neutral_count = 0usize;
+        let mut clipped_white = 0usize;
+        let mut crushed_black = 0usize;
+
+        for idx in (0..total).step_by(stride) {
+            let off = idx * 4;
+            if off + 2 >= raw.len() {
+                break;
+            }
+            let r = raw[off] as f32;
+            let g = raw[off + 1] as f32;
+            let b = raw[off + 2] as f32;
+            let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            luma_values.push(y);
+            sum_r += r as f64;
+            sum_g += g as f64;
+            sum_b += b as f64;
+            sum_rb += (r - b) as f64;
+
+            for (c, value) in [r, g, b].iter().enumerate() {
+                let bin = ((*value as usize) * HIST_BINS / 256).min(HIST_BINS - 1);
+                rgb_histogram[c][bin] += 1.0;
+            }
+            let ybin = ((y as usize) * LUMA_BINS / 256).min(LUMA_BINS - 1);
+            luma_waveform[ybin] += 1.0;
+
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let chroma = max_c - min_c;
+            let sat = if max_c > 1.0 { chroma / max_c } else { 0.0 };
+            sum_sat += sat as f64;
+            if sat > 0.02 && chroma > 2.0 {
+                let hue = hue_degrees(r, g, b, chroma);
+                let hbin = ((hue / 30.0) as usize).min(HUE_BINS - 1);
+                hue_distribution[hbin] += sat as f32;
+            }
+            if sat <= 0.08 && y >= 16.0 && y <= 239.0 {
+                neutral_count += 1;
+            }
+            if r >= 250.0 && g >= 250.0 && b >= 250.0 {
+                clipped_white += 1;
+            }
+            if r <= 5.0 && g <= 5.0 && b <= 5.0 {
+                crushed_black += 1;
+            }
+        }
+
+        let samples = luma_values.len().max(1);
+        let inv = 1.0 / samples as f32;
+        for row in &mut rgb_histogram {
+            for v in row {
+                *v *= inv;
+            }
+        }
+        for v in &mut luma_waveform {
+            *v *= inv;
+        }
+        let mut hue_sum = 0.0_f32;
+        for v in &mut hue_distribution {
+            hue_sum += *v;
+        }
+        if hue_sum > 0.0 {
+            for v in &mut hue_distribution {
+                *v /= hue_sum;
+            }
+        } else {
+            // A fully achromatic frame has no dominant hue; keep the distribution normalized.
+            hue_distribution[0] = 1.0;
+        }
+
+        let mean_y = sum_r * 0.2126 / samples as f64
+            + sum_g * 0.7152 / samples as f64
+            + sum_b * 0.0722 / samples as f64;
+        let mut var = 0.0_f64;
+        for &y in &luma_values {
+            let d = y as f64 - mean_y;
+            var += d * d;
+        }
+        var /= samples as f64;
+
+        luma_values.sort_by(|a, b| a.total_cmp(b));
+        let percentile = |q: f64| -> f32 {
+            let pos = (q * (luma_values.len() - 1) as f64).round() as usize;
+            luma_values[pos.min(luma_values.len() - 1)]
+        };
+
+        Self {
+            samples,
+            mean_rgb: [
+                (sum_r / samples as f64) as f32,
+                (sum_g / samples as f64) as f32,
+                (sum_b / samples as f64) as f32,
+            ],
+            mean_luma: mean_y as f32,
+            luma_stddev: var.sqrt() as f32,
+            luma_percentiles: [
+                percentile(0.01),
+                percentile(0.05),
+                percentile(0.50),
+                percentile(0.95),
+                percentile(0.99),
+            ],
+            rgb_histogram,
+            luma_waveform,
+            hue_distribution,
+            mean_saturation: (sum_sat / samples as f64) as f32,
+            neutral_fraction: neutral_count as f32 * inv,
+            mean_rb_bias: (sum_rb / samples as f64) as f32,
+            clipped_white_fraction: clipped_white as f32 * inv,
+            crushed_black_fraction: crushed_black as f32 * inv,
+        }
+    }
+
+    /// Aggregate scopes measured across multiple frames (e.g. an entire video audit).
+    pub fn average(frames: &[Self]) -> Result<Self> {
+        if frames.is_empty() {
+            bail!("cannot average an empty scope series");
+        }
+        let n = frames.len() as f32;
+        let mut rgb_histogram = [[0.0_f32; HIST_BINS]; 3];
+        let mut luma_waveform = [0.0_f32; LUMA_BINS];
+        let mut hue_distribution = [0.0_f32; HUE_BINS];
+        let mut mean_rgb = [0.0_f32; 3];
+        let mut mean_luma = 0.0_f32;
+        let mut luma_stddev = 0.0_f32;
+        let mut luma_percentiles = [0.0_f32; 5];
+        let mut samples = 0usize;
+        for f in frames {
+            samples += f.samples;
+            for c in 0..3 {
+                mean_rgb[c] += f.mean_rgb[c];
+                for b in 0..HIST_BINS {
+                    rgb_histogram[c][b] += f.rgb_histogram[c][b];
+                }
+            }
+            mean_luma += f.mean_luma;
+            luma_stddev += f.luma_stddev;
+            for b in 0..5 {
+                luma_percentiles[b] += f.luma_percentiles[b];
+            }
+            for b in 0..LUMA_BINS {
+                luma_waveform[b] += f.luma_waveform[b];
+            }
+            for b in 0..HUE_BINS {
+                hue_distribution[b] += f.hue_distribution[b];
+            }
+        }
+        for v in &mut mean_rgb {
+            *v /= n;
+        }
+        for row in &mut rgb_histogram {
+            for v in row {
+                *v /= n;
+            }
+        }
+        for v in &mut luma_waveform {
+            *v /= n;
+        }
+        for v in &mut hue_distribution {
+            *v /= n;
+        }
+        Ok(Self {
+            samples,
+            mean_rgb,
+            mean_luma: mean_luma / n,
+            luma_stddev: luma_stddev / n,
+            luma_percentiles: luma_percentiles.map(|v| v / n),
+            rgb_histogram,
+            luma_waveform,
+            hue_distribution,
+            mean_saturation: frames.iter().map(|f| f.mean_saturation).sum::<f32>() / n,
+            neutral_fraction: frames.iter().map(|f| f.neutral_fraction).sum::<f32>() / n,
+            mean_rb_bias: frames.iter().map(|f| f.mean_rb_bias).sum::<f32>() / n,
+            clipped_white_fraction: frames.iter().map(|f| f.clipped_white_fraction).sum::<f32>()
+                / n,
+            crushed_black_fraction: frames.iter().map(|f| f.crushed_black_fraction).sum::<f32>()
+                / n,
+        })
+    }
+
+    /// Maximum absolute difference of the mean RGB channels against another frame.
+    pub fn mean_rgb_delta(&self, other: &Self) -> f32 {
+        (0..3)
+            .map(|c| (self.mean_rgb[c] - other.mean_rgb[c]).abs())
+            .fold(0.0_f32, f32::max)
+    }
+}
+
+fn hue_degrees(r: f32, g: f32, b: f32, chroma: f32) -> f32 {
+    let h = if (r.max(g).max(b) - r).abs() < 1e-4 {
+        60.0 * (((g - b) / chroma).rem_euclid(6.0))
+    } else if (r.max(g).max(b) - g).abs() < 1e-4 {
+        60.0 * (((b - r) / chroma) + 2.0)
+    } else {
+        60.0 * (((r - g) / chroma) + 4.0)
+    };
+    h.rem_euclid(360.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    #[test]
+    fn neutral_gray_has_zero_chroma_cast_and_flat_channel_histograms() {
+        let img = RgbaImage::from_pixel(32, 32, Rgba([128, 128, 128, 255]));
+        let s = ColorScopes::from_image(&img);
+        assert_eq!(s.samples, 1024);
+        assert_eq!(s.mean_rgb, [128.0, 128.0, 128.0]);
+        assert!((s.mean_luma - 128.0).abs() < 1e-3);
+        assert!(s.luma_stddev < 1e-3);
+        assert!(s.mean_rb_bias.abs() < 1e-3);
+        assert_eq!(s.rgb_histogram[0], s.rgb_histogram[1]);
+        assert_eq!(s.rgb_histogram[1], s.rgb_histogram[2]);
+        assert!((s.hue_distribution.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+        assert!(s.mean_saturation < 1e-4);
+    }
+
+    #[test]
+    fn warm_cast_and_color_patches_are_quantified() {
+        let img = RgbaImage::from_fn(64, 32, |x, _| {
+            if x < 32 {
+                Rgba([200, 130, 90, 255])
+            } else {
+                Rgba([40, 40, 40, 255])
+            }
+        });
+        let warm = ColorScopes::from_image(&img);
+        assert!(warm.mean_rgb[0] > warm.mean_rgb[1] && warm.mean_rgb[1] > warm.mean_rgb[2]);
+        assert!((55.0..=65.0).contains(&warm.mean_rb_bias));
+        assert!(warm.mean_saturation > 0.1);
+        assert!(warm.luma_stddev > 20.0);
+        assert!(warm.rgb_histogram[0][12] > warm.rgb_histogram[2][12]);
+        assert!(warm.luma_percentiles[0] <= warm.luma_percentiles[2]);
+        assert!(warm.luma_percentiles[2] <= warm.luma_percentiles[4]);
+
+        let cool = ColorScopes::from_image(&RgbaImage::from_fn(64, 32, |x, _| {
+            if x < 32 {
+                Rgba([90, 130, 200, 255])
+            } else {
+                Rgba([40, 40, 40, 255])
+            }
+        }));
+        assert!((-65.0..=-55.0).contains(&cool.mean_rb_bias));
+        assert!(warm.mean_rgb_delta(&cool) > 50.0);
+    }
+
+    #[test]
+    fn averaging_scopes_preserves_channel_balance_and_bounds() {
+        let a = ColorScopes::from_image(&RgbaImage::from_pixel(16, 16, Rgba([60, 60, 60, 255])));
+        let b = ColorScopes::from_image(&RgbaImage::from_pixel(16, 16, Rgba([180, 180, 180, 255])));
+        let avg = ColorScopes::average(&[a, b]).unwrap();
+        assert!((avg.mean_luma - 120.0).abs() < 1.0);
+        assert!(avg.mean_rb_bias.abs() < 1e-3);
+        assert!(ColorScopes::average(&[]).is_err());
+    }
+}

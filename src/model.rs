@@ -594,7 +594,9 @@ impl CompiledStory {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let resolved = resolve_rel(root, Path::new(&screenplay.recording.path));
-        let source_path = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+        let source_path = std::fs::canonicalize(&resolved)
+            .map(|p| PathBuf::from(crate::ffmpeg_ffi::clean_ffmpeg_path(&p.to_string_lossy())))
+            .unwrap_or(resolved);
 
         let src_w = video_info.width;
         let src_h = video_info.height;
@@ -2423,7 +2425,22 @@ fn compile_color_grade(grade: Option<&ColorGrade>, root: &Path) -> Result<Option
             bail!("3D LUT file not found: {}", resolved.display());
         }
         // Parse and cache upfront so invalid `.cube` files fail during `validate`.
-        cached_file_lut(&resolved)?;
+        let lut = cached_file_lut(&resolved)?;
+        let declared_space = g.lut_input_space.unwrap_or(crate::effects::lut3d::LutInputSpace::Srgb);
+        if declared_space == crate::effects::lut3d::LutInputSpace::LinearRec709
+            && lut.input_space != crate::effects::lut3d::LutInputSpace::LinearRec709
+        {
+            bail!(
+                "color.lut_input_space=linear_rec709 requires a .cube LUT declaring linear input"
+            );
+        }
+        if lut.input_space == crate::effects::lut3d::LutInputSpace::LinearRec709
+            && declared_space != crate::effects::lut3d::LutInputSpace::LinearRec709
+        {
+            bail!(
+                "3D LUT declares linear input; set color.lut_input_space=linear_rec709 explicitly to convert sRGB frames before lookup"
+            );
+        }
         out.lut_path = Some(resolved.to_string_lossy().into_owned());
     }
     Ok(Some(out))

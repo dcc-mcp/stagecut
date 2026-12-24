@@ -1533,7 +1533,7 @@ pub fn render_with_encoder(
                 mixed.resize(len, 0.0);
                 let mut crossfade_ranges = Vec::new();
                 mix_audio_crossfades(story, window, &mut mixed, &mut crossfade_ranges);
-                let base_start_s = window.audio_start_s;
+                let base_start_s = window.audio_start_s + window.start;
                 for f in 0..frames {
                     let sample_s = base_start_s + f as i64;
                     if sample_s < window.audio_start_s || sample_s >= window.audio_end_s {
@@ -1898,15 +1898,23 @@ impl<'a> PreviewSession<'a> {
             );
         }
         let source = self.context.inputs.video_frame_at(&story.source_path, story.story_to_source_ms(ms))?;
-        let composed = self.compositor.compose_with_graphics(
+        let mut composed = self.compositor.compose_with_graphics(
             story, source, ms, &mut self.graphics, None,
         )?;
         if !story.clip_transitions.is_empty() {
             let mut tail = VideoReader::open(&story.source_path)?;
-            return apply_clip_transition_if_active(
+            composed = apply_clip_transition_if_active(
                 story, &self.compositor, &mut self.graphics, &mut tail, ms, composed,
-            );
+            )?;
         }
+        // Opaque masks always win over alpha-blended transitions and graphic overlays.
+        crate::effects::apply_masks(
+            &mut composed,
+            story.redactions.iter().filter(|r| {
+                r.style.unwrap_or(story.redaction_style).opaque()
+                    && crate::compositor::is_interval_active(ms, r.start_ms, r.end_ms)
+            }).map(|r| crate::effects::Mask::from_redaction(r, story.redaction_style)),
+        );
         Ok(composed)
     }
 }
@@ -2264,6 +2272,12 @@ fn render_multi_scene_frame(
     story_ms: f64,
 ) -> Result<RgbaImage> {
     let t = story_ms.clamp(0.0, story.story_duration_ms);
+    let transition_active = story.compiled_scenes.iter().any(|scene| {
+        scene.transition_in.as_ref().is_some_and(|tr| {
+            let dur = (tr.duration_ms as f64).min(scene.story_end_ms - scene.story_start_ms);
+            dur > 1.0 && t >= scene.story_start_ms && t < scene.story_start_ms + dur
+        })
+    });
     let idx = story
         .compiled_scenes
         .partition_point(|s| s.story_end_ms <= t)
@@ -2304,7 +2318,7 @@ fn render_multi_scene_frame(
         }
     }
 
-    compositor.compose_scene_hud(canvas, story, t, graphics)
+    compositor.compose_scene_hud(canvas, story, t, graphics, transition_active)
 }
 
 fn apply_clip_transition_if_active(
