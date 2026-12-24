@@ -134,7 +134,7 @@ impl ColorScopes {
         let w = img.width().max(1) as usize;
         let h = img.height().max(1) as usize;
         let total = w.saturating_mul(h);
-        let stride = (total / SCOPE_SAMPLES).max(1);
+        let stride = total.div_ceil(SCOPE_SAMPLES).max(1);
         let raw = img.as_raw();
 
         let mut rgb_histogram = [[0.0_f32; HIST_BINS]; 3];
