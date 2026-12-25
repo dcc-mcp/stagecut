@@ -58,8 +58,9 @@ jobs:
               (cd "$RUNNER_TEMP" && grep "  $archive\$" SHA256SUMS.txt | sha256sum -c -)
               powershell -NoProfile -Command "Expand-Archive -LiteralPath '$RUNNER_TEMP/$archive' -DestinationPath '$lib_dir' -ErrorAction Stop"
               installed="$lib_dir/stagecut-${version}-windows-x86_64"
-              echo "STAGECUT_FFMPEG_DIR=$(cygpath -w "$installed")" >> "$GITHUB_ENV"
-              echo "$installed" >> "$GITHUB_PATH"
+              win_dir="$(cygpath -w "$installed")"
+              echo "STAGECUT_FFMPEG_DIR=$win_dir" >> "$GITHUB_ENV"
+              echo "$win_dir" >> "$GITHUB_PATH"
               ;;
           esac
 

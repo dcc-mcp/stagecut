@@ -543,7 +543,7 @@ pub fn apply_commands(
                     .and_then(Value::as_object_mut)
                     .ok_or_else(|| anyhow!("Effect '{effect_id}' missing stagecut metadata"))?;
 
-                let reset_lut_input_space = lut_input_space.is_some()
+                let prev_reset_lut_input_space = lut_input_space.is_some()
                     && !sc.contains_key("lut_input_space");
                 let reset_white_balance = white_balance.is_some()
                     && !sc.contains_key("white_balance");
@@ -561,7 +561,7 @@ pub fn apply_commands(
                     lut_input_space: sc
                         .get("lut_input_space")
                         .and_then(|v| serde_json::from_value(v.clone()).ok()),
-                    reset_lut_input_space,
+                    reset_lut_input_space: prev_reset_lut_input_space,
                     lut_intensity: sc
                         .get("lut_intensity")
                         .and_then(Value::as_f64)
@@ -611,7 +611,7 @@ pub fn apply_commands(
                 }
                 if let Some(space) = lut_input_space {
                     sc.insert("lut_input_space".to_string(), serde_json::to_value(space)?);
-                } else if reset_lut_input_space {
+                } else if *reset_lut_input_space {
                     sc.remove("lut_input_space");
                 }
                 if let Some(li) = lut_intensity {
@@ -1811,6 +1811,63 @@ mod tests {
         let sp_restored = otio_to_screenplay(&restored).unwrap();
         assert_eq!(sp_restored.edit.scenes.len(), 1);
         assert!(sp_restored.edit.stylize.is_none());
+    }
+
+    #[test]
+    fn set_color_grade_inverse_restores_absent_lut_input_space() {
+        use crate::effects::lut3d::LutInputSpace;
+
+        let dir = tempfile::tempdir().unwrap();
+        let otiod = dir.path().join("vlog.otiod");
+        let mut tl = create_empty_project_timeline("Test Vlog", 30, Some(RenderPreset::Wecom));
+        let bundle = OtiodBundle::create(&otiod, &tl).unwrap();
+
+        let receipt = apply_commands(
+            &bundle,
+            &mut tl,
+            &[EditCommand::SetColorGrade {
+                effect_id: "eff_color_grade".into(),
+                enabled: Some(true),
+                preset: None,
+                lut_path: None,
+                lut_input_space: Some(LutInputSpace::LinearRec709),
+                reset_lut_input_space: false,
+                lut_intensity: None,
+                exposure: None,
+                contrast: None,
+                saturation: None,
+                temperature: None,
+                vignette: None,
+                grain: None,
+                halation: None,
+                white_balance: None,
+                highlight_rolloff: None,
+                layer_blend: None,
+                cdl: None,
+            }],
+        )
+        .unwrap();
+        fn color_meta<'a>(tl: &'a Timeline) -> &'a serde_json::Map<String, Value> {
+            tl.tracks.children.iter()
+                .flat_map(|track| &track.effects)
+                .chain(&tl.tracks.effects)
+                .find(|eff| eff.stagecut_id() == Some("eff_color_grade"))
+                .unwrap()
+                .metadata
+                .get("stagecut")
+                .unwrap()
+                .as_object()
+                .unwrap()
+        }
+        assert_eq!(color_meta(&tl).get("lut_input_space").unwrap(), "linear_rec709");
+
+        // Apply the returned inverse command directly, as non-snapshot callers do.
+        assert_eq!(receipt.inverse_ops.len(), 1);
+        apply_commands(&bundle, &mut tl, &receipt.inverse_ops).unwrap();
+        assert!(
+            color_meta(&tl).get("lut_input_space").is_none(),
+            "inverse command must remove an originally absent lut_input_space"
+        );
     }
 
     #[test]
