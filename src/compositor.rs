@@ -81,21 +81,24 @@ impl Compositor {
     ) -> RgbaImage {
         let (mut out, view, src_work) = self.compose_base(story, source_frame, story_ms, None);
         story.luts.apply(&mut out, story_ms);
-        self.compose_annotations(out, view, Some(&src_work), story, story_ms, false)
+        let mut out = self.compose_annotations_unfaded(out, view, Some(&src_work), story, story_ms);
+        apply_story_fades(&mut out, story, story_ms);
+        out
     }
 
-    pub(crate) fn compose_with_graphics(
+    pub(crate) fn compose_with_graphics_unfaded(
         &self,
         story: &CompiledStory,
         source_frame: &RgbaImage,
         story_ms: f64,
         graphics: &mut Graphics<'_>,
         cache: Option<&mut Option<CachedBase>>,
-    ) -> Result<RgbaImage> {
+    ) -> Result<(RgbaImage, View)> {
         let (mut out, view, src_work) = self.compose_base(story, source_frame, story_ms, cache);
         story.luts.apply(&mut out, story_ms);
         graphics.draw(&mut out, story_ms, story.layer_blend)?;
-        Ok(self.compose_annotations(out, view, Some(&src_work), story, story_ms, false))
+        let out = self.compose_annotations_unfaded(out, view, Some(&src_work), story, story_ms);
+        Ok((out, view))
     }
 
     /// Apply story-level HUD overlays (captions, timed cards, chapters, watermark, global fades)
@@ -106,7 +109,6 @@ impl Compositor {
         story: &CompiledStory,
         story_ms: f64,
         graphics: &mut Graphics<'_>,
-        transition_active: bool,
     ) -> Result<RgbaImage> {
         let view = View {
             crop_x0: 0, crop_y0: 0, crop_x1: out.width(), crop_y1: out.height(),
@@ -116,7 +118,6 @@ impl Compositor {
         // Protect both outgoing and incoming frames before any alpha blend,
         // PiP copy, or soft-focus sampling can cross a privacy boundary.
         apply_masks(&mut out, active_masks(story, story_ms));
-        let sealed = transition_active;
         let inset = story.insets.iter()
             .any(|i| is_interval_active(story_ms, i.start_ms, i.end_ms))
             .then(|| out.clone());
@@ -127,7 +128,9 @@ impl Compositor {
             lens.apply(&mut out, story.accent_rgb);
         }
         graphics.draw(&mut out, story_ms, story.layer_blend)?;
-        Ok(self.compose_annotations(out, view, inset.as_ref(), story, story_ms, sealed))
+        let mut out = self.compose_annotations_unfaded(out, view, inset.as_ref(), story, story_ms);
+        apply_story_fades(&mut out, story, story_ms);
+        Ok(out)
     }
 
     fn compose_base<'a>(
@@ -246,14 +249,13 @@ impl Compositor {
         canvas
     }
 
-    fn compose_annotations(
+    fn compose_annotations_unfaded(
         &self,
         mut out: RgbaImage,
         view: View,
         src_work: Option<&RgbaImage>,
         story: &CompiledStory,
         story_ms: f64,
-        sealed_for_transition: bool,
     ) -> RgbaImage {
         let scale_ui = (story.output_height as f32 / 540.0).clamp(0.6, 2.0);
 
@@ -379,44 +381,8 @@ impl Compositor {
 
         out = self.compose_hud_layers(out, story, story_ms, scale_ui, src_work);
 
-        if sealed_for_transition {
-            apply_masks(&mut out, active_masks(story, story_ms).filter(|m| m.style.opaque()));
-        }
-
         // 6. Restore opaque masks over annotations, without drawing outside the camera view.
-        let region = story.output_region;
-        let mut opaque = active_masks(story, story_ms).filter(|m| m.style.opaque()).peekable();
-        let mut corners = Vec::new();
-        if opaque.peek().is_some() {
-            if let Some(bg) = &story.backdrop {
-                bg.for_each_corner(region, |x, y, _| {
-                    let at = (region.x + x, region.y + y);
-                    corners.push((at, out[at]));
-                });
-            }
-        }
-        let mut mapped = Vec::new();
-        for mask in opaque {
-            let r = mask.rect;
-            let [x, y, w, h] = view.map_rect(r.x, r.y, r.width, r.height);
-            let left = x.max(region.x as f64);
-            let top = y.max(region.y as f64);
-            let right = (x + w).min((region.x + region.width) as f64);
-            let bottom = (y + h).min((region.y + region.height) as f64);
-            if right > left && bottom > top {
-                let rect = Rect { x: left, y: top, width: right - left, height: bottom - top };
-                mapped.push(Mask { rect, ..mask });
-            }
-        }
-        crate::effects::apply_masks_inside(
-            &mut out, mapped.into_iter(),
-            [region.x, region.y, region.x + region.width, region.y + region.height],
-        );
-        for (at, pixel) in corners {
-            out[at] = pixel;
-        }
-
-        apply_story_fades(&mut out, story, story_ms);
+        seal_opaque_masks(&mut out, view, story, story_ms);
         out
     }
 
@@ -661,7 +627,47 @@ impl Compositor {
     }
 }
 
-fn apply_story_fades(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64) {
+pub(crate) fn seal_opaque_masks(
+    out: &mut RgbaImage,
+    view: View,
+    story: &CompiledStory,
+    story_ms: f64,
+) {
+    let region = story.output_region;
+    let mut opaque = active_masks(story, story_ms).filter(|m| m.style.opaque()).peekable();
+    let mut corners = Vec::new();
+    if opaque.peek().is_some() {
+        if let Some(bg) = &story.backdrop {
+            bg.for_each_corner(region, |x, y, _| {
+                let at = (region.x + x, region.y + y);
+                corners.push((at, out[at]));
+            });
+        }
+    }
+    let mut mapped = Vec::new();
+    for mask in opaque {
+        let r = mask.rect;
+        let [x, y, w, h] = view.map_rect(r.x, r.y, r.width, r.height);
+        let left = x.max(region.x as f64);
+        let top = y.max(region.y as f64);
+        let right = (x + w).min((region.x + region.width) as f64);
+        let bottom = (y + h).min((region.y + region.height) as f64);
+        if right > left && bottom > top {
+            let rect = Rect { x: left, y: top, width: right - left, height: bottom - top };
+            mapped.push(Mask { rect, ..mask });
+        }
+    }
+    crate::effects::apply_masks_inside(
+        out,
+        mapped.into_iter(),
+        [region.x, region.y, region.x + region.width, region.y + region.height],
+    );
+    for (at, pixel) in corners {
+        out[at] = pixel;
+    }
+}
+
+pub(crate) fn apply_story_fades(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64) {
     let mut alpha = 1.0_f64;
     if let Some(fi) = story.fade_in_ms {
         if fi > 0 && story_ms < fi as f64 {

@@ -973,3 +973,250 @@ fn opaque_privacy_masks_survive_transitions_and_alpha_overlays() {
         assert_ne!(frame[(10, 10)], Rgba([0, 0, 0, 255]), "unrelated pixels must remain visible");
     }
 }
+
+#[test]
+fn frosted_mask_respects_story_fades_without_double_halo() {
+    use stagecut::media::{PreviewSession, VideoReader};
+
+    let chart_mp4 = format!(
+        "{}/tests/golden/color_chart.mp4",
+        env!("CARGO_MANIFEST_DIR")
+    )
+    .replace('\\', "/");
+
+    let mut faded = script();
+    faded["recording"]["path"] = json!(chart_mp4);
+    faded["edit"]["fade_in_ms"] = json!(300);
+    faded["edit"]["fade_out_ms"] = json!(300);
+    faded["edit"]["redactions"] = json!([{
+        "start_ms": 0,
+        "end_ms": 1000,
+        "rect": {"x": 80, "y": 40, "width": 160, "height": 100},
+        "style": "frosted"
+    }]);
+    let faded_story = story(faded);
+    let mut session = PreviewSession::new(&faded_story);
+    for boundary_ms in [0.0, 999.0, 1000.0] {
+        let frame = session.frame(boundary_ms).unwrap();
+        for (x, y, px) in frame.enumerate_pixels() {
+            assert_eq!(
+                *px,
+                Rgba([0, 0, 0, 255]),
+                "frosted mask broke black fade at {boundary_ms}ms ({x},{y}): {px:?}"
+            );
+        }
+    }
+
+    let mut unfaded = script();
+    unfaded["recording"]["path"] = json!(chart_mp4);
+    unfaded["edit"]["fade_in_ms"] = json!(0);
+    unfaded["edit"]["fade_out_ms"] = json!(0);
+    unfaded["edit"]["redactions"] = json!([{
+        "start_ms": 0,
+        "end_ms": 1000,
+        "rect": {"x": 80, "y": 40, "width": 160, "height": 100},
+        "style": "frosted"
+    }]);
+    let unfaded_story = story(unfaded);
+    let preview = PreviewSession::new(&unfaded_story).frame(500.0).unwrap();
+    let mut reader = VideoReader::open(&unfaded_story.source_path).unwrap();
+    let raw = reader
+        .frame_at(unfaded_story.story_to_source_ms(500.0))
+        .unwrap();
+    let direct = Compositor::new(&unfaded_story).compose_frame(&unfaded_story, raw, 500.0);
+    assert_eq!(
+        preview, direct,
+        "PreviewSession::frame must not apply Frosted twice on single-source frames"
+    );
+}
+
+#[test]
+fn single_source_clip_transitions_seal_opaque_masks_in_preview_and_export() {
+    use stagecut::media::{PreviewSession, VideoReader, render_screenplay};
+
+    let chart_mp4 = format!(
+        "{}/tests/golden/color_chart.mp4",
+        env!("CARGO_MANIFEST_DIR")
+    )
+    .replace('\\', "/");
+
+    let build = |with_transition: bool| {
+        let mut data = script();
+        data["recording"]["path"] = json!(chart_mp4);
+        data["render"] = json!({"width": 320, "height": 180, "fps": 20});
+        data["edit"]["cover"] = json!({"at_ms": 450});
+        data["edit"]["clips"] = json!([
+            {"start_ms": 0, "end_ms": 500},
+            {"start_ms": 500, "end_ms": 1000}
+        ]);
+        // End both opaque masks right at the clip cut (500ms) so the incoming clip head
+        // sampled at 500ms is unmasked before transition blending.
+        data["edit"]["redactions"] = json!([
+            {"start_ms": 0, "end_ms": 500, "rect": {"x": 80, "y": 40, "width": 70, "height": 90}, "style": "solid_black"},
+            {"start_ms": 0, "end_ms": 500, "rect": {"x": 160, "y": 40, "width": 70, "height": 90}, "style": "frosted"}
+        ]);
+        if with_transition {
+            data["edit"]["clip_transitions"] = json!([
+                {"after_clip": 0, "kind": "crossfade", "duration_ms": 200}
+            ]);
+        }
+        story(data)
+    };
+
+    let with_tr = build(true);
+    let without_tr = build(false);
+
+    let steady_with_tr = PreviewSession::new(&with_tr).frame(100.0).unwrap();
+    let steady_without_tr = PreviewSession::new(&without_tr).frame(100.0).unwrap();
+    assert_eq!(
+        steady_with_tr, steady_without_tr,
+        "non-transition frames must not apply Frosted twice when clip_transitions exist"
+    );
+
+    let preview_mid = PreviewSession::new(&with_tr).frame(450.0).unwrap();
+    for y in 42..128 {
+        for x in 82..148 {
+            assert_eq!(
+                preview_mid[(x, y)],
+                Rgba([0, 0, 0, 255]),
+                "preview leaked unmasked incoming clip through solid_black at ({x},{y})"
+            );
+        }
+        for x in 162..228 {
+            let p = preview_mid[(x, y)].0;
+            assert!(
+                (35..=95).contains(&p[0])
+                    && p[0].abs_diff(p[1]) <= 4
+                    && p[0].abs_diff(p[2]) <= 8,
+                "preview leaked bright color patch through frosted rect at ({x},{y}): {p:?}"
+            );
+        }
+    }
+    // Interior pixels beyond soft_blur boundary support match steady frosted core bit-for-bit.
+    for y in 54..116 {
+        for x in 174..216 {
+            assert_eq!(
+                preview_mid[(x, y)],
+                steady_with_tr[(x, y)],
+                "preview frosted interior diverged at ({x},{y})"
+            );
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let out_webm = dir.path().join("clip_transition_mask.webm");
+    render_screenplay(&with_tr, &out_webm).unwrap();
+    let mut exported = VideoReader::open(&out_webm).unwrap();
+    // PTS 0 (0.0ms) is cover at 450ms; PTS 10 (500.0ms at 20fps) is story frame idx 9 (450.0ms).
+    for video_ms in [0.0, 500.0] {
+        let frame = exported.frame_at(video_ms).unwrap();
+        for y in 46..124 {
+            for x in 86..144 {
+                let p = frame[(x, y)].0;
+                assert!(
+                    p[0] <= 6 && p[1] <= 6 && p[2] <= 6,
+                    "exported video leaked incoming clip through solid_black at {video_ms}ms ({x},{y}): {p:?}"
+                );
+            }
+            for x in 168..222 {
+                let p = frame[(x, y)].0;
+                assert!(
+                    (35..=95).contains(&p[0]) && p[0].abs_diff(p[2]) <= 12,
+                    "exported video leaked bright color patch through frosted core at {video_ms}ms ({x},{y}): {p:?}"
+                );
+            }
+        }
+        // Unmasked white/gray patch outside the masks stays bright.
+        assert!(frame[(95, 15)][0] > 180);
+    }
+}
+
+#[test]
+fn multi_scene_transitions_keep_frosted_mask_identical_and_inside_chapter_bounds() {
+    use stagecut::media::PreviewSession;
+
+    let dir = tempdir().unwrap();
+    let img_path = dir.path().join("scene.png");
+    RgbaImage::from_pixel(320, 180, Rgba([235, 180, 110, 255]))
+        .save(&img_path)
+        .unwrap();
+
+    for bar_pos in ["top", "bottom"] {
+        let make_story = |with_transition: bool, with_mask: bool| {
+            let second_scene = if with_transition {
+                json!({
+                    "kind": "image",
+                    "path": "scene.png",
+                    "duration_ms": 500,
+                    "transition_in": {"kind": "crossfade", "duration_ms": 200}
+                })
+            } else {
+                json!({
+                    "kind": "image",
+                    "path": "scene.png",
+                    "duration_ms": 500
+                })
+            };
+            let redactions = if with_mask {
+                json!([
+                    {"start_ms": 0, "end_ms": 1000, "rect": {"x": 40, "y": 0, "width": 120, "height": 80}, "style": "frosted"},
+                    {"start_ms": 0, "end_ms": 1000, "rect": {"x": 170, "y": 100, "width": 120, "height": 80}, "style": "frosted"}
+                ])
+            } else {
+                json!([])
+            };
+            let sp_val = json!({
+                "version": 1,
+                "edit": {
+                    "style": {"chapter_bar_position": bar_pos},
+                    "chapters": [
+                        {"start_ms": 0, "end_ms": 500, "title": "Intro"},
+                        {"start_ms": 500, "end_ms": 1000, "title": "Detail"}
+                    ],
+                    "redactions": redactions,
+                    "scenes": [
+                        {"kind": "image", "path": "scene.png", "duration_ms": 500},
+                        second_scene
+                    ]
+                },
+                "render": {"width": 320, "height": 180, "fps": 20}
+            });
+            let sp_path = dir.path().join(format!("ms_{bar_pos}_{with_transition}_{with_mask}.json"));
+            fs::write(&sp_path, serde_json::to_string(&sp_val).unwrap()).unwrap();
+            let sp: Screenplay = serde_json::from_value(sp_val).unwrap();
+            CompiledStory::compile_auto(&sp, &sp_path).unwrap()
+        };
+
+        let tr_masked = make_story(true, true);
+        let cut_masked = make_story(false, true);
+        let tr_unmasked = make_story(true, false);
+
+        // At 550ms (mid-transition across two identical scenes), the frosted mask must
+        // match the non-transition story pixel-for-pixel (no double-frosted halo jump).
+        let frame_tr = PreviewSession::new(&tr_masked).frame(550.0).unwrap();
+        let frame_cut = PreviewSession::new(&cut_masked).frame(550.0).unwrap();
+        assert_eq!(
+            frame_tr, frame_cut,
+            "multi-scene transition double-applied Frosted mask ({bar_pos} chapter bar)"
+        );
+
+        // Neither the mask nor its feather halo may bleed outside output_region into the chapter strip.
+        let frame_clean = PreviewSession::new(&tr_unmasked).frame(550.0).unwrap();
+        let band_h = stagecut::model::chapter_bar_band_height(180);
+        assert!(band_h > 0);
+        let band_rows = if bar_pos == "top" {
+            0..band_h
+        } else {
+            (180 - band_h)..180
+        };
+        for y in band_rows {
+            for x in 0..320 {
+                assert_eq!(
+                    frame_tr[(x, y)],
+                    frame_clean[(x, y)],
+                    "frosted mask bled into {bar_pos} chapter bar at ({x},{y})"
+                );
+            }
+        }
+    }
+}

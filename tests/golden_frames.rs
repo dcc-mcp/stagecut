@@ -115,27 +115,33 @@ fn cases(dir: &Path) -> Vec<GoldenSpec> {
     specs
 }
 
-fn fixture_inputs(dir: &Path) {
-    color_chart().save(dir.join("color_chart.png")).unwrap();
-    RgbaImage::from_fn(48, 48, |x, y| {
-        let alpha = if x < 12 || y < 12 {
-            0
-        } else if x < 24 || y < 24 {
-            128
-        } else {
-            255
-        };
-        Rgba([180, 180, 180, alpha])
-    })
-    .save(dir.join("alpha_overlay.png"))
-    .unwrap();
+fn fixture_inputs(dir: &Path, update: bool) {
+    let chart_path = dir.join("color_chart.png");
+    if update || !chart_path.exists() {
+        color_chart().save(chart_path).unwrap();
+    }
+    let alpha_path = dir.join("alpha_overlay.png");
+    if update || !alpha_path.exists() {
+        RgbaImage::from_fn(48, 48, |x, y| {
+            let alpha = if x < 12 || y < 12 {
+                0
+            } else if x < 24 || y < 24 {
+                128
+            } else {
+                255
+            };
+            Rgba([180, 180, 180, alpha])
+        })
+        .save(alpha_path)
+        .unwrap();
+    }
 }
 
 #[test]
 fn golden_frames_match_within_tolerance() {
     let dir = Path::new(GOLDEN_DIR);
-    fixture_inputs(dir);
     let update = std::env::var("STAGECUT_UPDATE_GOLDEN").is_ok();
+    fixture_inputs(dir, update);
     for spec in cases(dir) {
         let actual = render_case(&spec, dir);
         let path = golden_path(&spec.name);

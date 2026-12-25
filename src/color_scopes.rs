@@ -193,7 +193,25 @@ impl ColorScopes {
             }
         }
 
-        let samples = luma_values.len().max(1);
+        if luma_values.is_empty() {
+            return Self {
+                samples: 0,
+                mean_rgb: [0.0; 3],
+                mean_luma: 0.0,
+                luma_stddev: 0.0,
+                luma_percentiles: [0.0; 5],
+                rgb_histogram,
+                luma_waveform,
+                hue_distribution,
+                mean_saturation: 0.0,
+                neutral_fraction: 0.0,
+                mean_rb_bias: 0.0,
+                clipped_white_fraction: 0.0,
+                crushed_black_fraction: 0.0,
+            };
+        }
+
+        let samples = luma_values.len();
         let inv = 1.0 / samples as f32;
         for row in &mut rgb_histogram {
             for v in row {
@@ -226,6 +244,9 @@ impl ColorScopes {
 
         luma_values.sort_by(|a, b| a.total_cmp(b));
         let percentile = |q: f64| -> f32 {
+            if luma_values.is_empty() {
+                return 0.0;
+            }
             let pos = (q * (luma_values.len() - 1) as f64).round() as usize;
             luma_values[pos.min(luma_values.len() - 1)]
         };
@@ -349,5 +370,9 @@ mod tests {
         assert!((avg.mean_luma - 120.0).abs() < 1.0);
         assert!(avg.mean_rb_bias.abs() < 1e-3);
         assert!(ColorScopes::average(&[]).is_err());
+
+        let empty = ColorScopes::from_image(&RgbaImage::new(0, 0));
+        assert_eq!(empty.samples, 0);
+        assert_eq!(empty.luma_percentiles, [0.0; 5]);
     }
 }

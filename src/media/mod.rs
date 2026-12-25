@@ -1606,6 +1606,7 @@ pub fn render_with_encoder(
     } else {
         story.cover.at_ms as f64
     };
+    let mut tail_inputs = SceneInputs::default();
     let cover_img = if !story.compiled_scenes.is_empty() {
         let mut ctx = SceneRenderContext::default();
         render_multi_scene_frame(story, &compositor, &mut graphics, &mut ctx, cover_story_ms)?
@@ -1613,7 +1614,15 @@ pub fn render_with_encoder(
         let cover_source_ms = story.story_to_source_ms(cover_story_ms);
         let mut cover_reader = VideoReader::open(&story.source_path)?;
         let src_frame = cover_reader.frame_at(cover_source_ms)?;
-        compositor.compose_with_graphics(story, src_frame, cover_story_ms, &mut graphics, None)?
+        compose_single_source_frame(
+            story,
+            &compositor,
+            &mut graphics,
+            src_frame,
+            cover_story_ms,
+            None,
+            (!story.clip_transitions.is_empty()).then_some(&mut tail_inputs),
+        )?
     };
 
     // 2. Encode cover frame + all story frames sequentially.
@@ -1638,9 +1647,6 @@ pub fn render_with_encoder(
         }
     } else {
         let mut reader = VideoReader::open(&story.source_path)?;
-        let mut tail_reader = (!story.clip_transitions.is_empty())
-            .then(|| VideoReader::open(&story.source_path))
-            .transpose()?;
         let mut base = None;
         for (out_idx, idx) in (start_frame..end_frame).enumerate() {
             let story_ms = (idx as f64) * 1000.0 / story.fps as f64;
@@ -1653,24 +1659,15 @@ pub fn render_with_encoder(
             let reuse = base.is_some()
                 || (idx + 1 < end_frame
                     && reader.holds_until(story.story_to_source_ms(next_ms)));
-            let mut composed = compositor.compose_with_graphics(
+            let composed = compose_single_source_frame(
                 story,
+                &compositor,
+                &mut graphics,
                 reader.current_image()?,
                 story_ms,
-                &mut graphics,
                 reuse.then_some(&mut base),
+                (!story.clip_transitions.is_empty()).then_some(&mut tail_inputs),
             )?;
-
-            if let Some(t_reader) = tail_reader.as_mut() {
-                composed = apply_clip_transition_if_active(
-                    story,
-                    &compositor,
-                    &mut graphics,
-                    t_reader,
-                    story_ms,
-                    composed,
-                )?;
-            }
 
             encoder.encode_rgba(&composed, (out_idx + 1) as i64)?;
         }
@@ -1743,6 +1740,7 @@ fn render_story_to_gif_range(
         }
     } else {
         let mut reader = VideoReader::open(&story.source_path)?;
+        let mut tail_inputs = SceneInputs::default();
         let mut base = None;
         for idx in start_frame..end_frame {
             let story_ms = (idx as f64) * 1000.0 / story.fps as f64;
@@ -1755,12 +1753,14 @@ fn render_story_to_gif_range(
             let reuse = base.is_some()
                 || (idx + 1 < end_frame
                     && reader.holds_until(story.story_to_source_ms(next_ms)));
-            frames.push(compositor.compose_with_graphics(
+            frames.push(compose_single_source_frame(
                 story,
+                &compositor,
+                &mut graphics,
                 reader.current_image()?,
                 story_ms,
-                &mut graphics,
                 reuse.then_some(&mut base),
+                (!story.clip_transitions.is_empty()).then_some(&mut tail_inputs),
             )?);
         }
     }
@@ -1875,6 +1875,7 @@ pub struct PreviewSession<'a> {
     compositor: Compositor,
     graphics: Graphics<'a>,
     context: SceneRenderContext,
+    tail_inputs: SceneInputs,
 }
 
 impl<'a> PreviewSession<'a> {
@@ -1884,6 +1885,7 @@ impl<'a> PreviewSession<'a> {
             compositor: Compositor::new(story),
             graphics: Graphics::new(&story.graphics),
             context: SceneRenderContext::default(),
+            tail_inputs: SceneInputs::default(),
         }
     }
 
@@ -1897,59 +1899,19 @@ impl<'a> PreviewSession<'a> {
                 story, &self.compositor, &mut self.graphics, &mut self.context, ms,
             );
         }
-        let source = self.context.inputs.video_frame_at(&story.source_path, story.story_to_source_ms(ms))?;
-        let mut composed = self.compositor.compose_with_graphics(
-            story, source, ms, &mut self.graphics, None,
-        )?;
-        if !story.clip_transitions.is_empty() {
-            let mut tail = VideoReader::open(&story.source_path)?;
-            composed = apply_clip_transition_if_active(
-                story, &self.compositor, &mut self.graphics, &mut tail, ms, composed,
-            )?;
-        }
-        let region = story.output_region;
-        let pose = crate::motion::evaluate_camera_pose(&story.camera, ms, story.reduced_motion);
-        let view = crate::scaling::View::from_camera(
-            story.crop, pose.state, region.width, region.height,
-        ).positioned_in(region);
-        let mut opaque = story.redactions.iter().filter(|r| {
-            r.style.unwrap_or(story.redaction_style).opaque()
-                && crate::compositor::is_interval_active(ms, r.start_ms, r.end_ms)
-        }).peekable();
-        let mut corners = Vec::new();
-        if opaque.peek().is_some() {
-            if let Some(bg) = &story.backdrop {
-                bg.for_each_corner(region, |x, y, _| {
-                    let at = (region.x + x, region.y + y);
-                    corners.push((at, composed[at]));
-                });
-            }
-        }
-        let mut mapped = Vec::new();
-        for r in opaque {
-            let [x, y, w, h] = view.map_rect(r.rect.x, r.rect.y, r.rect.width, r.rect.height);
-            let left = x.max(region.x as f64);
-            let top = y.max(region.y as f64);
-            let right = (x + w).min((region.x + region.width) as f64);
-            let bottom = (y + h).min((region.y + region.height) as f64);
-            if right > left && bottom > top {
-                mapped.push(crate::effects::Mask {
-                    rect: crate::screenplay::Rect {
-                        x: left, y: top, width: right - left, height: bottom - top,
-                    },
-                    style: r.style.unwrap_or(story.redaction_style),
-                    strength: r.strength,
-                });
-            }
-        }
-        crate::effects::apply_masks_inside(
-            &mut composed, mapped.into_iter(),
-            [region.x, region.y, region.x + region.width, region.y + region.height],
-        );
-        for (at, pixel) in corners {
-            composed[at] = pixel;
-        }
-        Ok(composed)
+        let source = self
+            .context
+            .inputs
+            .video_frame_at(&story.source_path, story.story_to_source_ms(ms))?;
+        compose_single_source_frame(
+            story,
+            &self.compositor,
+            &mut self.graphics,
+            source,
+            ms,
+            None,
+            (!story.clip_transitions.is_empty()).then_some(&mut self.tail_inputs),
+        )
     }
 }
 
@@ -2306,12 +2268,6 @@ fn render_multi_scene_frame(
     story_ms: f64,
 ) -> Result<RgbaImage> {
     let t = story_ms.clamp(0.0, story.story_duration_ms);
-    let transition_active = story.compiled_scenes.iter().any(|scene| {
-        scene.transition_in.as_ref().is_some_and(|tr| {
-            let dur = (tr.duration_ms as f64).min(scene.story_end_ms - scene.story_start_ms);
-            dur > 1.0 && t >= scene.story_start_ms && t < scene.story_start_ms + dur
-        })
-    });
     let idx = story
         .compiled_scenes
         .partition_point(|s| s.story_end_ms <= t)
@@ -2352,21 +2308,61 @@ fn render_multi_scene_frame(
         }
     }
 
-    compositor.compose_scene_hud(canvas, story, t, graphics, transition_active)
+    compositor.compose_scene_hud(canvas, story, t, graphics)
+}
+
+fn compose_single_source_frame(
+    story: &CompiledStory,
+    compositor: &Compositor,
+    graphics: &mut Graphics<'_>,
+    source_frame: &RgbaImage,
+    story_ms: f64,
+    cache: Option<&mut Option<crate::compositor::CachedBase>>,
+    tail_inputs: Option<&mut SceneInputs>,
+) -> Result<RgbaImage> {
+    let (mut composed, view) = compositor.compose_with_graphics_unfaded(
+        story,
+        source_frame,
+        story_ms,
+        graphics,
+        cache,
+    )?;
+    if let Some(inputs) = tail_inputs {
+        let (blended, transitioned) = apply_clip_transition_if_active(
+            story,
+            compositor,
+            graphics,
+            inputs,
+            story_ms,
+            composed,
+        )?;
+        composed = blended;
+        if transitioned {
+            crate::compositor::seal_opaque_masks(&mut composed, view, story, story_ms);
+        }
+    }
+    crate::compositor::apply_story_fades(&mut composed, story, story_ms);
+    Ok(composed)
 }
 
 fn apply_clip_transition_if_active(
     story: &CompiledStory,
     compositor: &Compositor,
     graphics: &mut Graphics<'_>,
-    tail_reader: &mut VideoReader,
+    tail_inputs: &mut SceneInputs,
     story_ms: f64,
     current_frame: RgbaImage,
-) -> Result<RgbaImage> {
+) -> Result<(RgbaImage, bool)> {
     for tr in &story.clip_transitions {
-        if let Some(prev_clip) = story.clips.get(tr.after_clip) {
+        if let (Some(prev_clip), Some(next_clip)) = (
+            story.clips.get(tr.after_clip),
+            story.clips.get(tr.after_clip + 1),
+        ) {
             let cut_ms = prev_clip.story_end_ms;
             let dur = tr.duration_ms as f64;
+            if dur <= 0.0 {
+                continue;
+            }
             let start = cut_ms - dur * 0.5;
             let end = cut_ms + dur * 0.5;
             if story_ms >= start && story_ms < end {
@@ -2378,45 +2374,38 @@ fn apply_clip_transition_if_active(
                 };
                 if story_ms < cut_ms {
                     // Blend current outgoing clip toward incoming clip head
-                    let next_clip = &story.clips[tr.after_clip + 1];
                     let in_src = next_clip.source_start_ms as f64;
-                    let in_raw = tail_reader.frame_at(in_src)?;
-                    let in_frame = compositor.compose_with_graphics(
+                    let in_raw = tail_inputs.video_frame_at(&story.source_path, in_src)?;
+                    let (in_frame, _) = compositor.compose_with_graphics_unfaded(
                         story,
                         in_raw,
                         next_clip.story_start_ms,
                         graphics,
                         None,
                     )?;
-                    return Ok(blend_transition_with_options(
-                        &current_frame,
-                        &in_frame,
-                        tr.kind,
-                        t,
-                        opts,
+                    return Ok((
+                        blend_transition_with_options(&current_frame, &in_frame, tr.kind, t, opts),
+                        true,
                     ));
                 } else {
                     let out_src = (prev_clip.source_end_ms - 1).max(prev_clip.source_start_ms) as f64;
-                    let out_raw = tail_reader.frame_at(out_src)?;
-                    let out_frame = compositor.compose_with_graphics(
+                    let out_raw = tail_inputs.video_frame_at(&story.source_path, out_src)?;
+                    let (out_frame, _) = compositor.compose_with_graphics_unfaded(
                         story,
                         out_raw,
                         (cut_ms - 1.0).max(0.0),
                         graphics,
                         None,
                     )?;
-                    return Ok(blend_transition_with_options(
-                        &out_frame,
-                        &current_frame,
-                        tr.kind,
-                        t,
-                        opts,
+                    return Ok((
+                        blend_transition_with_options(&out_frame, &current_frame, tr.kind, t, opts),
+                        true,
                     ));
                 }
             }
         }
     }
-    Ok(current_frame)
+    Ok((current_frame, false))
 }
 
 /// Mix a decoded overlapping audio pair with equal-power `cos`/`sin` gains.
