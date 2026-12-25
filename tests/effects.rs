@@ -30,7 +30,12 @@ fn compile(data: Value, path: &Path) -> anyhow::Result<CompiledStory> {
         codec: "h264".into(),
         pixel_format: "yuv420p".into(),
     };
-    CompiledStory::compile(&sp, path, &info)
+    let root = if path == Path::new("story.json") {
+        Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests"))
+    } else {
+        path
+    };
+    CompiledStory::compile(&sp, root, &info)
 }
 
 fn story(data: Value) -> CompiledStory {
@@ -853,4 +858,570 @@ fn cdl_negative_offset_is_valid_while_non_finite_is_rejected() {
     let mut data = script();
     data["edit"]["color"] = json!({ "cdl": { "slope": [-1.0, 1.0, 1.0] } });
     assert!(compile(data, Path::new("story.json")).is_err());
+}
+
+#[test]
+fn cube_lut_input_space_metadata_is_validated_and_explicitly_opted_in() {
+    use stagecut::effects::lut3d::{build_preset_lut, CubeLut3D, LutInputSpace, LutPreset};
+    use image::Rgba;
+
+    let identity = build_preset_lut(LutPreset::Identity, 2).unwrap();
+    let entries = identity
+        .data
+        .iter()
+        .map(|c| format!("{:.6} {:.6} {:.6}", c[0], c[1], c[2]))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let cube = |header: &str| format!("{header}\nLUT_3D_SIZE 2\n{entries}\n");
+
+    // Missing metadata defaults to display-encoded sRGB.
+    assert_eq!(CubeLut3D::parse_str(&cube("")).unwrap().input_space, LutInputSpace::Srgb);
+    assert_eq!(
+        CubeLut3D::parse_str(&cube("INPUT_COLORSPACE \"sRGB\"\nINPUT_TRANSFER_FUNCTION srgb")).unwrap().input_space,
+        LutInputSpace::Srgb
+    );
+    let linear = cube("INPUT_COLORSPACE \"Linear Rec.709\"\nINPUT_TRANSFER_FUNCTION linear");
+    assert_eq!(CubeLut3D::parse_str(&linear).unwrap().input_space, LutInputSpace::LinearRec709);
+    for hdr in [
+        cube("INPUT_COLORSPACE Rec.2020 PQ\nINPUT_TRANSFER_FUNCTION PQ"),
+        cube("INPUT_TRANSFER_FUNCTION HLG"),
+    ] {
+        let err = CubeLut3D::parse_str(&hdr).unwrap_err().to_string();
+        assert!(err.contains("HDR"), "expected HDR rejection, got {err}");
+    }
+    assert!(CubeLut3D::parse_str(&cube("INPUT_COLORSPACE sRGB\nINPUT_TRANSFER_FUNCTION linear")).is_err());
+    assert!(CubeLut3D::parse_str(&cube("INPUT_COLORSPACE ACEScg")).is_err());
+
+    let dir = tempdir().unwrap();
+    let src = RgbaImage::from_pixel(8, 8, Rgba([128, 128, 128, 255]));
+    let mut srgb_img = src.clone();
+    let mut linear_img = src.clone();
+    let srgb_path = dir.path().join("srgb.cube");
+    let linear_path = dir.path().join("linear.cube");
+    fs::write(&srgb_path, cube("INPUT_COLORSPACE sRGB")).unwrap();
+    fs::write(&linear_path, &linear).unwrap();
+    let srgb_lut = CubeLut3D::parse_file(&srgb_path).unwrap();
+    let linear_lut = CubeLut3D::parse_file(&linear_path).unwrap();
+    srgb_lut.apply_to_image(&mut srgb_img, 1.0, None, false);
+    linear_lut.apply_to_image(&mut linear_img, 1.0, None, false);
+    assert_eq!(srgb_img, src, "sRGB identity LUT must be bit exact");
+    assert_eq!(linear_img, src, "linear identity LUT must roundtrip sRGB transfer exactly");
+
+    let mut data = script();
+    data["edit"]["color"] = json!({ "lut_path": linear_path.to_string_lossy() });
+    let err = format!("{:#}", compile(data.clone(), Path::new("story.json")).unwrap_err());
+    assert!(err.contains("lut_input_space"), "expected opt-in error, got {err}");
+    data["edit"]["color"]["lut_input_space"] = json!("linear_rec709");
+    assert!(compile(data.clone(), Path::new("story.json")).is_ok());
+    data["edit"]["color"]["lut_input_space"] = json!("srgb");
+    assert!(compile(data, Path::new("story.json")).is_err());
+}
+
+#[test]
+fn color_scopes_detect_cast_and_grading_changes() {
+    use stagecut::color_scopes::ColorScopes;
+    use stagecut::media::PreviewSession;
+
+    let mut data = script();
+    data["recording"]["path"] = json!(format!("{}/tests/golden/color_chart.mp4", env!("CARGO_MANIFEST_DIR")).replace("\\", "/"));
+    data["edit"]["color"] = json!({"preset": "none"});
+    let neutral = story(data.clone());
+    let neutral_scopes = ColorScopes::from_image(&PreviewSession::new(&neutral).frame(100.0).unwrap());
+    assert!(neutral_scopes.samples > 0);
+    assert!(neutral_scopes.rgb_histogram.iter().all(|row| (row.iter().sum::<f32>() - 1.0).abs() < 1e-3));
+    assert!((neutral_scopes.luma_waveform.iter().sum::<f32>() - 1.0).abs() < 1e-3);
+
+    data["edit"]["color"] = json!({"preset": "mobile_bright_film", "lut_intensity": 0.9});
+    let graded = story(data);
+    let graded_scopes = ColorScopes::from_image(&PreviewSession::new(&graded).frame(100.0).unwrap());
+    assert!(graded_scopes.mean_luma > neutral_scopes.mean_luma + 5.0);
+    assert!(neutral_scopes.mean_rgb_delta(&graded_scopes) > 5.0);
+}
+
+#[test]
+fn opaque_privacy_masks_survive_transitions_and_alpha_overlays() {
+    use stagecut::media::PreviewSession;
+
+    let mut data = script();
+    data["recording"]["path"] = json!(format!("{}/tests/golden/color_chart.mp4", env!("CARGO_MANIFEST_DIR")).replace("\\", "/"));
+    data["edit"]["graphics"] = json!([{
+        "start_ms": 0, "end_ms": 1000,
+        "rect": {"x": 120, "y": 60, "width": 48, "height": 48},
+        "source": {"kind": "image", "path": format!("{}/tests/golden/alpha_overlay.png", env!("CARGO_MANIFEST_DIR")).replace("\\", "/")}
+    }]);
+    data["edit"]["color"] = json!({"preset": "none", "layer_blend": "linear_screen"});
+    data["edit"]["redactions"] = json!([{
+        "start_ms": 0, "end_ms": 1000,
+        "rect": {"x": 120, "y": 60, "width": 48, "height": 48},
+        "style": "solid_black"
+    }]);
+    data["edit"]["scenes"] = json!([
+        {"kind": "clip", "source": "default", "start_ms": 0, "end_ms": 500, "color": {"preset": "none"}},
+        {"kind": "clip", "source": "default", "start_ms": 0, "end_ms": 500, "color": {"preset": "none"},
+         "transition_in": {"kind": "crossfade", "duration_ms": 200}}
+    ]);
+    let s = story(data);
+    let mut session = PreviewSession::new(&s);
+    // Transition start (400ms), midpoint (500ms), and end (600ms).
+    for at_ms in [400.0, 500.0, 600.0] {
+        let frame = session.frame(at_ms).unwrap();
+        for y in 62..106 {
+            for x in 122..166 {
+                assert_eq!(frame[(x, y)], Rgba([0, 0, 0, 255]), "mask leaked at {at_ms}ms ({x},{y})");
+            }
+        }
+        assert_ne!(frame[(10, 10)], Rgba([0, 0, 0, 255]), "unrelated pixels must remain visible");
+    }
+}
+
+#[test]
+fn frosted_mask_respects_story_fades_without_double_halo() {
+    use stagecut::media::{PreviewSession, VideoReader};
+
+    let chart_mp4 = format!(
+        "{}/tests/golden/color_chart.mp4",
+        env!("CARGO_MANIFEST_DIR")
+    )
+    .replace('\\', "/");
+
+    let mut faded = script();
+    faded["recording"]["path"] = json!(chart_mp4);
+    faded["edit"]["fade_in_ms"] = json!(300);
+    faded["edit"]["fade_out_ms"] = json!(300);
+    faded["edit"]["redactions"] = json!([{
+        "start_ms": 0,
+        "end_ms": 1000,
+        "rect": {"x": 80, "y": 40, "width": 160, "height": 100},
+        "style": "frosted"
+    }]);
+    let faded_story = story(faded);
+    let mut session = PreviewSession::new(&faded_story);
+    for boundary_ms in [0.0, 999.0, 1000.0] {
+        let frame = session.frame(boundary_ms).unwrap();
+        for (x, y, px) in frame.enumerate_pixels() {
+            assert_eq!(
+                *px,
+                Rgba([0, 0, 0, 255]),
+                "frosted mask broke black fade at {boundary_ms}ms ({x},{y}): {px:?}"
+            );
+        }
+    }
+
+    let mut unfaded = script();
+    unfaded["recording"]["path"] = json!(chart_mp4);
+    unfaded["edit"]["fade_in_ms"] = json!(0);
+    unfaded["edit"]["fade_out_ms"] = json!(0);
+    unfaded["edit"]["redactions"] = json!([{
+        "start_ms": 0,
+        "end_ms": 1000,
+        "rect": {"x": 80, "y": 40, "width": 160, "height": 100},
+        "style": "frosted"
+    }]);
+    let unfaded_story = story(unfaded);
+    let preview = PreviewSession::new(&unfaded_story).frame(500.0).unwrap();
+    let mut reader = VideoReader::open(&unfaded_story.source_path).unwrap();
+    let raw = reader
+        .frame_at(unfaded_story.story_to_source_ms(500.0))
+        .unwrap();
+    let direct = Compositor::new(&unfaded_story).compose_frame(&unfaded_story, raw, 500.0);
+    assert_eq!(
+        preview, direct,
+        "PreviewSession::frame must not apply Frosted twice on single-source frames"
+    );
+}
+
+#[test]
+fn single_source_clip_transitions_seal_opaque_masks_in_preview_and_export() {
+    use stagecut::media::{PreviewSession, VideoReader, render_screenplay};
+
+    let chart_mp4 = format!(
+        "{}/tests/golden/color_chart.mp4",
+        env!("CARGO_MANIFEST_DIR")
+    )
+    .replace('\\', "/");
+
+    let build = |with_transition: bool| {
+        let mut data = script();
+        data["recording"]["path"] = json!(chart_mp4);
+        data["render"] = json!({"width": 320, "height": 180, "fps": 20});
+        data["edit"]["cover"] = json!({"at_ms": 450});
+        data["edit"]["clips"] = json!([
+            {"start_ms": 0, "end_ms": 500},
+            {"start_ms": 500, "end_ms": 1000}
+        ]);
+        // End both opaque masks right at the clip cut (500ms) so the incoming clip head
+        // sampled at 500ms is unmasked before transition blending.
+        data["edit"]["redactions"] = json!([
+            {"start_ms": 0, "end_ms": 500, "rect": {"x": 80, "y": 40, "width": 70, "height": 90}, "style": "solid_black"},
+            {"start_ms": 0, "end_ms": 500, "rect": {"x": 160, "y": 40, "width": 70, "height": 90}, "style": "frosted"}
+        ]);
+        if with_transition {
+            data["edit"]["clip_transitions"] = json!([
+                {"after_clip": 0, "kind": "crossfade", "duration_ms": 200}
+            ]);
+        }
+        story(data)
+    };
+
+    let with_tr = build(true);
+    let without_tr = build(false);
+
+    let steady_with_tr = PreviewSession::new(&with_tr).frame(100.0).unwrap();
+    let steady_without_tr = PreviewSession::new(&without_tr).frame(100.0).unwrap();
+    assert_eq!(
+        steady_with_tr, steady_without_tr,
+        "non-transition frames must not apply Frosted twice when clip_transitions exist"
+    );
+
+    let preview_mid = PreviewSession::new(&with_tr).frame(450.0).unwrap();
+    for y in 42..128 {
+        for x in 82..148 {
+            assert_eq!(
+                preview_mid[(x, y)],
+                Rgba([0, 0, 0, 255]),
+                "preview leaked unmasked incoming clip through solid_black at ({x},{y})"
+            );
+        }
+        for x in 162..228 {
+            let p = preview_mid[(x, y)].0;
+            assert!(
+                (35..=95).contains(&p[0])
+                    && p[0].abs_diff(p[1]) <= 4
+                    && p[0].abs_diff(p[2]) <= 8,
+                "preview leaked bright color patch through frosted rect at ({x},{y}): {p:?}"
+            );
+        }
+    }
+    // Interior pixels beyond soft_blur boundary support match steady frosted core bit-for-bit.
+    for y in 54..116 {
+        for x in 174..216 {
+            assert_eq!(
+                preview_mid[(x, y)],
+                steady_with_tr[(x, y)],
+                "preview frosted interior diverged at ({x},{y})"
+            );
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let out_webm = dir.path().join("clip_transition_mask.webm");
+    render_screenplay(&with_tr, &out_webm).unwrap();
+    let mut exported = VideoReader::open(&out_webm).unwrap();
+    // PTS 0 (0.0ms) is cover at 450ms; PTS 10 (500.0ms at 20fps) is story frame idx 9 (450.0ms).
+    for video_ms in [0.0, 500.0] {
+        let frame = exported.frame_at(video_ms).unwrap();
+        for y in 46..124 {
+            for x in 86..144 {
+                let p = frame[(x, y)].0;
+                assert!(
+                    p[0] <= 6 && p[1] <= 6 && p[2] <= 6,
+                    "exported video leaked incoming clip through solid_black at {video_ms}ms ({x},{y}): {p:?}"
+                );
+            }
+            for x in 168..222 {
+                let p = frame[(x, y)].0;
+                assert!(
+                    (35..=95).contains(&p[0]) && p[0].abs_diff(p[2]) <= 12,
+                    "exported video leaked bright color patch through frosted core at {video_ms}ms ({x},{y}): {p:?}"
+                );
+            }
+        }
+        // Unmasked white/gray patch outside the masks stays bright.
+        assert!(frame[(95, 15)][0] > 180);
+    }
+}
+
+#[test]
+fn multi_scene_transitions_keep_frosted_mask_identical_and_inside_chapter_bounds() {
+    use stagecut::media::PreviewSession;
+
+    let dir = tempdir().unwrap();
+    let img_path = dir.path().join("scene.png");
+    RgbaImage::from_pixel(320, 180, Rgba([235, 180, 110, 255]))
+        .save(&img_path)
+        .unwrap();
+
+    for bar_pos in ["top", "bottom"] {
+        let make_story = |with_transition: bool, with_mask: bool| {
+            let second_scene = if with_transition {
+                json!({
+                    "kind": "image",
+                    "path": "scene.png",
+                    "duration_ms": 500,
+                    "transition_in": {"kind": "crossfade", "duration_ms": 200}
+                })
+            } else {
+                json!({
+                    "kind": "image",
+                    "path": "scene.png",
+                    "duration_ms": 500
+                })
+            };
+            let redactions = if with_mask {
+                json!([
+                    {"start_ms": 0, "end_ms": 1000, "rect": {"x": 40, "y": 0, "width": 120, "height": 80}, "style": "frosted"},
+                    {"start_ms": 0, "end_ms": 1000, "rect": {"x": 170, "y": 100, "width": 120, "height": 80}, "style": "frosted"}
+                ])
+            } else {
+                json!([])
+            };
+            let sp_val = json!({
+                "version": 1,
+                "edit": {
+                    "style": {"chapter_bar_position": bar_pos},
+                    "chapters": [
+                        {"start_ms": 0, "end_ms": 500, "title": "Intro"},
+                        {"start_ms": 500, "end_ms": 1000, "title": "Detail"}
+                    ],
+                    "redactions": redactions,
+                    "scenes": [
+                        {"kind": "image", "path": "scene.png", "duration_ms": 500},
+                        second_scene
+                    ]
+                },
+                "render": {"width": 320, "height": 180, "fps": 20}
+            });
+            let sp_path = dir.path().join(format!("ms_{bar_pos}_{with_transition}_{with_mask}.json"));
+            fs::write(&sp_path, serde_json::to_string(&sp_val).unwrap()).unwrap();
+            let sp: Screenplay = serde_json::from_value(sp_val).unwrap();
+            CompiledStory::compile_auto(&sp, &sp_path).unwrap()
+        };
+
+        let tr_masked = make_story(true, true);
+        let cut_masked = make_story(false, true);
+        let tr_unmasked = make_story(true, false);
+
+        // At 550ms (mid-transition across two identical scenes), the frosted mask must
+        // match the non-transition story pixel-for-pixel (no double-frosted halo jump).
+        let frame_tr = PreviewSession::new(&tr_masked).frame(550.0).unwrap();
+        let frame_cut = PreviewSession::new(&cut_masked).frame(550.0).unwrap();
+        assert_eq!(
+            frame_tr, frame_cut,
+            "multi-scene transition double-applied Frosted mask ({bar_pos} chapter bar)"
+        );
+
+        // Neither the mask nor its feather halo may bleed outside output_region into the chapter strip.
+        let frame_clean = PreviewSession::new(&tr_unmasked).frame(550.0).unwrap();
+        let band_h = stagecut::model::chapter_bar_band_height(180);
+        assert!(band_h > 0);
+        let band_rows = if bar_pos == "top" {
+            0..band_h
+        } else {
+            (180 - band_h)..180
+        };
+        for y in band_rows {
+            for x in 0..320 {
+                assert_eq!(
+                    frame_tr[(x, y)],
+                    frame_clean[(x, y)],
+                    "frosted mask bled into {bar_pos} chapter bar at ({x},{y})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn backdrop_corner_redactions_do_not_expose_overlays_in_single_source_or_scenes() {
+    use stagecut::media::PreviewSession;
+
+    let dir = tempdir().unwrap();
+    let magenta_path = dir.path().join("magenta_overlay.png");
+    RgbaImage::from_pixel(96, 96, Rgba([255, 0, 200, 255]))
+        .save(&magenta_path)
+        .unwrap();
+    let green_path = dir.path().join("green_badge.png");
+    RgbaImage::from_pixel(40, 40, Rgba([20, 230, 80, 255]))
+        .save(&green_path)
+        .unwrap();
+    let white_scene_path = dir.path().join("white_scene.png");
+    RgbaImage::from_pixel(320, 180, Rgba([245, 245, 245, 255]))
+        .save(&white_scene_path)
+        .unwrap();
+    let chart_mp4 = format!(
+        "{}/tests/golden/color_chart.mp4",
+        env!("CARGO_MANIFEST_DIR")
+    )
+    .replace('\\', "/");
+
+    let backdrop_px = Rgba([0x11, 0x33, 0x55, 255]);
+
+    // 1. Single-source path (with graphics, top-left watermark, cursor, and clip transition).
+    let build_single = |with_overlays: bool| {
+        let mut data = script();
+        data["recording"]["path"] = json!(chart_mp4);
+        data["render"] = json!({"width": 320, "height": 180, "fps": 20});
+        data["edit"]["clips"] = json!([
+            {"start_ms": 0, "end_ms": 500},
+            {"start_ms": 500, "end_ms": 1000}
+        ]);
+        data["edit"]["clip_transitions"] = json!([
+            {"after_clip": 0, "kind": "crossfade", "duration_ms": 200}
+        ]);
+        data["edit"]["backdrop"] = json!({
+            "source": {"kind": "solid", "color": "#113355"},
+            "padding": 0,
+            "radius": 64,
+            "shadow": 0.0
+        });
+        data["edit"]["redactions"] = json!([{
+            "start_ms": 0,
+            "end_ms": 500,
+            "rect": {"x": 0, "y": 0, "width": 96, "height": 96},
+            "style": "solid_black"
+        }]);
+        if with_overlays {
+            data["recording"]["events"] = json!([
+                {"type": "move", "source_ms": 0, "position": {"x": 6, "y": 6}},
+                {"type": "click", "source_ms": 250, "position": {"x": 6, "y": 6}}
+            ]);
+            data["edit"]["graphics"] = json!([
+                {
+                    "start_ms": 0,
+                    "end_ms": 1000,
+                    "rect": {"x": 0, "y": 0, "width": 80, "height": 80},
+                    "source": {"kind": "image", "path": "magenta_overlay.png"}
+                },
+                {
+                    "start_ms": 0,
+                    "end_ms": 1000,
+                    "rect": {"x": 280, "y": 140, "width": 40, "height": 40},
+                    "source": {"kind": "image", "path": "green_badge.png"}
+                }
+            ]);
+            data["edit"]["watermark"] = json!({
+                "image": "magenta_overlay.png",
+                "text": "SECRET",
+                "position": "top_left",
+                "opacity": 1.0,
+                "height": 64,
+                "margin": 0
+            });
+            data["edit"]["captions"] = json!([{
+                "start_ms": 0,
+                "end_ms": 1000,
+                "text": "Top overlay caption",
+                "position": "top"
+            }]);
+        }
+        let sp_path = dir.path().join(format!("single_corner_{with_overlays}.json"));
+        compile(data, &sp_path).unwrap()
+    };
+
+    let single_overlay = build_single(true);
+    let single_clean = build_single(false);
+    for at_ms in [250.0, 450.0] {
+        let actual = PreviewSession::new(&single_overlay).frame(at_ms).unwrap();
+        let baseline = PreviewSession::new(&single_clean).frame(at_ms).unwrap();
+        assert_eq!(actual[(0, 0)], backdrop_px, "single-source corner lost backdrop at {at_ms}ms");
+        assert_eq!(actual[(24, 24)], Rgba([0, 0, 0, 255]), "single-source redaction interior leaked at {at_ms}ms");
+        for y in 0..80 {
+            for x in 0..80 {
+                assert_eq!(
+                    actual[(x, y)],
+                    baseline[(x, y)],
+                    "single-source corner redaction leaked overlay at {at_ms}ms ({x},{y})"
+                );
+            }
+        }
+        // Unredacted bottom-right corner graphic stays intact.
+        assert_eq!(actual[(318, 178)], Rgba([20, 230, 80, 255]));
+    }
+
+    // 2. Multi-scene path (both zero-padding full-bleed rounded window and padded studio window).
+    for padding in [0, 36] {
+        let build_scene = |with_overlays: bool| {
+            let mut edit = json!({
+                "backdrop": {
+                    "source": {"kind": "solid", "color": "#113355"},
+                    "padding": padding,
+                    "radius": 64,
+                    "shadow": 0.0
+                },
+                "redactions": [{
+                    "start_ms": 0,
+                    "end_ms": 1000,
+                    "rect": {"x": 0, "y": 0, "width": 96, "height": 96},
+                    "style": "solid_black"
+                }],
+                "scenes": [
+                    {"kind": "image", "path": "white_scene.png", "duration_ms": 500},
+                    {
+                        "kind": "image",
+                        "path": "white_scene.png",
+                        "duration_ms": 500,
+                        "transition_in": {"kind": "crossfade", "duration_ms": 200}
+                    }
+                ]
+            });
+            if with_overlays {
+                edit["graphics"] = json!([
+                    {
+                        "start_ms": 0,
+                        "end_ms": 1000,
+                        "rect": {"x": 0, "y": 0, "width": 80, "height": 80},
+                        "source": {"kind": "image", "path": "magenta_overlay.png"}
+                    },
+                    {
+                        "start_ms": 0,
+                        "end_ms": 1000,
+                        "rect": {"x": 280, "y": 140, "width": 40, "height": 40},
+                        "source": {"kind": "image", "path": "green_badge.png"}
+                    }
+                ]);
+                edit["watermark"] = json!({
+                    "image": "magenta_overlay.png",
+                    "text": "SECRET",
+                    "position": "top_left",
+                    "opacity": 1.0,
+                    "height": 64,
+                    "margin": 0
+                });
+                edit["captions"] = json!([{
+                    "start_ms": 0,
+                    "end_ms": 1000,
+                    "text": "Top scene caption",
+                    "position": "top"
+                }]);
+            }
+            let sp_val = json!({
+                "version": 1,
+                "edit": edit,
+                "render": {"width": 320, "height": 180, "fps": 20}
+            });
+            let sp_path = dir
+                .path()
+                .join(format!("scene_corner_{padding}_{with_overlays}.json"));
+            fs::write(&sp_path, serde_json::to_string(&sp_val).unwrap()).unwrap();
+            let sp: Screenplay = serde_json::from_value(sp_val).unwrap();
+            CompiledStory::compile_auto(&sp, &sp_path).unwrap()
+        };
+
+        let scene_overlay = build_scene(true);
+        let scene_clean = build_scene(false);
+        for at_ms in [250.0, 550.0] {
+            let actual = PreviewSession::new(&scene_overlay).frame(at_ms).unwrap();
+            let baseline = PreviewSession::new(&scene_clean).frame(at_ms).unwrap();
+            assert_eq!(
+                actual[(0, 0)],
+                backdrop_px,
+                "scene backdrop corner lost fidelity at padding={padding}, {at_ms}ms"
+            );
+            assert_eq!(
+                actual[(48, 48)],
+                Rgba([0, 0, 0, 255]),
+                "scene redaction interior leaked at padding={padding}, {at_ms}ms"
+            );
+            for y in 0..80 {
+                for x in 0..80 {
+                    assert_eq!(
+                        actual[(x, y)],
+                        baseline[(x, y)],
+                        "scene corner redaction leaked overlay at padding={padding}, {at_ms}ms ({x},{y})"
+                    );
+                }
+            }
+            assert_eq!(actual[(318, 178)], Rgba([20, 230, 80, 255]));
+        }
+    }
 }

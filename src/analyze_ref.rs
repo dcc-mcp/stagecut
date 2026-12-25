@@ -712,6 +712,8 @@ pub fn build_reference_template(analysis: &ReferenceAnalysis, id: &str) -> Templ
         enabled: Some(true),
         preset: Some(analysis.look.suggested_color_preset),
         lut_path: None,
+        lut_input_space: None,
+        reset_lut_input_space: false,
         lut_intensity: Some(0.85),
         exposure: None,
         contrast: None,

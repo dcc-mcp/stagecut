@@ -1015,30 +1015,29 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
 
     // Track V1: primary_video
     let mut v1 = Track::new("track_v1", "V1 Primary Video", "Video", "primary_video");
-    if !screenplay.edit.scenes.is_empty() {
-        for (idx, scene) in screenplay.edit.scenes.iter().enumerate() {
-            let clip_id = format!("clip_{:02}", idx + 1);
-            if idx > 0 {
-                let tr = match scene {
-                    Scene::Clip { transition_in, .. }
-                    | Scene::Image { transition_in, .. }
-                    | Scene::Card { transition_in, .. }
-                    | Scene::Terminal { transition_in, .. }
-                    | Scene::Compare { transition_in, .. }
-                    | Scene::Diagram { transition_in, .. } => *transition_in,
-                };
-                if let Some(spec) = tr {
-                    v1.children.push(TrackItem::Transition(
-                        Transition::from_stagecut_with_audio(
-                            &format!("tr_{:02}", idx),
-                            spec,
-                            fps,
-                            None,
-                        ),
-                    ));
-                }
+    for (idx, scene) in screenplay.edit.scenes.iter().enumerate() {
+        let clip_id = format!("clip_{:02}", idx + 1);
+        if idx > 0 {
+            let tr = match scene {
+                Scene::Clip { transition_in, .. }
+                | Scene::Image { transition_in, .. }
+                | Scene::Card { transition_in, .. }
+                | Scene::Terminal { transition_in, .. }
+                | Scene::Compare { transition_in, .. }
+                | Scene::Diagram { transition_in, .. } => *transition_in,
+            };
+            if let Some(spec) = tr {
+                v1.children.push(TrackItem::Transition(
+                    Transition::from_stagecut_with_audio(
+                        &format!("tr_{:02}", idx),
+                        spec,
+                        fps,
+                        None,
+                    ),
+                ));
             }
-            match scene {
+        }
+        match scene {
                 Scene::Clip {
                     source,
                     crop,
@@ -1201,10 +1200,10 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
                         Some(extra),
                     );
                     v1.children.push(TrackItem::Clip(clip));
-                }
             }
         }
-    } else if !screenplay.edit.clips.is_empty() {
+    }
+    if screenplay.edit.scenes.is_empty() && !screenplay.edit.clips.is_empty() {
         for (idx, c) in screenplay.edit.clips.iter().enumerate() {
             let clip_id = format!("clip_{:02}", idx + 1);
             if idx > 0 {

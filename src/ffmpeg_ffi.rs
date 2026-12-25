@@ -813,7 +813,7 @@ impl Ffmpeg {
 /// Normalize a Windows path for FFmpeg's file protocol: strip the verbatim `\\?\`
 /// prefix, and convert an extended UNC share (`\\?\UNC\server\share\...`) to a
 /// standard `\\server\share\...` path so it is not mistaken for a relative path.
-fn clean_ffmpeg_path(s: &str) -> String {
+pub fn clean_ffmpeg_path(s: &str) -> String {
     let stripped = s.strip_prefix(r"\\?\").unwrap_or(s);
     match stripped.strip_prefix("UNC\\") {
         Some(rest) => {

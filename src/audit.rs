@@ -20,6 +20,7 @@ use anyhow::{bail, Result};
 use image::RgbaImage;
 use serde::Serialize;
 
+use crate::color_scopes::{ColorScopeAccumulator, ColorScopes};
 use crate::media::audio::{extract_filtered_audio_f32, AUDIO_SAMPLE_RATE};
 use crate::media::{inspect_video, VideoReader};
 use crate::qa::LintSeverity;
@@ -112,6 +113,8 @@ pub struct AuditReport {
     pub codec: String,
     pub pixel_format: String,
     pub video: VideoAuditMetrics,
+    /// Objective color statistics averaged over the audited frames.
+    pub color_scopes: ColorScopes,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub motion_regions: Vec<RegionMotion>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -239,6 +242,7 @@ pub struct VideoFrameAnalyzer {
     last_cut_ms: Option<f64>,
     flash_frames_ms: Vec<i64>,
     is_black: Vec<bool>,
+    frame_scopes: ColorScopeAccumulator,
 }
 
 impl VideoFrameAnalyzer {
@@ -256,10 +260,17 @@ impl VideoFrameAnalyzer {
             last_cut_ms: None,
             flash_frames_ms: Vec::new(),
             is_black: Vec::new(),
+            frame_scopes: ColorScopeAccumulator::default(),
         }
     }
 
+    /// Objective color statistics for every frame pushed so far.
+    pub fn color_scopes(&self) -> Result<ColorScopes> {
+        self.frame_scopes.finish()
+    }
+
     pub fn push_frame(&mut self, pts_ms: f64, img: &RgbaImage) {
+        self.frame_scopes.add(&ColorScopes::from_image(img));
         let sig = FrameSignature::extract(pts_ms, img);
         self.push_signature(sig);
         // Only inspect pixels when the compact signature would call this a
@@ -911,6 +922,7 @@ pub fn audit_with_regions(
         sampler.push(pts_ms, frame)?;
     }
     let motion_regions = sampler.finish()?;
+    let color_scopes = analyzer.color_scopes()?;
     let (video, mut issues) = analyzer.finalize(info.duration_ms);
 
     let audio = if info.audio_streams > 0 && info.duration_ms > 0.0 {
@@ -957,6 +969,7 @@ pub fn audit_with_regions(
         codec: info.codec,
         pixel_format: info.pixel_format,
         video,
+        color_scopes,
         motion_regions,
         audio,
         issues,
@@ -1210,5 +1223,23 @@ mod tests {
         let (loud_m, loud_issues) = analyze_audio_pcm_48k(&loud, 2);
         assert!(loud_m.clipped_samples > 0);
         assert!(loud_issues.iter().any(|i| i.code == "audio_clipping"));
+    }
+
+    #[test]
+    fn video_frame_analyzer_reports_objective_color_scopes() {
+        let mut analyzer = VideoFrameAnalyzer::new(30.0);
+        let gray = RgbaImage::from_pixel(32, 32, Rgba([128, 128, 128, 255]));
+        let warm = RgbaImage::from_pixel(32, 32, Rgba([210, 120, 70, 255]));
+        analyzer.push_frame(0.0, &gray);
+        let neutral = analyzer.color_scopes().unwrap();
+        assert_eq!(neutral.samples, 1024);
+        assert!(neutral.mean_rb_bias.abs() < 1e-3);
+        assert_eq!(neutral.mean_rgb, [128.0, 128.0, 128.0]);
+        analyzer.push_frame(33.0, &warm);
+        let mixed = analyzer.color_scopes().unwrap();
+        assert_eq!(mixed.samples, 2048);
+        assert!(mixed.mean_rgb[0] > neutral.mean_rgb[0]);
+        assert!(mixed.mean_rb_bias > 0.0);
+        assert!(ColorScopes::average(&[]).is_err());
     }
 }

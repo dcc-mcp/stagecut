@@ -6,7 +6,7 @@ use std::path::Path;
 use image::RgbaImage;
 use rayon::prelude::*;
 
-use crate::effects::lut3d::{cached_file_lut, cached_preset_lut, AscCdl, LutPreset};
+use crate::effects::lut3d::{cached_file_lut, cached_preset_lut, AscCdl, LutInputSpace, LutPreset};
 use crate::effects::stylize::apply_halation;
 use crate::screenplay::{ColorGrade, ColorPreset};
 
@@ -71,11 +71,15 @@ pub(crate) fn apply_color_grade(img: &mut RgbaImage, grade: &ColorGrade, frame_s
     if intensity > 1e-4 {
         if let Some(raw_path) = grade.lut_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if let Ok(lut) = cached_file_lut(Path::new(raw_path)) {
-                lut.apply_to_image(img, intensity, None);
+                // Compile-time validation checks the LUT path, but a symlink can be
+                // retargeted before rendering. Trust the validated declaration rather
+                // than panicking when the render-time LUT metadata differs.
+                let linear_input = grade.lut_input_space == Some(LutInputSpace::LinearRec709);
+                lut.apply_to_image(img, intensity, None, linear_input);
             }
         } else if let Some(lut_preset) = preset_to_lut3d(grade.preset) {
             let lut = cached_preset_lut(lut_preset);
-            lut.apply_to_image(img, intensity, None);
+            lut.apply_to_image(img, intensity, None, false);
         }
     }
 

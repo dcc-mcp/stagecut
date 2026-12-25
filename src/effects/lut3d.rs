@@ -66,6 +66,87 @@ impl AscCdl {
     }
 }
 
+/// Expected input color space / transfer function of an Iridas `.cube` 3D LUT.
+///
+/// StageCut grades 8-bit sRGB (display-encoded BT.709) frames. A LUT authored
+/// for linear scene light must be decoded to sRGB before lookup; applying it
+/// directly to display-encoded values produces an unpredictable color cast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum LutInputSpace {
+    /// Display-encoded sRGB / Rec.709 (default when no metadata is declared).
+    Srgb,
+    /// Scene-linear Rec.709, requiring an explicit transfer-function opt-in.
+    LinearRec709,
+    /// Display-encoded Rec.2020 PQ (HDR), incompatible with the SDR render path.
+    PqRec2020,
+    /// Display-encoded Rec.2020 HLG (HDR), incompatible with the SDR render path.
+    HlgRec2020,
+}
+
+impl LutInputSpace {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Srgb => "srgb",
+            Self::LinearRec709 => "linear_rec709",
+            Self::PqRec2020 => "pq_rec2020",
+            Self::HlgRec2020 => "hlg_rec2020",
+        }
+    }
+
+    /// Normalize color-space and transfer-function keys commonly found in `.cube` headers.
+    fn from_metadata(value: &str) -> Option<Self> {
+        let token = value.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+        let compact: String = token.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        match compact.as_str() {
+            "srgb" | "srgbdisplay" | "bt709" | "rec709" | "displayrec709" | "srgb709" => {
+                Some(Self::Srgb)
+            }
+            "linear" | "linearrec709" | "linearsrgb" | "linearbt709" | "scenelinear" => {
+                Some(Self::LinearRec709)
+            }
+            "pq" | "pqrec2020" | "bt2020pq" | "rec2020pq" | "hdrpq" => Some(Self::PqRec2020),
+            "hlg" | "hlgrec2020" | "bt2020hlg" | "rec2020hlg" => Some(Self::HlgRec2020),
+            _ => None,
+        }
+    }
+
+}
+
+/// Metadata declaration found in a `.cube` header (or absent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LutInputDeclaration {
+    None,
+    Declared(LutInputSpace),
+    Unsupported(&'static str),
+}
+
+/// Classify an input color-space or transfer-function header key/value pair.
+pub(crate) fn parse_lut_input_header(key: &str, value: &str) -> Option<LutInputDeclaration> {
+    let key = key.trim().to_ascii_lowercase();
+    let value = value.trim();
+    let is_cs = key.starts_with("input_colorspace")
+        || key == "colorspace"
+        || key.starts_with("lut_input_color_space");
+    let is_tf = key.starts_with("input_transfer_function")
+        || key == "transfer_function"
+        || key.starts_with("lut_input_transfer_function");
+    if !is_cs && !is_tf {
+        return None;
+    }
+    if value.is_empty() {
+        return Some(LutInputDeclaration::None);
+    }
+    if let Some(space) = LutInputSpace::from_metadata(value) {
+        return Some(LutInputDeclaration::Declared(space));
+    }
+    Some(LutInputDeclaration::Unsupported(if is_tf {
+        "unsupported .cube input transfer function"
+    } else {
+        "unsupported .cube input color space"
+    }))
+}
+
 /// Standard Iridas `.cube` 3D Lookup Table (`R` varies fastest, then `G`, then `B`).
 #[derive(Debug, Clone)]
 pub struct CubeLut3D {
@@ -73,6 +154,7 @@ pub struct CubeLut3D {
     pub size: usize,
     pub domain_min: [f32; 3],
     pub domain_max: [f32; 3],
+    pub input_space: LutInputSpace,
     pub data: Vec<[f32; 3]>,
 }
 
@@ -85,11 +167,19 @@ impl CubeLut3D {
     }
 
     /// Parse an Iridas `.cube` 3D LUT from UTF-8 text.
+    ///
+    /// Metadata keys `INPUT_COLORSPACE`, `INPUT_TRANSFER_FUNCTION`, `COLORSPACE`, and
+    /// `TRANSFER_FUNCTION` are validated against the display-encoded sRGB render path:
+    /// missing metadata defaults to sRGB, linear Rec.709 requires an explicit opt-in when
+    /// used, and HDR PQ/HLG input is rejected outright.
     pub fn parse_str(input: &str) -> Result<Self> {
         let mut title = "Untitled LUT".to_string();
         let mut size = 0usize;
         let mut domain_min = [0.0_f32; 3];
         let mut domain_max = [1.0_f32; 3];
+        let mut input_space = LutInputSpace::Srgb;
+        let mut declared_space: Option<LutInputSpace> = None;
+        let mut declared_tf: Option<LutInputSpace> = None;
         let mut data = Vec::new();
 
         for line in input.trim_start_matches('\u{feff}').lines() {
@@ -100,6 +190,29 @@ impl CubeLut3D {
             }).next().unwrap_or_default().trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
+            }
+            if let Some((key, value)) = trimmed.split_once(|c: char| c.is_whitespace()) {
+                if let Some(source) = parse_lut_input_header(key, value) {
+                    match source {
+                        LutInputDeclaration::None => {}
+                        LutInputDeclaration::Unsupported(msg) => bail!("{msg}: '{value}'"),
+                        LutInputDeclaration::Declared(space) => {
+                            let is_tf = key.trim().to_ascii_lowercase().contains("transfer_function");
+                            let slot = if is_tf { &mut declared_tf } else { &mut declared_space };
+                            if let Some(previous) = *slot {
+                                if previous != space {
+                                    bail!(
+                                        "Conflicting .cube input color space / transfer function declarations: {} vs {}",
+                                        previous.as_str(),
+                                        space.as_str()
+                                    );
+                                }
+                            }
+                            *slot = Some(space);
+                        }
+                    }
+                    continue;
+                }
             }
             if let Some(rest) = trimmed.strip_prefix("TITLE") {
                 title = rest.trim().trim_matches('"').to_string();
@@ -157,12 +270,33 @@ impl CubeLut3D {
                 data.len()
             );
         }
+        if let (Some(cs), Some(tf)) = (declared_space, declared_tf) {
+            if cs != tf {
+                bail!(
+                    "Conflicting .cube input color space ({}) and transfer function ({})",
+                    cs.as_str(),
+                    tf.as_str()
+                );
+            }
+        }
+        if let Some(space) = declared_space.or(declared_tf) {
+            match space {
+                LutInputSpace::Srgb | LutInputSpace::LinearRec709 => input_space = space,
+                LutInputSpace::PqRec2020 | LutInputSpace::HlgRec2020 => {
+                    bail!(
+                        "3D LUT declares HDR input ({}); StageCut SDR grading only accepts sRGB or linear_rec709 input",
+                        space.as_str()
+                    );
+                }
+            }
+        }
 
         Ok(Self {
             title,
             size,
             domain_min,
             domain_max,
+            input_space,
             data,
         })
     }
@@ -172,6 +306,7 @@ impl CubeLut3D {
         let mut out = String::with_capacity(self.data.len() * 28 + 256);
         out.push_str("# Generated by StageCut 3D LUT Engine (Pure Rust)\n");
         out.push_str(&format!("TITLE \"{}\"\n", self.title));
+        out.push_str(&format!("INPUT_COLORSPACE {}\n", self.input_space.as_str()));
         out.push_str(&format!(
             "DOMAIN_MIN {:.6} {:.6} {:.6}\n",
             self.domain_min[0], self.domain_min[1], self.domain_min[2]
@@ -311,7 +446,18 @@ impl CubeLut3D {
     }
 
     /// Apply this 3D LUT in-place across an RGBA image using Rayon row parallelism.
-    pub fn apply_to_image(&self, img: &mut RgbaImage, intensity: f32, cdl: Option<&AscCdl>) {
+    /// Apply this 3D LUT in-place across an RGBA image using Rayon row parallelism.
+    ///
+    /// `linear_rec709` LUTs are fed linear scene-referred values and their output is
+    /// encoded back to sRGB; sRGB LUTs operate directly on display-encoded values.
+    /// Alpha is never modified.
+    pub fn apply_to_image(
+        &self,
+        img: &mut RgbaImage,
+        intensity: f32,
+        cdl: Option<&AscCdl>,
+        linear_input: bool,
+    ) {
         let t = intensity.clamp(0.0, 1.0);
         if t <= 1e-4 && cdl.is_none() {
             return;
@@ -320,17 +466,32 @@ impl CubeLut3D {
         if stride == 0 {
             return;
         }
+        let linear_input = linear_input || self.input_space == LutInputSpace::LinearRec709;
         img.as_mut().par_chunks_exact_mut(stride).for_each(|row| {
             for px in row.chunks_exact_mut(4) {
-                let rgb = [
-                    px[0] as f32 / 255.0,
-                    px[1] as f32 / 255.0,
-                    px[2] as f32 / 255.0,
-                ];
+                let rgb = if linear_input {
+                    [
+                        crate::effects::color::srgb_to_linear(px[0]),
+                        crate::effects::color::srgb_to_linear(px[1]),
+                        crate::effects::color::srgb_to_linear(px[2]),
+                    ]
+                } else {
+                    [
+                        px[0] as f32 / 255.0,
+                        px[1] as f32 / 255.0,
+                        px[2] as f32 / 255.0,
+                    ]
+                };
                 let out = self.apply_with_intensity(rgb, t, cdl);
-                px[0] = (out[0] * 255.0).round().clamp(0.0, 255.0) as u8;
-                px[1] = (out[1] * 255.0).round().clamp(0.0, 255.0) as u8;
-                px[2] = (out[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+                if linear_input {
+                    px[0] = crate::effects::color::linear_to_srgb(out[0]);
+                    px[1] = crate::effects::color::linear_to_srgb(out[1]);
+                    px[2] = crate::effects::color::linear_to_srgb(out[2]);
+                } else {
+                    px[0] = (out[0] * 255.0).round().clamp(0.0, 255.0) as u8;
+                    px[1] = (out[1] * 255.0).round().clamp(0.0, 255.0) as u8;
+                    px[2] = (out[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
             }
         });
     }
@@ -654,6 +815,7 @@ pub fn build_preset_lut(preset: LutPreset, size: usize) -> Result<CubeLut3D> {
         size,
         domain_min: [0.0, 0.0, 0.0],
         domain_max: [1.0, 1.0, 1.0],
+        input_space: LutInputSpace::Srgb,
         data,
     })
 }

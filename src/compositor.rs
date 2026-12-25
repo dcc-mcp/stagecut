@@ -7,6 +7,7 @@ use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
 
+use crate::backdrop::{BackdropFrame, CompiledBackdrop};
 use crate::effects::{apply_masks, Lens, Mask, SpotlightPass};
 use crate::fonts::FontChain;
 use crate::graphics::Graphics;
@@ -14,7 +15,7 @@ use crate::model::{CompiledStory, FastForwardInterval};
 use crate::motion::{
     camera_velocity, evaluate_camera_pose, smootherstep, ClickRipple, CursorTrack, DragSegment,
 };
-use crate::scaling::{resample_bicubic, View};
+use crate::scaling::{resample_bicubic, Crop, View};
 use crate::screenplay::{
     Button, CalloutAnchor, CaptionPosition, CaptionStyle, CaptionTheme, CursorStyle, Rect,
     RedactionStyle, ShortcutStyle,
@@ -48,6 +49,7 @@ pub(crate) struct CachedBase {
     focus: SpotlightPass,
     lens: Option<Lens>,
     pixels: RgbaImage,
+    backdrop_frame: Option<BackdropFrame>,
 }
 
 pub struct Compositor {
@@ -79,23 +81,48 @@ impl Compositor {
         source_frame: &RgbaImage,
         story_ms: f64,
     ) -> RgbaImage {
-        let (mut out, view, src_work) = self.compose_base(story, source_frame, story_ms, None);
+        let (mut out, view, src_work, mut backdrop_frame) =
+            self.compose_base(story, source_frame, story_ms, None);
         story.luts.apply(&mut out, story_ms);
-        self.compose_annotations(out, view, Some(&src_work), story, story_ms)
+        if let Some(bf) = &mut backdrop_frame {
+            story.luts.apply(&mut bf.pure_backdrop, story_ms);
+        }
+        let mut out = self.compose_annotations_unfaded(
+            out,
+            view,
+            Some(&src_work),
+            backdrop_frame.as_ref(),
+            story,
+            story_ms,
+        );
+        apply_story_fades(&mut out, story, story_ms);
+        out
     }
 
-    pub(crate) fn compose_with_graphics(
+    pub(crate) fn compose_with_graphics_unfaded(
         &self,
         story: &CompiledStory,
         source_frame: &RgbaImage,
         story_ms: f64,
         graphics: &mut Graphics<'_>,
         cache: Option<&mut Option<CachedBase>>,
-    ) -> Result<RgbaImage> {
-        let (mut out, view, src_work) = self.compose_base(story, source_frame, story_ms, cache);
+    ) -> Result<(RgbaImage, View, Option<BackdropFrame>)> {
+        let (mut out, view, src_work, mut backdrop_frame) =
+            self.compose_base(story, source_frame, story_ms, cache);
         story.luts.apply(&mut out, story_ms);
+        if let Some(bf) = &mut backdrop_frame {
+            story.luts.apply(&mut bf.pure_backdrop, story_ms);
+        }
         graphics.draw(&mut out, story_ms, story.layer_blend)?;
-        Ok(self.compose_annotations(out, view, Some(&src_work), story, story_ms))
+        let out = self.compose_annotations_unfaded(
+            out,
+            view,
+            Some(&src_work),
+            backdrop_frame.as_ref(),
+            story,
+            story_ms,
+        );
+        Ok((out, view, backdrop_frame))
     }
 
     /// Apply story-level HUD overlays (captions, timed cards, chapters, watermark, global fades)
@@ -103,6 +130,7 @@ impl Compositor {
     pub(crate) fn compose_scene_hud(
         &self,
         mut out: RgbaImage,
+        mut backdrop_frame: Option<BackdropFrame>,
         story: &CompiledStory,
         story_ms: f64,
         graphics: &mut Graphics<'_>,
@@ -112,19 +140,62 @@ impl Compositor {
             left: 0.0, top: 0.0, step_x: 1.0, step_y: 1.0,
         };
         story.luts.apply(&mut out, story_ms);
-        // Protect the source before copying a PiP or sampling a soft focus.
-        apply_masks(&mut out, active_masks(story, story_ms));
+        if let Some(bf) = &mut backdrop_frame {
+            story.luts.apply(&mut bf.pure_backdrop, story_ms);
+        }
+        // Protect both outgoing and incoming frames before any alpha blend,
+        // PiP copy, or soft-focus sampling can cross a privacy boundary.
+        let mask_region = backdrop_frame
+            .as_ref()
+            .and_then(|bf| intersect_crops(story.output_region, bf.win_region))
+            .unwrap_or(story.output_region);
+        let pre_mask = backdrop_frame.as_ref().map(|_| out.clone());
+        let clipped_masks = clip_masks_to_region(active_masks(story, story_ms), mask_region);
+        crate::effects::apply_masks_inside(
+            &mut out,
+            clipped_masks.iter().copied(),
+            [
+                mask_region.x,
+                mask_region.y,
+                mask_region.x + mask_region.width,
+                mask_region.y + mask_region.height,
+            ],
+        );
+        if let (Some(bf), Some(bg), Some(pre)) = (
+            backdrop_frame.as_ref(),
+            story.backdrop.as_ref(),
+            pre_mask.as_ref(),
+        ) {
+            let opaque_clipped: Vec<Mask> = clipped_masks
+                .into_iter()
+                .filter(|m| m.style.opaque())
+                .collect();
+            restore_backdrop_outside_window(&mut out, pre, bf, bg, mask_region, &opaque_clipped);
+        }
         let inset = story.insets.iter()
             .any(|i| is_interval_active(story_ms, i.start_ms, i.end_ms))
             .then(|| out.clone());
-        SpotlightPass::at(out.dimensions(), view, &story.spotlights, &self.cursor_track,
-            story_ms, story.reduced_motion).apply(&mut out);
+        let focus = SpotlightPass::at(out.dimensions(), view, &story.spotlights, &self.cursor_track,
+            story_ms, story.reduced_motion);
+        focus.apply(&mut out);
+        if let Some(bf) = &mut backdrop_frame {
+            focus.apply(&mut bf.pure_backdrop);
+        }
         if let Some(lens) = Lens::at(out.dimensions(), view, &story.magnifiers,
             &self.cursor_track, story_ms, story.reduced_motion) {
             lens.apply(&mut out, story.accent_rgb);
         }
         graphics.draw(&mut out, story_ms, story.layer_blend)?;
-        Ok(self.compose_annotations(out, view, inset.as_ref(), story, story_ms))
+        let mut out = self.compose_annotations_unfaded(
+            out,
+            view,
+            inset.as_ref(),
+            backdrop_frame.as_ref(),
+            story,
+            story_ms,
+        );
+        apply_story_fades(&mut out, story, story_ms);
+        Ok(out)
     }
 
     fn compose_base<'a>(
@@ -133,7 +204,7 @@ impl Compositor {
         source_frame: &'a RgbaImage,
         story_ms: f64,
         cache: Option<&mut Option<CachedBase>>,
-    ) -> (RgbaImage, View, Cow<'a, RgbaImage>) {
+    ) -> (RgbaImage, View, Cow<'a, RgbaImage>, Option<BackdropFrame>) {
         let pose = evaluate_camera_pose(&story.camera, story_ms, story.reduced_motion);
         let region = story.output_region;
         let view = View::from_camera(story.crop, pose.state, region.width, region.height);
@@ -168,7 +239,7 @@ impl Compositor {
         };
         if let Some(hit) = cache.as_deref().and_then(Option::as_ref) {
             if hit.view == view && hit.focus == focus && hit.lens == lens {
-                return (hit.pixels.clone(), mapped, source);
+                return (hit.pixels.clone(), mapped, source, hit.backdrop_frame.clone());
             }
         }
 
@@ -194,17 +265,25 @@ impl Compositor {
         if let Some(active) = lens {
             active.apply(&mut content, story.accent_rgb);
         }
-        let pixels = self.frame_content_tilted(
+        let capture_backdrop = story_has_opaque_masks(story);
+        let (pixels, backdrop_frame) = self.frame_content_tilted(
             story,
             content,
             pose.tilt_x,
             pose.tilt_y,
             pose.perspective,
+            capture_backdrop,
         );
         if let Some(slot) = cache {
-            *slot = Some(CachedBase { view, focus, lens, pixels: pixels.clone() });
+            *slot = Some(CachedBase {
+                view,
+                focus,
+                lens,
+                pixels: pixels.clone(),
+                backdrop_frame: backdrop_frame.clone(),
+            });
         }
-        (pixels, mapped, source)
+        (pixels, mapped, source, backdrop_frame)
     }
 
     fn frame_content_tilted(
@@ -214,20 +293,22 @@ impl Compositor {
         tilt_x: f64,
         tilt_y: f64,
         perspective: f64,
-    ) -> RgbaImage {
+        capture_backdrop: bool,
+    ) -> (RgbaImage, Option<BackdropFrame>) {
         let region = story.output_region;
         if let Some(bg) = &story.backdrop {
-            return bg.composite_tilted(
+            return bg.composite_tilted_with_backdrop(
                 self.wallpaper.as_ref(),
                 region,
                 content,
                 tilt_x,
                 tilt_y,
                 perspective,
+                capture_backdrop,
             );
         }
         if content.dimensions() == (story.output_width, story.output_height) {
-            return content;
+            return (content, None);
         }
         let bg_pixel = if story.chapters.is_empty() {
             Rgba([0, 0, 0, 255])
@@ -240,14 +321,15 @@ impl Compositor {
             bg_pixel,
         );
         image::imageops::replace(&mut canvas, &content, region.x.into(), region.y.into());
-        canvas
+        (canvas, None)
     }
 
-    fn compose_annotations(
+    fn compose_annotations_unfaded(
         &self,
         mut out: RgbaImage,
         view: View,
         src_work: Option<&RgbaImage>,
+        backdrop_frame: Option<&BackdropFrame>,
         story: &CompiledStory,
         story_ms: f64,
     ) -> RgbaImage {
@@ -375,46 +457,8 @@ impl Compositor {
 
         out = self.compose_hud_layers(out, story, story_ms, scale_ui, src_work);
 
-        if !story.compiled_scenes.is_empty() {
-            apply_masks(&mut out, active_masks(story, story_ms).filter(|m| m.style.opaque()));
-            apply_story_fades(&mut out, story, story_ms);
-            return out;
-        }
-
         // 6. Restore opaque masks over annotations, without drawing outside the camera view.
-        let region = story.output_region;
-        let mut opaque = active_masks(story, story_ms).filter(|m| m.style.opaque()).peekable();
-        let mut corners = Vec::new();
-        if opaque.peek().is_some() {
-            if let Some(bg) = &story.backdrop {
-                bg.for_each_corner(region, |x, y, _| {
-                    let at = (region.x + x, region.y + y);
-                    corners.push((at, out[at]));
-                });
-            }
-        }
-        let mut mapped = Vec::new();
-        for mask in opaque {
-            let r = mask.rect;
-            let [x, y, w, h] = view.map_rect(r.x, r.y, r.width, r.height);
-            let left = x.max(region.x as f64);
-            let top = y.max(region.y as f64);
-            let right = (x + w).min((region.x + region.width) as f64);
-            let bottom = (y + h).min((region.y + region.height) as f64);
-            if right > left && bottom > top {
-                let rect = Rect { x: left, y: top, width: right - left, height: bottom - top };
-                mapped.push(Mask { rect, ..mask });
-            }
-        }
-        crate::effects::apply_masks_inside(
-            &mut out, mapped.into_iter(),
-            [region.x, region.y, region.x + region.width, region.y + region.height],
-        );
-        for (at, pixel) in corners {
-            out[at] = pixel;
-        }
-
-        apply_story_fades(&mut out, story, story_ms);
+        seal_opaque_masks(&mut out, view, backdrop_frame, story, story_ms);
         out
     }
 
@@ -659,7 +703,179 @@ impl Compositor {
     }
 }
 
-fn apply_story_fades(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64) {
+pub(crate) fn story_has_opaque_masks(story: &CompiledStory) -> bool {
+    story
+        .redactions
+        .iter()
+        .any(|r| r.style.unwrap_or(story.redaction_style).opaque())
+}
+
+fn intersect_crops(a: Crop, b: Crop) -> Option<Crop> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    (x1 > x0 && y1 > y0).then_some(Crop {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    })
+}
+
+fn clip_masks_to_region(masks: impl Iterator<Item = Mask>, region: Crop) -> Vec<Mask> {
+    let mut clipped = Vec::new();
+    for mask in masks {
+        let r = mask.rect;
+        let left = r.x.max(region.x as f64);
+        let top = r.y.max(region.y as f64);
+        let right = (r.x + r.width).min((region.x + region.width) as f64);
+        let bottom = (r.y + r.height).min((region.y + region.height) as f64);
+        if right > left && bottom > top {
+            clipped.push(Mask {
+                rect: Rect {
+                    x: left,
+                    y: top,
+                    width: right - left,
+                    height: bottom - top,
+                },
+                ..mask
+            });
+        }
+    }
+    clipped
+}
+
+fn is_in_opaque_core(px: u32, py: u32, mapped: &[Mask], w: i32, h: i32) -> bool {
+    let xi = px as i32;
+    let yi = py as i32;
+    mapped.iter().any(|m| {
+        let x0 = (m.rect.x.floor() as i32).clamp(0, w);
+        let y0 = (m.rect.y.floor() as i32).clamp(0, h);
+        let x1 = ((m.rect.x + m.rect.width).ceil() as i32).clamp(0, w);
+        let y1 = ((m.rect.y + m.rect.height).ceil() as i32).clamp(0, h);
+        xi >= x0 && xi < x1 && yi >= y0 && yi < y1
+    })
+}
+
+fn restore_backdrop_outside_window(
+    out: &mut RgbaImage,
+    pre: &RgbaImage,
+    bf: &BackdropFrame,
+    bg: &CompiledBackdrop,
+    region: Crop,
+    mapped: &[Mask],
+) {
+    let (w, h) = (out.width() as i32, out.height() as i32);
+    let mut blend_at = |px: u32, py: u32, coverage: f32| {
+        let at = (px, py);
+        let eff_cov = (1.0 - bf.backdrop_weight * (1.0 - coverage)).clamp(0.0, 1.0);
+        if is_in_opaque_core(px, py, mapped, w, h) {
+            let bg_px = bf.pure_backdrop[at];
+            let fg_px = out[at];
+            for c in 0..3 {
+                out[at][c] =
+                    (bg_px[c] as f32 + (fg_px[c] as f32 - bg_px[c] as f32) * eff_cov).round() as u8;
+            }
+        } else if out[at] != pre[at] {
+            let pre_px = pre[at];
+            let fg_px = out[at];
+            for c in 0..3 {
+                out[at][c] = (pre_px[c] as f32 + (fg_px[c] as f32 - pre_px[c] as f32) * eff_cov)
+                    .round() as u8;
+            }
+        }
+    };
+
+    let rx0 = region.x;
+    let ry0 = region.y;
+    let rx1 = region.x + region.width;
+    let ry1 = region.y + region.height;
+    let wx0 = bf.win_region.x;
+    let wy0 = bf.win_region.y;
+    let wx1 = bf.win_region.x + bf.win_region.width;
+    let wy1 = bf.win_region.y + bf.win_region.height;
+
+    // 1. Any padding margin inside `region` but strictly outside `bf.win_region` has 0 window coverage.
+    let top_y1 = wy0.clamp(ry0, ry1);
+    let bot_y0 = wy1.clamp(ry0, ry1);
+    for py in ry0..top_y1 {
+        for px in rx0..rx1 {
+            blend_at(px, py, 0.0);
+        }
+    }
+    for py in bot_y0..ry1 {
+        for px in rx0..rx1 {
+            blend_at(px, py, 0.0);
+        }
+    }
+    let left_x1 = wx0.clamp(rx0, rx1);
+    let right_x0 = wx1.clamp(rx0, rx1);
+    for py in top_y1..bot_y0 {
+        for px in rx0..left_x1 {
+            blend_at(px, py, 0.0);
+        }
+        for px in right_x0..rx1 {
+            blend_at(px, py, 0.0);
+        }
+    }
+
+    // 2. Rounded corner cutouts of `bf.win_region` carry backdrop-only pixels outside the arc.
+    let win_local = Crop {
+        x: wx0,
+        y: wy0,
+        width: bf.win_region.width,
+        height: bf.win_region.height,
+    };
+    bg.for_each_corner(win_local, |ix, iy, coverage| {
+        let px = wx0 + ix;
+        let py = wy0 + iy;
+        if px >= rx0 && px < rx1 && py >= ry0 && py < ry1 {
+            blend_at(px, py, coverage);
+        }
+    });
+}
+
+pub(crate) fn seal_opaque_masks(
+    out: &mut RgbaImage,
+    view: View,
+    backdrop_frame: Option<&BackdropFrame>,
+    story: &CompiledStory,
+    story_ms: f64,
+) {
+    let region = story.output_region;
+    let mut mapped = Vec::new();
+    for mask in active_masks(story, story_ms).filter(|m| m.style.opaque()) {
+        let r = mask.rect;
+        let [x, y, w, h] = view.map_rect(r.x, r.y, r.width, r.height);
+        let left = x.max(region.x as f64);
+        let top = y.max(region.y as f64);
+        let right = (x + w).min((region.x + region.width) as f64);
+        let bottom = (y + h).min((region.y + region.height) as f64);
+        if right > left && bottom > top {
+            let rect = Rect { x: left, y: top, width: right - left, height: bottom - top };
+            mapped.push(Mask { rect, ..mask });
+        }
+    }
+    if mapped.is_empty() {
+        return;
+    }
+    let pre_seal = backdrop_frame.map(|_| out.clone());
+    crate::effects::apply_masks_inside(
+        out,
+        mapped.iter().copied(),
+        [region.x, region.y, region.x + region.width, region.y + region.height],
+    );
+    if let (Some(bf), Some(bg), Some(pre)) = (
+        backdrop_frame,
+        story.backdrop.as_ref(),
+        pre_seal.as_ref(),
+    ) {
+        restore_backdrop_outside_window(out, pre, bf, bg, region, &mapped);
+    }
+}
+
+pub(crate) fn apply_story_fades(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64) {
     let mut alpha = 1.0_f64;
     if let Some(fi) = story.fade_in_ms {
         if fi > 0 && story_ms < fi as f64 {

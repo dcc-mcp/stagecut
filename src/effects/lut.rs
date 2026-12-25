@@ -58,6 +58,11 @@ impl LutTrack {
                     }
                     let cube = Cube::parse_str(&data)
                         .with_context(|| format!("Parse edit.luts[{index}]"))?;
+                    if cube.input_space != super::lut3d::LutInputSpace::Srgb {
+                        bail!(
+                            "edit.luts[{index}] requires sRGB input; the LUT track grades display-encoded frames"
+                        );
+                    }
                     Arc::clone(entry.insert(Arc::new(cube)))
                 }
             };
