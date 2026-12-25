@@ -1220,3 +1220,208 @@ fn multi_scene_transitions_keep_frosted_mask_identical_and_inside_chapter_bounds
         }
     }
 }
+
+#[test]
+fn backdrop_corner_redactions_do_not_expose_overlays_in_single_source_or_scenes() {
+    use stagecut::media::PreviewSession;
+
+    let dir = tempdir().unwrap();
+    let magenta_path = dir.path().join("magenta_overlay.png");
+    RgbaImage::from_pixel(96, 96, Rgba([255, 0, 200, 255]))
+        .save(&magenta_path)
+        .unwrap();
+    let green_path = dir.path().join("green_badge.png");
+    RgbaImage::from_pixel(40, 40, Rgba([20, 230, 80, 255]))
+        .save(&green_path)
+        .unwrap();
+    let white_scene_path = dir.path().join("white_scene.png");
+    RgbaImage::from_pixel(320, 180, Rgba([245, 245, 245, 255]))
+        .save(&white_scene_path)
+        .unwrap();
+    let chart_mp4 = format!(
+        "{}/tests/golden/color_chart.mp4",
+        env!("CARGO_MANIFEST_DIR")
+    )
+    .replace('\\', "/");
+
+    let backdrop_px = Rgba([0x11, 0x33, 0x55, 255]);
+
+    // 1. Single-source path (with graphics, top-left watermark, cursor, and clip transition).
+    let build_single = |with_overlays: bool| {
+        let mut data = script();
+        data["recording"]["path"] = json!(chart_mp4);
+        data["render"] = json!({"width": 320, "height": 180, "fps": 20});
+        data["edit"]["clips"] = json!([
+            {"start_ms": 0, "end_ms": 500},
+            {"start_ms": 500, "end_ms": 1000}
+        ]);
+        data["edit"]["clip_transitions"] = json!([
+            {"after_clip": 0, "kind": "crossfade", "duration_ms": 200}
+        ]);
+        data["edit"]["backdrop"] = json!({
+            "source": {"kind": "solid", "color": "#113355"},
+            "padding": 0,
+            "radius": 64,
+            "shadow": 0.0
+        });
+        data["edit"]["redactions"] = json!([{
+            "start_ms": 0,
+            "end_ms": 500,
+            "rect": {"x": 0, "y": 0, "width": 96, "height": 96},
+            "style": "solid_black"
+        }]);
+        if with_overlays {
+            data["recording"]["events"] = json!([
+                {"type": "move", "source_ms": 0, "position": {"x": 6, "y": 6}},
+                {"type": "click", "source_ms": 250, "position": {"x": 6, "y": 6}}
+            ]);
+            data["edit"]["graphics"] = json!([
+                {
+                    "start_ms": 0,
+                    "end_ms": 1000,
+                    "rect": {"x": 0, "y": 0, "width": 80, "height": 80},
+                    "source": {"kind": "image", "path": "magenta_overlay.png"}
+                },
+                {
+                    "start_ms": 0,
+                    "end_ms": 1000,
+                    "rect": {"x": 280, "y": 140, "width": 40, "height": 40},
+                    "source": {"kind": "image", "path": "green_badge.png"}
+                }
+            ]);
+            data["edit"]["watermark"] = json!({
+                "image": "magenta_overlay.png",
+                "text": "SECRET",
+                "position": "top_left",
+                "opacity": 1.0,
+                "height": 64,
+                "margin": 0
+            });
+            data["edit"]["captions"] = json!([{
+                "start_ms": 0,
+                "end_ms": 1000,
+                "text": "Top overlay caption",
+                "position": "top"
+            }]);
+        }
+        let sp_path = dir.path().join(format!("single_corner_{with_overlays}.json"));
+        compile(data, &sp_path).unwrap()
+    };
+
+    let single_overlay = build_single(true);
+    let single_clean = build_single(false);
+    for at_ms in [250.0, 450.0] {
+        let actual = PreviewSession::new(&single_overlay).frame(at_ms).unwrap();
+        let baseline = PreviewSession::new(&single_clean).frame(at_ms).unwrap();
+        assert_eq!(actual[(0, 0)], backdrop_px, "single-source corner lost backdrop at {at_ms}ms");
+        assert_eq!(actual[(24, 24)], Rgba([0, 0, 0, 255]), "single-source redaction interior leaked at {at_ms}ms");
+        for y in 0..80 {
+            for x in 0..80 {
+                assert_eq!(
+                    actual[(x, y)],
+                    baseline[(x, y)],
+                    "single-source corner redaction leaked overlay at {at_ms}ms ({x},{y})"
+                );
+            }
+        }
+        // Unredacted bottom-right corner graphic stays intact.
+        assert_eq!(actual[(318, 178)], Rgba([20, 230, 80, 255]));
+    }
+
+    // 2. Multi-scene path (both zero-padding full-bleed rounded window and padded studio window).
+    for padding in [0, 36] {
+        let build_scene = |with_overlays: bool| {
+            let mut edit = json!({
+                "backdrop": {
+                    "source": {"kind": "solid", "color": "#113355"},
+                    "padding": padding,
+                    "radius": 64,
+                    "shadow": 0.0
+                },
+                "redactions": [{
+                    "start_ms": 0,
+                    "end_ms": 1000,
+                    "rect": {"x": 0, "y": 0, "width": 96, "height": 96},
+                    "style": "solid_black"
+                }],
+                "scenes": [
+                    {"kind": "image", "path": "white_scene.png", "duration_ms": 500},
+                    {
+                        "kind": "image",
+                        "path": "white_scene.png",
+                        "duration_ms": 500,
+                        "transition_in": {"kind": "crossfade", "duration_ms": 200}
+                    }
+                ]
+            });
+            if with_overlays {
+                edit["graphics"] = json!([
+                    {
+                        "start_ms": 0,
+                        "end_ms": 1000,
+                        "rect": {"x": 0, "y": 0, "width": 80, "height": 80},
+                        "source": {"kind": "image", "path": "magenta_overlay.png"}
+                    },
+                    {
+                        "start_ms": 0,
+                        "end_ms": 1000,
+                        "rect": {"x": 280, "y": 140, "width": 40, "height": 40},
+                        "source": {"kind": "image", "path": "green_badge.png"}
+                    }
+                ]);
+                edit["watermark"] = json!({
+                    "image": "magenta_overlay.png",
+                    "text": "SECRET",
+                    "position": "top_left",
+                    "opacity": 1.0,
+                    "height": 64,
+                    "margin": 0
+                });
+                edit["captions"] = json!([{
+                    "start_ms": 0,
+                    "end_ms": 1000,
+                    "text": "Top scene caption",
+                    "position": "top"
+                }]);
+            }
+            let sp_val = json!({
+                "version": 1,
+                "edit": edit,
+                "render": {"width": 320, "height": 180, "fps": 20}
+            });
+            let sp_path = dir
+                .path()
+                .join(format!("scene_corner_{padding}_{with_overlays}.json"));
+            fs::write(&sp_path, serde_json::to_string(&sp_val).unwrap()).unwrap();
+            let sp: Screenplay = serde_json::from_value(sp_val).unwrap();
+            CompiledStory::compile_auto(&sp, &sp_path).unwrap()
+        };
+
+        let scene_overlay = build_scene(true);
+        let scene_clean = build_scene(false);
+        for at_ms in [250.0, 550.0] {
+            let actual = PreviewSession::new(&scene_overlay).frame(at_ms).unwrap();
+            let baseline = PreviewSession::new(&scene_clean).frame(at_ms).unwrap();
+            assert_eq!(
+                actual[(0, 0)],
+                backdrop_px,
+                "scene backdrop corner lost fidelity at padding={padding}, {at_ms}ms"
+            );
+            assert_eq!(
+                actual[(48, 48)],
+                Rgba([0, 0, 0, 255]),
+                "scene redaction interior leaked at padding={padding}, {at_ms}ms"
+            );
+            for y in 0..80 {
+                for x in 0..80 {
+                    assert_eq!(
+                        actual[(x, y)],
+                        baseline[(x, y)],
+                        "scene corner redaction leaked overlay at padding={padding}, {at_ms}ms ({x},{y})"
+                    );
+                }
+            }
+            assert_eq!(actual[(318, 178)], Rgba([20, 230, 80, 255]));
+        }
+    }
+}

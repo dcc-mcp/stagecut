@@ -1918,7 +1918,7 @@ impl<'a> PreviewSession<'a> {
 #[derive(Default)]
 struct SceneRenderContext {
     // The outgoing sample is frozen for the entire incoming transition.
-    outgoing: Option<(usize, RgbaImage)>,
+    outgoing: Option<(usize, RgbaImage, Option<crate::backdrop::BackdropFrame>)>,
     prepared_backdrops: std::collections::HashMap<(u32, u32, u32, u32), Option<RgbaImage>>,
     inputs: SceneInputs,
 }
@@ -1930,6 +1930,7 @@ struct SceneInputs {
 }
 
 impl SceneRenderContext {
+    #[allow(clippy::too_many_arguments)]
     fn frame_in_backdrop(
         prepared: &mut std::collections::HashMap<(u32, u32, u32, u32), Option<RgbaImage>>,
         bg: &crate::backdrop::CompiledBackdrop,
@@ -1939,7 +1940,8 @@ impl SceneRenderContext {
         fit_mode: FitMode,
         ken_burns: Option<&KenBurnsSpec>,
         progress: f64,
-    ) -> RgbaImage {
+        capture_backdrop: bool,
+    ) -> (RgbaImage, Option<crate::backdrop::BackdropFrame>) {
         let avail_w = w.saturating_sub(2 * bg.padding).max(2);
         let avail_h = h
             .saturating_sub(2 * bg.padding + bg.chrome_header_height())
@@ -1965,7 +1967,7 @@ impl SceneRenderContext {
         let cached = prepared
             .entry(key)
             .or_insert_with(|| bg.prepare(region));
-        bg.composite(cached.as_ref(), region, content)
+        bg.composite_with_backdrop(cached.as_ref(), region, content, capture_backdrop)
     }
 }
 
@@ -2043,12 +2045,13 @@ fn render_single_scene_canvas(
     ctx: &mut SceneRenderContext,
     scene: &CompiledScene,
     local_ms: f64,
-) -> Result<RgbaImage> {
+) -> Result<(RgbaImage, Option<crate::backdrop::BackdropFrame>)> {
     let w = story.output_width;
     let h = story.output_height;
     let scene_dur = (scene.story_end_ms - scene.story_start_ms).max(1.0);
     let progress = (local_ms / scene_dur).clamp(0.0, 1.0);
     let story_ms = scene.story_start_ms + local_ms;
+    let capture_backdrop = crate::compositor::story_has_opaque_masks(story);
 
     match &scene.kind {
         CompiledSceneKind::Clip {
@@ -2087,19 +2090,38 @@ fn render_single_scene_canvas(
                 }
             });
             let motion = pose.as_ref().or(ken_burns.as_ref());
-            let mut canvas = if let Some(bg) = story.backdrop.as_ref() {
-                SceneRenderContext::frame_in_backdrop(&mut ctx.prepared_backdrops, bg, src, w, h, *fit_mode, motion, progress)
+            let (mut canvas, mut backdrop_frame) = if let Some(bg) = story.backdrop.as_ref() {
+                SceneRenderContext::frame_in_backdrop(
+                    &mut ctx.prepared_backdrops,
+                    bg,
+                    src,
+                    w,
+                    h,
+                    *fit_mode,
+                    motion,
+                    progress,
+                    capture_backdrop,
+                )
             } else {
-                reframe_to_canvas(src, w, h, *fit_mode, motion, progress)
+                (reframe_to_canvas(src, w, h, *fit_mode, motion, progress), None)
             };
             if let Some(grade) = color.as_ref().or(story.color.as_ref()) {
                 let seed = ((scene.story_start_ms + local_ms) * story.fps as f64 / 1000.0).round() as u64;
                 crate::effects::color::apply_color_grade(&mut canvas, grade, seed);
+                if let Some(bf) = &mut backdrop_frame {
+                    crate::effects::color::apply_color_grade(&mut bf.pure_backdrop, grade, seed);
+                }
             }
             if let Some(st) = stylize.as_ref().or(story.stylize.as_ref()) {
                 crate::effects::stylize::apply_stylize(&mut canvas, st);
+                if let Some(bf) = &mut backdrop_frame {
+                    crate::effects::stylize::apply_stylize(&mut bf.pure_backdrop, st);
+                }
             }
             if let Some(vb) = vibe {
+                if vb.float_3d > 0.005 || vb.beat_pulse > 0.005 {
+                    backdrop_frame = None;
+                }
                 canvas = crate::vibe::apply_vibe_motion(
                     canvas,
                     vb,
@@ -2110,7 +2132,7 @@ fn render_single_scene_canvas(
                     &compositor.fonts,
                 );
             }
-            Ok(canvas)
+            Ok((canvas, backdrop_frame))
         }
         CompiledSceneKind::Image {
             path,
@@ -2121,19 +2143,38 @@ fn render_single_scene_canvas(
             vibe,
         } => {
             let src = ctx.inputs.load_image(path)?;
-            let mut canvas = if let Some(bg) = story.backdrop.as_ref() {
-                SceneRenderContext::frame_in_backdrop(&mut ctx.prepared_backdrops, bg, src, w, h, *fit_mode, ken_burns.as_ref(), progress)
+            let (mut canvas, mut backdrop_frame) = if let Some(bg) = story.backdrop.as_ref() {
+                SceneRenderContext::frame_in_backdrop(
+                    &mut ctx.prepared_backdrops,
+                    bg,
+                    src,
+                    w,
+                    h,
+                    *fit_mode,
+                    ken_burns.as_ref(),
+                    progress,
+                    capture_backdrop,
+                )
             } else {
-                reframe_to_canvas(src, w, h, *fit_mode, ken_burns.as_ref(), progress)
+                (reframe_to_canvas(src, w, h, *fit_mode, ken_burns.as_ref(), progress), None)
             };
             if let Some(grade) = color.as_ref().or(story.color.as_ref()) {
                 let seed = ((scene.story_start_ms + local_ms) * story.fps as f64 / 1000.0).round() as u64;
                 crate::effects::color::apply_color_grade(&mut canvas, grade, seed);
+                if let Some(bf) = &mut backdrop_frame {
+                    crate::effects::color::apply_color_grade(&mut bf.pure_backdrop, grade, seed);
+                }
             }
             if let Some(st) = stylize.as_ref().or(story.stylize.as_ref()) {
                 crate::effects::stylize::apply_stylize(&mut canvas, st);
+                if let Some(bf) = &mut backdrop_frame {
+                    crate::effects::stylize::apply_stylize(&mut bf.pure_backdrop, st);
+                }
             }
             if let Some(vb) = vibe {
+                if vb.float_3d > 0.005 || vb.beat_pulse > 0.005 {
+                    backdrop_frame = None;
+                }
                 canvas = crate::vibe::apply_vibe_motion(
                     canvas,
                     vb,
@@ -2144,7 +2185,7 @@ fn render_single_scene_canvas(
                     &compositor.fonts,
                 );
             }
-            Ok(canvas)
+            Ok((canvas, backdrop_frame))
         }
         CompiledSceneKind::Card { card } => {
             let card_preset = story
@@ -2152,19 +2193,22 @@ fn render_single_scene_canvas(
                 .as_ref()
                 .and_then(|bg| bg.desktop_preset())
                 .unwrap_or(DesktopPreset::Dusk);
-            Ok(crate::cards::render_card_scene(
-                card,
-                w,
-                h,
-                local_ms,
-                scene_dur,
-                story.accent_rgb,
-                card_preset,
-                &story.root,
-                &compositor.fonts,
+            Ok((
+                crate::cards::render_card_scene(
+                    card,
+                    w,
+                    h,
+                    local_ms,
+                    scene_dur,
+                    story.accent_rgb,
+                    card_preset,
+                    &story.root,
+                    &compositor.fonts,
+                ),
+                None,
             ))
         }
-        CompiledSceneKind::Terminal { renderer } => Ok(renderer.render_at(local_ms, w, h)),
+        CompiledSceneKind::Terminal { renderer } => Ok((renderer.render_at(local_ms, w, h), None)),
         CompiledSceneKind::Diagram { diagram, vibe } => {
             let mut canvas = crate::diagrams::render_diagram_scene(
                 diagram,
@@ -2186,7 +2230,7 @@ fn render_single_scene_canvas(
                     &compositor.fonts,
                 );
             }
-            Ok(canvas)
+            Ok((canvas, None))
         }
         CompiledSceneKind::Compare {
             before,
@@ -2246,17 +2290,127 @@ fn render_single_scene_canvas(
             let (a_img, a_lbl) = render_side(after, ctx)?;
             let sweep_dur = sweep_ms.map(|s| s.max(100) as f64).unwrap_or(scene_dur);
             let p = ((local_ms % sweep_dur) / sweep_dur).clamp(0.0, 1.0);
-            Ok(compose_compare(
-                &b_img,
-                &a_img,
-                *mode,
-                p,
-                &b_lbl,
-                &a_lbl,
-                story.accent_rgb,
-                &compositor.fonts,
+            Ok((
+                compose_compare(
+                    &b_img,
+                    &a_img,
+                    *mode,
+                    p,
+                    &b_lbl,
+                    &a_lbl,
+                    story.accent_rgb,
+                    &compositor.fonts,
+                ),
+                None,
             ))
         }
+    }
+}
+
+fn blend_backdrop_frames(
+    from: Option<&crate::backdrop::BackdropFrame>,
+    to: Option<&crate::backdrop::BackdropFrame>,
+    kind: crate::screenplay::TransitionKind,
+    t: f64,
+    opts: crate::transitions::TransitionOptions,
+) -> Option<crate::backdrop::BackdropFrame> {
+    use crate::screenplay::TransitionKind;
+    let t_clamped = t.clamp(0.0, 1.0);
+    match (from, to) {
+        (Some(a), Some(b)) => {
+            let win_region = if a.win_region == b.win_region || t_clamped < 0.5 {
+                a.win_region
+            } else {
+                b.win_region
+            };
+            let pure_backdrop = blend_transition_with_options(
+                &a.pure_backdrop,
+                &b.pure_backdrop,
+                kind,
+                t_clamped,
+                opts,
+            );
+            Some(crate::backdrop::BackdropFrame {
+                win_region,
+                pure_backdrop,
+                backdrop_weight: 1.0,
+            })
+        }
+        (Some(a), None) => match kind {
+            TransitionKind::Crossfade => {
+                let ea = crate::motion::smootherstep(t_clamped) as f32;
+                let w = (1.0 - ea) * a.backdrop_weight;
+                (w > 1e-4).then(|| crate::backdrop::BackdropFrame {
+                    win_region: a.win_region,
+                    pure_backdrop: a.pure_backdrop.clone(),
+                    backdrop_weight: w,
+                })
+            }
+            TransitionKind::DipToBlack if t_clamped < 0.5 => Some(crate::backdrop::BackdropFrame {
+                win_region: a.win_region,
+                pure_backdrop: blend_transition_with_options(
+                    &a.pure_backdrop,
+                    &a.pure_backdrop,
+                    kind,
+                    t_clamped,
+                    opts,
+                ),
+                backdrop_weight: a.backdrop_weight,
+            }),
+            TransitionKind::DipToWhite if crate::motion::smootherstep(t_clamped) < 0.5 => {
+                Some(crate::backdrop::BackdropFrame {
+                    win_region: a.win_region,
+                    pure_backdrop: blend_transition_with_options(
+                        &a.pure_backdrop,
+                        &a.pure_backdrop,
+                        kind,
+                        t_clamped,
+                        opts,
+                    ),
+                    backdrop_weight: a.backdrop_weight,
+                })
+            }
+            _ => (t_clamped < 0.5).then(|| a.clone()),
+        },
+        (None, Some(b)) => match kind {
+            TransitionKind::Crossfade => {
+                let ea = crate::motion::smootherstep(t_clamped) as f32;
+                let w = ea * b.backdrop_weight;
+                (w > 1e-4).then(|| crate::backdrop::BackdropFrame {
+                    win_region: b.win_region,
+                    pure_backdrop: b.pure_backdrop.clone(),
+                    backdrop_weight: w,
+                })
+            }
+            TransitionKind::DipToBlack if t_clamped >= 0.5 => {
+                Some(crate::backdrop::BackdropFrame {
+                    win_region: b.win_region,
+                    pure_backdrop: blend_transition_with_options(
+                        &b.pure_backdrop,
+                        &b.pure_backdrop,
+                        kind,
+                        t_clamped,
+                        opts,
+                    ),
+                    backdrop_weight: b.backdrop_weight,
+                })
+            }
+            TransitionKind::DipToWhite if crate::motion::smootherstep(t_clamped) >= 0.5 => {
+                Some(crate::backdrop::BackdropFrame {
+                    win_region: b.win_region,
+                    pure_backdrop: blend_transition_with_options(
+                        &b.pure_backdrop,
+                        &b.pure_backdrop,
+                        kind,
+                        t_clamped,
+                        opts,
+                    ),
+                    backdrop_weight: b.backdrop_weight,
+                })
+            }
+            _ => (t_clamped >= 0.5).then(|| b.clone()),
+        },
+        (None, None) => None,
     }
 }
 
@@ -2272,12 +2426,13 @@ fn render_multi_scene_frame(
         .compiled_scenes
         .partition_point(|s| s.story_end_ms <= t)
         .min(story.compiled_scenes.len() - 1);
-    if ctx.outgoing.as_ref().is_some_and(|(i, _)| *i != idx) {
+    if ctx.outgoing.as_ref().is_some_and(|(i, _, _)| *i != idx) {
         ctx.outgoing = None;
     }
     let scene = &story.compiled_scenes[idx];
     let local_ms = (t - scene.story_start_ms).max(0.0);
-    let mut canvas = render_single_scene_canvas(story, compositor, ctx, scene, local_ms)?;
+    let (mut canvas, mut backdrop_frame) =
+        render_single_scene_canvas(story, compositor, ctx, scene, local_ms)?;
 
     if idx > 0 {
         if let Some(tr) = scene.transition_in {
@@ -2286,20 +2441,24 @@ fn render_multi_scene_frame(
                 let prev = &story.compiled_scenes[idx - 1];
                 let prev_local = (prev.story_end_ms - prev.story_start_ms - 1.0).max(0.0);
                 if ctx.outgoing.is_none() {
-                    let frame = render_single_scene_canvas(story, compositor, ctx, prev, prev_local)?;
-                    ctx.outgoing = Some((idx, frame));
+                    let (frame, prev_bf) =
+                        render_single_scene_canvas(story, compositor, ctx, prev, prev_local)?;
+                    ctx.outgoing = Some((idx, frame, prev_bf));
                 }
-                if let Some((_, frame)) = &ctx.outgoing {
-                    canvas = blend_transition_with_options(
-                        frame,
-                        &canvas,
+                if let Some((_, frame, prev_bf)) = &ctx.outgoing {
+                    let opts = crate::transitions::TransitionOptions {
+                        softness: tr.softness,
+                        motion_blur: tr.motion_blur,
+                        cubic_zoom_easing: tr.cubic_zoom_easing,
+                    };
+                    let progress = local_ms / tr_dur;
+                    canvas = blend_transition_with_options(frame, &canvas, tr.kind, progress, opts);
+                    backdrop_frame = blend_backdrop_frames(
+                        prev_bf.as_ref(),
+                        backdrop_frame.as_ref(),
                         tr.kind,
-                        local_ms / tr_dur,
-                        crate::transitions::TransitionOptions {
-                            softness: tr.softness,
-                            motion_blur: tr.motion_blur,
-                            cubic_zoom_easing: tr.cubic_zoom_easing,
-                        },
+                        progress,
+                        opts,
                     );
                 }
             } else {
@@ -2308,7 +2467,7 @@ fn render_multi_scene_frame(
         }
     }
 
-    compositor.compose_scene_hud(canvas, story, t, graphics)
+    compositor.compose_scene_hud(canvas, backdrop_frame, story, t, graphics)
 }
 
 fn compose_single_source_frame(
@@ -2320,7 +2479,7 @@ fn compose_single_source_frame(
     cache: Option<&mut Option<crate::compositor::CachedBase>>,
     tail_inputs: Option<&mut SceneInputs>,
 ) -> Result<RgbaImage> {
-    let (mut composed, view) = compositor.compose_with_graphics_unfaded(
+    let (mut composed, view, mut backdrop_frame) = compositor.compose_with_graphics_unfaded(
         story,
         source_frame,
         story_ms,
@@ -2328,17 +2487,25 @@ fn compose_single_source_frame(
         cache,
     )?;
     if let Some(inputs) = tail_inputs {
-        let (blended, transitioned) = apply_clip_transition_if_active(
+        let (blended, transitioned, blended_backdrop) = apply_clip_transition_if_active(
             story,
             compositor,
             graphics,
             inputs,
             story_ms,
             composed,
+            backdrop_frame,
         )?;
         composed = blended;
+        backdrop_frame = blended_backdrop;
         if transitioned {
-            crate::compositor::seal_opaque_masks(&mut composed, view, story, story_ms);
+            crate::compositor::seal_opaque_masks(
+                &mut composed,
+                view,
+                backdrop_frame.as_ref(),
+                story,
+                story_ms,
+            );
         }
     }
     crate::compositor::apply_story_fades(&mut composed, story, story_ms);
@@ -2352,7 +2519,8 @@ fn apply_clip_transition_if_active(
     tail_inputs: &mut SceneInputs,
     story_ms: f64,
     current_frame: RgbaImage,
-) -> Result<(RgbaImage, bool)> {
+    current_backdrop: Option<crate::backdrop::BackdropFrame>,
+) -> Result<(RgbaImage, bool, Option<crate::backdrop::BackdropFrame>)> {
     for tr in &story.clip_transitions {
         if let (Some(prev_clip), Some(next_clip)) = (
             story.clips.get(tr.after_clip),
@@ -2376,36 +2544,52 @@ fn apply_clip_transition_if_active(
                     // Blend current outgoing clip toward incoming clip head
                     let in_src = next_clip.source_start_ms as f64;
                     let in_raw = tail_inputs.video_frame_at(&story.source_path, in_src)?;
-                    let (in_frame, _) = compositor.compose_with_graphics_unfaded(
+                    let (in_frame, _, in_backdrop) = compositor.compose_with_graphics_unfaded(
                         story,
                         in_raw,
                         next_clip.story_start_ms,
                         graphics,
                         None,
                     )?;
+                    let blended_bf = blend_backdrop_frames(
+                        current_backdrop.as_ref(),
+                        in_backdrop.as_ref(),
+                        tr.kind,
+                        t,
+                        opts,
+                    );
                     return Ok((
                         blend_transition_with_options(&current_frame, &in_frame, tr.kind, t, opts),
                         true,
+                        blended_bf,
                     ));
                 } else {
                     let out_src = (prev_clip.source_end_ms - 1).max(prev_clip.source_start_ms) as f64;
                     let out_raw = tail_inputs.video_frame_at(&story.source_path, out_src)?;
-                    let (out_frame, _) = compositor.compose_with_graphics_unfaded(
+                    let (out_frame, _, out_backdrop) = compositor.compose_with_graphics_unfaded(
                         story,
                         out_raw,
                         (cut_ms - 1.0).max(0.0),
                         graphics,
                         None,
                     )?;
+                    let blended_bf = blend_backdrop_frames(
+                        out_backdrop.as_ref(),
+                        current_backdrop.as_ref(),
+                        tr.kind,
+                        t,
+                        opts,
+                    );
                     return Ok((
                         blend_transition_with_options(&out_frame, &current_frame, tr.kind, t, opts),
                         true,
+                        blended_bf,
                     ));
                 }
             }
         }
     }
-    Ok((current_frame, false))
+    Ok((current_frame, false, current_backdrop))
 }
 
 /// Mix a decoded overlapping audio pair with equal-power `cos`/`sin` gains.

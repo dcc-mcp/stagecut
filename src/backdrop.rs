@@ -24,6 +24,13 @@ enum Wallpaper {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct BackdropFrame {
+    pub win_region: Crop,
+    pub pure_backdrop: RgbaImage,
+    pub backdrop_weight: f32,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct CompiledBackdrop {
     pub padding: u32,
     source: Wallpaper,
@@ -167,20 +174,24 @@ impl CompiledBackdrop {
     /// Iterate just the four corner tiles, in content-local coordinates.
     pub fn for_each_corner(&self, region: Crop, mut visit: impl FnMut(u32, u32, f32)) {
         let (w, h) = (region.width, region.height);
+        if w == 0 || h == 0 {
+            return;
+        }
         let radius = self.radius.min(w.min(h) as f32 * 0.5);
         for y in 0..radius.ceil() as u32 {
+            let y2 = h - 1 - y;
+            let ys = if y2 == y { &[y][..] } else { &[y, y2][..] };
             for x in 0..radius.ceil() as u32 {
                 let d =
                     ((radius - x as f32 - 0.5).powi(2) + (radius - y as f32 - 0.5).powi(2)).sqrt();
                 let coverage = (radius - d + 0.5).clamp(0.0, 1.0);
-                for (ix, iy) in [
-                    (x, y),
-                    (w - 1 - x, y),
-                    (x, h - 1 - y),
-                    (w - 1 - x, h - 1 - y),
-                ] {
-                    if coverage < 1.0 {
-                        visit(ix, iy, coverage);
+                if coverage < 1.0 {
+                    let x2 = w - 1 - x;
+                    let xs = if x2 == x { &[x][..] } else { &[x, x2][..] };
+                    for &ix in xs {
+                        for &iy in ys {
+                            visit(ix, iy, coverage);
+                        }
                     }
                 }
             }
@@ -196,6 +207,24 @@ impl CompiledBackdrop {
         self.composite_tilted(cached, region, content, 0.0, 0.0, 1200.0)
     }
 
+    pub fn composite_with_backdrop(
+        &self,
+        cached: Option<&RgbaImage>,
+        region: Crop,
+        content: RgbaImage,
+        capture_backdrop: bool,
+    ) -> (RgbaImage, Option<BackdropFrame>) {
+        self.composite_tilted_with_backdrop(
+            cached,
+            region,
+            content,
+            0.0,
+            0.0,
+            1200.0,
+            capture_backdrop,
+        )
+    }
+
     pub fn composite_tilted(
         &self,
         cached: Option<&RgbaImage>,
@@ -205,6 +234,28 @@ impl CompiledBackdrop {
         tilt_y: f64,
         perspective: f64,
     ) -> RgbaImage {
+        self.composite_tilted_with_backdrop(
+            cached,
+            region,
+            content,
+            tilt_x,
+            tilt_y,
+            perspective,
+            false,
+        )
+        .0
+    }
+
+    pub fn composite_tilted_with_backdrop(
+        &self,
+        cached: Option<&RgbaImage>,
+        region: Crop,
+        content: RgbaImage,
+        tilt_x: f64,
+        tilt_y: f64,
+        perspective: f64,
+        capture_backdrop: bool,
+    ) -> (RgbaImage, Option<BackdropFrame>) {
         let mut canvas = if let Some(still) = cached {
             still.clone()
         } else {
@@ -252,8 +303,14 @@ impl CompiledBackdrop {
             let warped =
                 crate::effects::perspective::apply_perspective_tilt(&window_img, tilt_x, tilt_y, perspective);
             overlay_alpha(&mut canvas, &warped, win_region.x, win_region.y);
-            return canvas;
+            return (canvas, None);
         }
+
+        let backdrop_frame = capture_backdrop.then(|| BackdropFrame {
+            win_region,
+            pure_backdrop: canvas.clone(),
+            backdrop_weight: 1.0,
+        });
 
         // Fast 2D path: blend only the four corner tiles against the background.
         let win_local = Crop {
@@ -270,7 +327,7 @@ impl CompiledBackdrop {
             }
         });
         imageops::replace(&mut canvas, &window_img, win_region.x.into(), win_region.y.into());
-        canvas
+        (canvas, backdrop_frame)
     }
 }
 

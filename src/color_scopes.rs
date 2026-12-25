@@ -56,7 +56,7 @@ impl ColorScopeAccumulator {
             self.luma_waveform[b] += frame.luma_waveform[b] as f64;
         }
         for b in 0..HUE_BINS {
-            self.hue_mass[b] += frame.hue_distribution[b] as f64 * frame.samples as f64;
+            self.hue_mass[b] += frame.hue_distribution[b] as f64 * frame.hue_mass;
         }
         self.mean_saturation += frame.mean_saturation as f64;
         self.neutral_fraction += frame.neutral_fraction as f64;
@@ -89,6 +89,7 @@ impl ColorScopeAccumulator {
             rgb_histogram: self.rgb_histogram.map(|row| row.map(|v| (v / n) as f32)),
             luma_waveform: self.luma_waveform.map(|v| (v / n) as f32),
             hue_distribution,
+            hue_mass: hue_sum,
             mean_saturation: (self.mean_saturation / n) as f32,
             neutral_fraction: (self.neutral_fraction / n) as f32,
             mean_rb_bias: (self.mean_rb_bias / n) as f32,
@@ -116,6 +117,9 @@ pub struct ColorScopes {
     pub luma_waveform: [f32; LUMA_BINS],
     /// Normalized saturation-weighted hue distribution (12 bins of 30 degrees).
     pub hue_distribution: [f32; HUE_BINS],
+    /// Eligible saturation mass before per-frame normalization, retained for multi-frame aggregation.
+    #[serde(skip)]
+    hue_mass: f64,
     /// Mean HSV saturation in `0..=1`.
     pub mean_saturation: f32,
     /// Fraction of near-neutral pixels (saturation <= 0.08 and luma in `16..=239`).
@@ -139,6 +143,7 @@ impl ColorScopes {
 
         let mut rgb_histogram = [[0.0_f32; HIST_BINS]; 3];
         let mut luma_waveform = [0.0_f32; LUMA_BINS];
+        let mut hue_bins = [0.0_f64; HUE_BINS];
         let mut hue_distribution = [0.0_f32; HUE_BINS];
         let mut luma_values = Vec::with_capacity(SCOPE_SAMPLES);
         let mut sum_r = 0.0_f64;
@@ -180,7 +185,7 @@ impl ColorScopes {
             if sat > 0.02 && chroma > 2.0 {
                 let hue = hue_degrees(r, g, b, chroma);
                 let hbin = ((hue / 30.0) as usize).min(HUE_BINS - 1);
-                hue_distribution[hbin] += sat as f32;
+                hue_bins[hbin] += sat as f64;
             }
             if sat <= 0.08 && y >= 16.0 && y <= 239.0 {
                 neutral_count += 1;
@@ -203,6 +208,7 @@ impl ColorScopes {
                 rgb_histogram,
                 luma_waveform,
                 hue_distribution,
+                hue_mass: 0.0,
                 mean_saturation: 0.0,
                 neutral_fraction: 0.0,
                 mean_rb_bias: 0.0,
@@ -221,14 +227,14 @@ impl ColorScopes {
         for v in &mut luma_waveform {
             *v *= inv;
         }
-        let mut hue_sum = 0.0_f32;
-        for v in &mut hue_distribution {
-            hue_sum += *v;
+        let mut hue_mass = 0.0_f64;
+        for &v in &hue_bins {
+            hue_mass += v;
         }
         // Achromatic pixels carry no hue weight; leave the distribution at zero.
-        if hue_sum > 0.0 {
-            for v in &mut hue_distribution {
-                *v /= hue_sum;
+        if hue_mass > 0.0 {
+            for (dst, &mass) in hue_distribution.iter_mut().zip(&hue_bins) {
+                *dst = (mass / hue_mass) as f32;
             }
         }
 
@@ -270,6 +276,7 @@ impl ColorScopes {
             rgb_histogram,
             luma_waveform,
             hue_distribution,
+            hue_mass,
             mean_saturation: (sum_sat / samples as f64) as f32,
             neutral_fraction: neutral_count as f32 * inv,
             mean_rb_bias: (sum_rb / samples as f64) as f32,
@@ -374,5 +381,50 @@ mod tests {
         let empty = ColorScopes::from_image(&RgbaImage::new(0, 0));
         assert_eq!(empty.samples, 0);
         assert_eq!(empty.luma_percentiles, [0.0; 5]);
+    }
+
+    #[test]
+    fn hue_aggregation_preserves_saturation_mass_across_frames() {
+        let sparse_red = RgbaImage::from_fn(32, 32, |x, y| {
+            if x == 0 && y == 0 {
+                Rgba([255, 0, 0, 255])
+            } else {
+                Rgba([128, 128, 128, 255])
+            }
+        });
+        let dense_cyan = RgbaImage::from_pixel(32, 32, Rgba([0, 200, 200, 255]));
+
+        let f1 = ColorScopes::from_image(&sparse_red);
+        let f2 = ColorScopes::from_image(&dense_cyan);
+        assert!((f1.hue_distribution[0] - 1.0).abs() < 1e-6);
+        assert!((f2.hue_distribution[6] - 1.0).abs() < 1e-6);
+
+        let avg = ColorScopes::average(&[f1.clone(), f2.clone()]).unwrap();
+        let expected_red = 1.0_f32 / 1025.0_f32;
+        let expected_cyan = 1024.0_f32 / 1025.0_f32;
+        assert!(
+            (avg.hue_distribution[0] - expected_red).abs() < 1e-5,
+            "expected red hue share {expected_red}, got {:?}",
+            avg.hue_distribution
+        );
+        assert!(
+            (avg.hue_distribution[6] - expected_cyan).abs() < 1e-5,
+            "expected cyan hue share {expected_cyan}, got {:?}",
+            avg.hue_distribution
+        );
+        for (bin, &val) in avg.hue_distribution.iter().enumerate() {
+            if bin != 0 && bin != 6 {
+                assert_eq!(val, 0.0);
+            }
+        }
+
+        // Re-aggregating an already-finished summary retains total saturation mass,
+        // and pure achromatic inputs contribute zero hue weight.
+        let gray = ColorScopes::from_image(&RgbaImage::from_pixel(32, 32, Rgba([96, 96, 96, 255])));
+        let chained = ColorScopes::average(&[avg, gray.clone()]).unwrap();
+        assert!((chained.hue_distribution[0] - expected_red).abs() < 1e-5);
+        assert!((chained.hue_distribution[6] - expected_cyan).abs() < 1e-5);
+        let all_gray = ColorScopes::average(&[gray.clone(), gray]).unwrap();
+        assert_eq!(all_gray.hue_distribution, [0.0; HUE_BINS]);
     }
 }
