@@ -351,7 +351,8 @@ headless rendering, and workflow evaluation prompts.
 ```bash
 stagecut ensure-cua --status --json            # Read-only check for a UI-driven demo
 stagecut render screenplay.json --json         # Writes screenplay.mp4 alongside the JSON
-stagecut render screenplay.json -o demo.webm    # VP9/Opus for an explicit PR workflow
+stagecut render screenplay.json -o demo.webm   # VP9/Opus for an explicit PR workflow
+stagecut render screenplay.json -o demo.gif    # Built-in animated GIF for loops and docs
 ```
 
 Omit the screenplay’s render settings to use the 1280×720 canvas at 30 fps. StageCut centers footage on the canvas while preserving its proportions. MP4 uses H.264 yuv420p, AAC for audio, and fast-start metadata for progressive playback. Set explicit render dimensions for a vertical export. Use a camera crop or zoom to preserve legibility of dense controls. Run `stagecut ensure-cua --yes` if the shared component needs installation through DCCMCP.
