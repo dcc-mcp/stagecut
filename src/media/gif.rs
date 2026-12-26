@@ -44,7 +44,7 @@ const MAX_QUANT_UNIQUE_COLORS: usize = 4_096;
 const LLOYD_ITERATIONS: usize = 5;
 
 /// Rate-distortion parameters in squared Oklab distance.
-const RD_LAMBDA_BYTES_PER_ERR: f64 = 20_000.0;
+const RD_LAMBDA_BYTES_PER_ERR: f64 = 40_000.0;
 const HOLD_RD_BUDGET_SQ: f32 = 0.00018;
 const HOLD_LOOKAHEAD_NOISE_SQ: f32 = 0.0006;
 const HOLD_LOOKAHEAD_MULT: f32 = 2.0;
@@ -525,7 +525,15 @@ fn sample_shot_colors(
 
     let mut entries: Vec<(u32, u64)> = counts.into_iter().collect();
     if entries.len() > MAX_QUANT_UNIQUE_COLORS {
-        entries.sort_by_key(|&(rgb, count)| (Reverse(count), rgb));
+        // Preserve frequency priority first, then scatter equal-frequency ties
+        // uniformly across RGB space instead of keeping only low-red values.
+        entries.sort_by_key(|&(rgb, count)| {
+            let mut h = rgb.wrapping_mul(0x9E37_79B1);
+            h ^= h >> 13;
+            h = h.wrapping_mul(0x85EB_CA6B);
+            h ^= h >> 16;
+            (Reverse(count), h, rgb)
+        });
         entries.truncate(MAX_QUANT_UNIQUE_COLORS);
     } else {
         entries.sort_by_key(|&(rgb, _)| rgb);
@@ -883,6 +891,9 @@ fn lzw_encode_to_sink<S: LzwByteSink>(
     }
 
     bw.write_code(prefix, code_size);
+    if usize::from(next_code) >= (1usize << code_size) && code_size < LZW_MAX_BITS {
+        code_size += 1;
+    }
     bw.write_code(eoi_code, code_size);
     bw.finish();
     clear_count
@@ -1253,13 +1264,18 @@ fn encode_lossy_frame(
 fn plan_palettes(
     clip: &FlattenedClip,
     srgb_lut: &[f32; 256],
-) -> (GifPalette, Vec<Range<usize>>, Vec<Option<GifPalette>>) {
+) -> (
+    GifPalette,
+    usize,
+    Vec<Range<usize>>,
+    Vec<Option<GifPalette>>,
+) {
     let total_frames = clip.frame_refs.len();
     let full_range = 0..total_frames;
 
     if let Some(exact_colors) = scan_exact_palette(clip, &full_range) {
         let gct = GifPalette::from_colors(exact_colors, srgb_lut, true);
-        return (gct, vec![full_range], vec![None]);
+        return (gct, 0, vec![full_range], vec![None]);
     }
 
     let shots = detect_shots(clip, srgb_lut);
@@ -1290,29 +1306,35 @@ fn plan_palettes(
         if si == primary_idx {
             continue;
         }
+        let unique_shot_frames = shot
+            .clone()
+            .filter(|&fi| fi == 0 || clip.frame_refs[fi] != clip.frame_refs[fi - 1])
+            .count();
+        if unique_shot_frames == 0 {
+            continue;
+        }
+
         let samples = sample_shot_colors(clip, shot, srgb_lut);
         let gct_err = palette_distortion_on_samples(&gct, &samples);
         let lct_err = palette_distortion_on_samples(&shot_palettes[si], &samples);
 
         // Estimate LZW bytes on the shot's representative first frame.
+        // `gct.exact` only guarantees exactness for `primary_idx`, so secondary
+        // shots evaluating the GCT must always use the lossy nearest-color path.
         let rep_rgb = clip.frame_rgb(shot.start);
-        let gct_sub = if gct.exact {
-            encode_exact_frame(rep_rgb, &mut temp_canvas, w, h, &gct, true)
-        } else {
-            encode_lossy_frame(
-                rep_rgb,
-                None,
-                &mut temp_canvas,
-                w,
-                h,
-                &mut gct,
-                srgb_lut,
-                true,
-                &mut full_buf,
-                &mut err_cur,
-                &mut err_next,
-            )
-        };
+        let gct_sub = encode_lossy_frame(
+            rep_rgb,
+            None,
+            &mut temp_canvas,
+            w,
+            h,
+            &mut gct,
+            srgb_lut,
+            true,
+            &mut full_buf,
+            &mut err_cur,
+            &mut err_next,
+        );
         let gct_lzw_bytes = lzw_encoded_len(&gct_sub.pixels, gct.min_code_size, &mut lzw_table);
 
         let lct_pal = &mut shot_palettes[si];
@@ -1336,7 +1358,8 @@ fn plan_palettes(
         let lct_lzw_bytes = lzw_encoded_len(&lct_sub.pixels, lct_pal.min_code_size, &mut lzw_table);
 
         let shot_len = shot.len() as f64;
-        let lct_table_bytes = (lct_pal.table_size * 3) as f64;
+        // GIF89a embeds an LCT on every non-hold frame that uses it.
+        let lct_table_bytes = (lct_pal.table_size * 3) as f64 * unique_shot_frames as f64;
         let err_weight = RD_LAMBDA_BYTES_PER_ERR * shot_len;
         let gct_cost = gct_lzw_bytes as f64 * shot_len.min(4.0) + gct_err * err_weight;
         let lct_cost =
@@ -1349,7 +1372,7 @@ fn plan_palettes(
     }
 
     gct.clear_cache();
-    (gct, shots, local_palettes)
+    (gct, primary_idx, shots, local_palettes)
 }
 
 fn write_gif_header(out: &mut impl Write, width: u16, height: u16, gct: &GifPalette) -> Result<()> {
@@ -1414,7 +1437,7 @@ fn encode_gif_frames(
 
     let srgb_lut = build_srgb_lut();
     let clip = FlattenedClip::from_rgba_frames(width, height, frames);
-    let (mut gct, shots, mut local_palettes) = plan_palettes(&clip, &srgb_lut);
+    let (mut gct, primary_idx, shots, mut local_palettes) = plan_palettes(&clip, &srgb_lut);
 
     let file = File::create(path)?;
     let mut writer = BufWriter::new(file);
@@ -1436,54 +1459,87 @@ fn encode_gif_frames(
             let same_as_prev =
                 !is_first && clip.frame_refs[frame_idx] == clip.frame_refs[frame_idx - 1];
             let delay = frame_delay_cs(frame_idx, fps);
-            let local_for_frame = if use_local {
-                local_palettes[shot_idx].as_mut()
-            } else {
-                None
-            };
-            let active_palette = local_for_frame.unwrap_or(&mut gct);
 
-            let sub = if same_as_prev {
-                EncodedSubFrame {
+            if same_as_prev {
+                // Pure 1×1 transparent hold frames always reuse the GCT so we
+                // never pay to re-embed a Local Color Table for a no-op frame.
+                let sub = EncodedSubFrame {
                     left: 0,
                     top: 0,
                     width: 1,
                     height: 1,
                     has_trans: true,
-                    pixels: vec![active_palette.trans_idx],
-                }
+                    pixels: vec![gct.trans_idx],
+                };
+                write_gif_frame(
+                    &mut writer,
+                    &sub,
+                    delay,
+                    &gct,
+                    false,
+                    &mut lzw_table,
+                    &mut lzw_buf,
+                )?;
+                continue;
+            }
+
+            let frame_rgb = clip.frame_rgb(frame_idx);
+            let next_rgb =
+                (frame_idx + 1 < clip.frame_refs.len()).then(|| clip.frame_rgb(frame_idx + 1));
+            let active_palette = if use_local {
+                local_palettes[shot_idx].as_mut().unwrap()
             } else {
-                let frame_rgb = clip.frame_rgb(frame_idx);
-                let next_rgb =
-                    (frame_idx + 1 < clip.frame_refs.len()).then(|| clip.frame_rgb(frame_idx + 1));
-                if active_palette.exact {
-                    encode_exact_frame(frame_rgb, &mut canvas_rgb, w, h, active_palette, is_first)
-                } else {
-                    encode_lossy_frame(
-                        frame_rgb,
-                        next_rgb,
-                        &mut canvas_rgb,
-                        w,
-                        h,
-                        active_palette,
-                        &srgb_lut,
-                        is_first,
-                        &mut full_indices_buf,
-                        &mut err_cur,
-                        &mut err_next,
-                    )
-                }
+                &mut gct
+            };
+            // `gct.exact` only guarantees exactness for `primary_idx` (which
+            // also covers the full-clip exact path where `shots.len() == 1`).
+            let use_exact = active_palette.exact && (use_local || shot_idx == primary_idx);
+            let mut sub = if use_exact {
+                encode_exact_frame(frame_rgb, &mut canvas_rgb, w, h, active_palette, is_first)
+            } else {
+                encode_lossy_frame(
+                    frame_rgb,
+                    next_rgb,
+                    &mut canvas_rgb,
+                    w,
+                    h,
+                    active_palette,
+                    &srgb_lut,
+                    is_first,
+                    &mut full_indices_buf,
+                    &mut err_cur,
+                    &mut err_next,
+                )
             };
 
-            write_gif_frame(
-                &mut writer,
-                &sub,
-                delay,
-                active_palette,
-                use_local,
-                &mut lzw_table,
-                &mut lzw_buf,
-            )?;
+            let is_pure_hold = use_local
+                && sub.has_trans
+                && sub.width == 1
+                && sub.height == 1
+                && sub.pixels.len() == 1
+                && sub.pixels[0] == active_palette.trans_idx;
+            if is_pure_hold {
+                sub.pixels[0] = gct.trans_idx;
+                write_gif_frame(
+                    &mut writer,
+                    &sub,
+                    delay,
+                    &gct,
+                    false,
+                    &mut lzw_table,
+                    &mut lzw_buf,
+                )?;
+            } else {
+                write_gif_frame(
+                    &mut writer,
+                    &sub,
+                    delay,
+                    active_palette,
+                    use_local,
+                    &mut lzw_table,
+                    &mut lzw_buf,
+                )?;
+            }
         }
     }
 
@@ -2357,5 +2413,290 @@ mod tests {
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].len(), 35);
         assert!(decoded[0].iter().all(|&p| p == [12, 34, 56]));
+    }
+
+    /// Strict GIF89a LZW decoder that enforces exact `code_size` increments and
+    /// fails immediately if `eoi_code` is truncated or read at the wrong width.
+    fn strict_lzw_decode(encoded: &[u8], expected_min_bits: u8) -> Vec<u8> {
+        let min_bits = encoded[0];
+        assert_eq!(min_bits, expected_min_bits.max(2));
+        let mut bitstream = Vec::new();
+        let mut pos = 1usize;
+        while pos < encoded.len() {
+            let block_len = encoded[pos] as usize;
+            pos += 1;
+            if block_len == 0 {
+                break;
+            }
+            bitstream.extend_from_slice(&encoded[pos..pos + block_len]);
+            pos += block_len;
+        }
+        assert_eq!(pos, encoded.len(), "trailing bytes after block terminator");
+
+        let total_bits = bitstream.len() * 8;
+        let mut bit_pos = 0usize;
+        let read_code = |pos: &mut usize, width: u8| -> u16 {
+            assert!(
+                *pos + width as usize <= total_bits,
+                "EOF reading {width}-bit code at bitpos {pos}, only {} bits left",
+                total_bits.saturating_sub(*pos)
+            );
+            let mut val = 0u16;
+            for b in 0..width as usize {
+                let idx = *pos + b;
+                let bit = (bitstream[idx / 8] >> (idx % 8)) & 1;
+                val |= u16::from(bit) << b;
+            }
+            *pos += width as usize;
+            val
+        };
+
+        let clear_code = 1u16 << min_bits;
+        let eoi_code = clear_code + 1;
+        let mut code_size = min_bits + 1;
+        let mut dict: Vec<Vec<u8>> = (0..clear_code).map(|i| vec![i as u8]).collect();
+        dict.push(Vec::new()); // clear
+        dict.push(Vec::new()); // eoi
+
+        let mut out = Vec::new();
+        let mut prev: Option<Vec<u8>> = None;
+        let mut saw_eoi = false;
+
+        while bit_pos + code_size as usize <= total_bits {
+            let code = read_code(&mut bit_pos, code_size);
+            if code == clear_code {
+                code_size = min_bits + 1;
+                dict.truncate(eoi_code as usize + 1);
+                prev = None;
+                continue;
+            }
+            if code == eoi_code {
+                saw_eoi = true;
+                break;
+            }
+
+            let entry = if (code as usize) < dict.len() {
+                dict[code as usize].clone()
+            } else if code as usize == dict.len() {
+                let p = prev.as_ref().expect("kwkwk without prev");
+                let mut e = p.clone();
+                e.push(p[0]);
+                e
+            } else {
+                panic!("invalid LZW code {code} (dict len {})", dict.len());
+            };
+            out.extend_from_slice(&entry);
+
+            if let Some(p) = prev.take() {
+                if dict.len() < LZW_MAX_TABLE {
+                    let mut new_entry = p;
+                    new_entry.push(entry[0]);
+                    dict.push(new_entry);
+                    if dict.len() >= (1usize << code_size) && code_size < LZW_MAX_BITS {
+                        code_size += 1;
+                    }
+                }
+            }
+            prev = Some(entry);
+        }
+
+        assert!(saw_eoi, "strict LZW stream missing EOI code");
+        // Verify remaining padding bits are zero.
+        assert!(
+            total_bits - bit_pos < 8,
+            "unexpected extra bytes remaining after EOI: {} bits",
+            total_bits - bit_pos
+        );
+        out
+    }
+
+    #[test]
+    fn lzw_increments_code_size_before_eoi_at_exact_power_of_two_boundary() {
+        let mut table = vec![(LZW_EMPTY_KEY, 0u16); LZW_HASH_SIZE];
+        let mut hits = 0usize;
+
+        for (min_bits, len) in [(2u8, 14usize), (4, 319), (5, 245), (7, 127)] {
+            let max_sym = 1usize << min_bits;
+            let input: Vec<u8> = (0..len).map(|i| (i % max_sym) as u8).collect();
+            let mut encoded = Vec::new();
+            lzw_encode_to_sink(&input, min_bits, &mut table, &mut encoded);
+            let decoded = strict_lzw_decode(&encoded, min_bits);
+            assert_eq!(decoded, input, "min_bits={min_bits} len={len}");
+            hits += 1;
+        }
+        assert_eq!(hits, 4);
+
+        // Sweep lengths for min_bits=2..=5 with distinct repeating runs that
+        // regularly land on `next_code == (1 << code_size)` on the final pixel.
+        for min_bits in 2u8..=5 {
+            let max_sym = 1usize << min_bits;
+            for len in 1..=260 {
+                let input: Vec<u8> = (0..len)
+                    .map(|i| ((i * 3 + i / max_sym) % max_sym) as u8)
+                    .collect();
+                let mut encoded = Vec::new();
+                lzw_encode_to_sink(&input, min_bits, &mut table, &mut encoded);
+                let decoded = strict_lzw_decode(&encoded, min_bits);
+                assert_eq!(decoded, input, "sweep min_bits={min_bits} len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn secondary_shot_with_exact_primary_gct_preserves_colors_and_canvas_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("exact_gct_secondary.gif");
+
+        // Primary shot (8 frames): exact 2-color palette (dark blue index 0, bright white index 1).
+        let dark_blue = Rgba([10, 20, 80, 255]);
+        let bright_white = Rgba([248, 250, 252, 255]);
+        let mut primary = RgbaImage::from_pixel(32, 32, dark_blue);
+        for y in 0..32u32 {
+            for x in 0..15u32 {
+                primary.put_pixel(x, y, bright_white);
+            }
+        }
+
+        // Secondary shot (2 frames): >255 bright near-white gradient colors
+        // absent from the primary exact map.
+        let make_bright_gradient = |shift: u8| {
+            let mut img = RgbaImage::new(32, 32);
+            for y in 0..32u32 {
+                for x in 0..32u32 {
+                    let r = 224 + ((x + u32::from(shift)) % 32) as u8;
+                    let g = 224 + ((y + u32::from(shift)) % 32) as u8;
+                    let b = 224 + ((x + y) % 32) as u8;
+                    img.put_pixel(x, y, Rgba([r, g, b, 255]));
+                }
+            }
+            img
+        };
+
+        let mut frames = Vec::new();
+        for _ in 0..8 {
+            frames.push(primary.clone());
+        }
+        let sec0 = make_bright_gradient(0);
+        let sec1 = make_bright_gradient(1);
+        frames.push(sec0.clone());
+        frames.push(sec1.clone());
+        // Return to exact primary frame to ensure `canvas_rgb` stayed synced.
+        frames.push(primary.clone());
+
+        // Also assert directly that `plan_palettes` assigns `gct.exact == true`
+        // for the primary shot and reuses that GCT for the near-white secondary shot.
+        let srgb_lut = build_srgb_lut();
+        let clip = FlattenedClip::from_rgba_frames(32, 32, frames.clone());
+        let (gct, primary_idx, shots, local) = plan_palettes(&clip, &srgb_lut);
+        assert!(gct.exact, "primary shot should produce an exact GCT");
+        assert_eq!(primary_idx, 0);
+        assert!(shots.len() >= 2, "expected distinct secondary shot");
+        assert!(
+            local[1].is_none(),
+            "near-white secondary shot should reuse the exact primary GCT"
+        );
+
+        encode_gif_frames(&out, 32, 32, 10, frames.clone()).unwrap();
+        let decoded = decode_gif_composited_rgb(&out);
+        assert_eq!(decoded.len(), 11);
+
+        // Secondary shot must remain bright white/light grey, never index-0 dark blue.
+        for fi in [8usize, 9usize] {
+            let dark_pixels = decoded[fi]
+                .iter()
+                .filter(|&&p| p[0] < 100 && p[1] < 100 && p[2] < 120)
+                .count();
+            assert_eq!(
+                dark_pixels, 0,
+                "secondary shot frame {fi} collapsed {dark_pixels} pixels to dark blue"
+            );
+        }
+
+        // Returning to primary shot must reproduce the exact primary frame.
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                let p = primary.get_pixel(x, y);
+                assert_eq!(
+                    decoded[10][(y * 32 + x) as usize],
+                    [p[0], p[1], p[2]],
+                    "canvas_rgb desynced at ({x},{y}) after secondary shot"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lct_shot_hold_frames_reuse_gct_instead_of_repeating_local_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("lct_holds.gif");
+
+        let make_gradient = |r_base: u8, g_base: u8, b_base: u8, shift: u8| {
+            let mut img = RgbaImage::new(32, 32);
+            for y in 0..32u32 {
+                for x in 0..32u32 {
+                    let r = r_base.saturating_add(((x * 6) as u8).wrapping_add(shift));
+                    let g = g_base.saturating_add((y * 4) as u8);
+                    let b = b_base.saturating_add(((x + y) * 3) as u8);
+                    img.put_pixel(x, y, Rgba([r, g, b, 255]));
+                }
+            }
+            img
+        };
+
+        // Primary shot (6 frames): cool blue gradients.
+        let mut frames = Vec::new();
+        for i in 0..6u8 {
+            frames.push(make_gradient(0, 20, 120, i * 4));
+        }
+        // Secondary shot (5 frames): 2 unique warm red frames with repeated holds.
+        let red0 = make_gradient(120, 20, 0, 0);
+        let red1 = make_gradient(120, 20, 0, 8);
+        frames.push(red0.clone());
+        frames.push(red0.clone());
+        frames.push(red0);
+        frames.push(red1.clone());
+        frames.push(red1);
+
+        encode_gif_frames(&out, 32, 32, 10, frames).unwrap();
+        let metas = decode_gif_meta(&out);
+        assert_eq!(metas.len(), 11);
+        assert!(
+            metas[6].has_local_palette,
+            "first unique warm frame uses LCT"
+        );
+        assert!(
+            !metas[7].has_local_palette && !metas[8].has_local_palette,
+            "hold frames must reuse GCT instead of re-embedding LCT"
+        );
+        assert_eq!((metas[7].width, metas[7].height), (1, 1));
+        assert!(
+            metas[9].has_local_palette,
+            "second unique warm frame uses LCT"
+        );
+        assert!(
+            !metas[10].has_local_palette,
+            "trailing hold frame must reuse GCT instead of re-embedding LCT"
+        );
+        assert_eq!((metas[10].width, metas[10].height), (1, 1));
+    }
+
+    #[test]
+    fn sample_shot_colors_preserves_coverage_for_equal_frequency_colors() {
+        let mut img = RgbaImage::new(256, 128);
+        for y in 0..128u32 {
+            for x in 0..256u32 {
+                img.put_pixel(x, y, Rgba([x as u8, (y * 2) as u8, 0, 255]));
+            }
+        }
+        let srgb_lut = build_srgb_lut();
+        let clip = FlattenedClip::from_rgba_frames(256, 128, vec![img]);
+        let samples = sample_shot_colors(&clip, &(0..1), &srgb_lut);
+        assert_eq!(samples.len(), MAX_QUANT_UNIQUE_COLORS);
+        let min_r = samples.iter().map(|s| s.rgb[0]).min().unwrap();
+        let max_r = samples.iter().map(|s| s.rgb[0]).max().unwrap();
+        assert!(
+            min_r < 16 && max_r > 240,
+            "equal-frequency truncation biased red range: [{min_r}, {max_r}]"
+        );
     }
 }
