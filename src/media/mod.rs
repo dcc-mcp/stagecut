@@ -1356,6 +1356,11 @@ pub fn render_screenplay_range(
     render_with_encoder(story, output_path, narration, range_ms, None)
 }
 
+fn render_video_format(path: &Path) -> Result<VideoFormat> {
+    VideoFormat::from_output(path)
+        .map_err(|_| anyhow::anyhow!("Output path must end in .mp4, .webm, or .gif."))
+}
+
 /// An explicit executable opts into an external FFmpeg NVENC sink.
 pub fn render_with_encoder(
     story: &CompiledStory,
@@ -1389,7 +1394,7 @@ pub fn render_with_encoder(
         return render_story_to_gif_range(story, output_path, start_frame, end_frame);
     }
 
-    let format = VideoFormat::from_output(output_path)?;
+    let format = render_video_format(output_path)?;
     if format == VideoFormat::Mp4 && nvenc_ffmpeg.is_none()
         && macroblocks_per_second(story.output_width, story.output_height, story.fps) > 2_073_600
     {
@@ -1853,6 +1858,28 @@ mod output_tests {
         assert!(publish_capture(video, &output, meta.clone(), &42).is_err());
         assert!(!meta.exists());
         assert_eq!(fs::read_to_string(&output).unwrap(), "keep video");
+    }
+
+    #[test]
+    fn output_format_errors_distinguish_render_from_capture() {
+        assert_eq!(
+            VideoFormat::from_output(Path::new("out.avi"))
+                .unwrap_err()
+                .to_string(),
+            "Output path must end in .mp4 or .webm."
+        );
+        assert_eq!(
+            VideoFormat::from_output(Path::new("out.gif"))
+                .unwrap_err()
+                .to_string(),
+            "Output path must end in .mp4 or .webm."
+        );
+        assert_eq!(
+            render_video_format(Path::new("out.avi"))
+                .unwrap_err()
+                .to_string(),
+            "Output path must end in .mp4, .webm, or .gif."
+        );
     }
 }
 

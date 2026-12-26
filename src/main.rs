@@ -257,7 +257,7 @@ enum Command {
 
     Render {
         screenplay: PathBuf,
-        /// Destination .mp4 for sharing or .webm for PR workflows
+        /// Destination .mp4 for sharing, .webm for PR workflows, or .gif for animated loops
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
         /// Timed speech, recorded dialogue and multilingual subtitle cues
@@ -849,6 +849,7 @@ struct DoctorReport {
     capture_environment: stagecut::record::CaptureEnvironment,
     ffmpeg_configuration: String,
     ffmpeg_license: String,
+    output_formats: Vec<&'static str>,
     scaling_backend: &'static str,
     self_contained: bool,
     system_fonts_required: bool,
@@ -986,16 +987,20 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
         },
         Command::Doctor => {
             let ff = Ffmpeg::get()?;
+            let video_formats = available_video_formats()?;
+            let mut output_formats = video_formats.clone();
+            output_formats.push("gif");
             let report = DoctorReport {
                 runtime: update::runtime_info(),
                 capture_environment: stagecut::record::detect_capture_environment(),
                 ffmpeg_configuration: ff.configuration(),
                 ffmpeg_license: ff.license(),
+                output_formats,
                 scaling_backend: "cpu",
                 self_contained: true,
                 system_fonts_required: false,
                 version: VERSION_STRING,
-                video_formats: available_video_formats()?,
+                video_formats,
                 update: cached_update.cloned(),
             };
             emit_json(&report, compact)?;
@@ -2341,5 +2346,29 @@ mod tests {
             "final_render_clip=final.mp4"
         ])
         .is_ok());
+    }
+
+    #[test]
+    fn output_help_reflects_supported_extensions() {
+        use clap::CommandFactory;
+
+        let mut cmd = Cli::command();
+        let render_help = cmd
+            .find_subcommand_mut("render")
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(render_help.contains(".mp4"), "{render_help}");
+        assert!(render_help.contains(".webm"), "{render_help}");
+        assert!(render_help.contains(".gif"), "{render_help}");
+
+        let encode_help = cmd
+            .find_subcommand_mut("encode-capture")
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(encode_help.contains(".mp4"), "{encode_help}");
+        assert!(encode_help.contains(".webm"), "{encode_help}");
+        assert!(!encode_help.contains(".gif"), "{encode_help}");
     }
 }
