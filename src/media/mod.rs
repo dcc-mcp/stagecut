@@ -245,6 +245,7 @@ pub struct VideoReader {
     fmt_ctx: *mut c_void,
     codec_ctx: *mut c_void,
     sws_ctx: *mut c_void,
+    rgba_frame: *mut c_void,
     dec_frame: *mut c_void,
     stream_index: c_int,
     stream_time_base: AVRational,
@@ -264,6 +265,9 @@ impl Drop for VideoReader {
             unsafe {
                 if !self.sws_ctx.is_null() {
                     (ff.sws_freeContext)(self.sws_ctx);
+                }
+                if !self.rgba_frame.is_null() {
+                    (ff.av_frame_free)(&mut self.rgba_frame);
                 }
                 if !self.dec_frame.is_null() {
                     (ff.av_frame_free)(&mut self.dec_frame);
@@ -368,6 +372,7 @@ impl VideoReader {
                 fmt_ctx,
                 codec_ctx,
                 sws_ctx: std::ptr::null_mut(),
+                rgba_frame: std::ptr::null_mut(),
                 dec_frame,
                 stream_index: v_idx,
                 stream_time_base: stream_time_base(st),
@@ -519,7 +524,6 @@ impl VideoReader {
             }
         }
 
-        let mut rgba = vec![0u8; (self.width as usize) * (self.height as usize) * 4];
         let src_ptrs: [*const u8; 4] = [
             frame_data(self.dec_frame, 0),
             frame_data(self.dec_frame, 1),
@@ -532,13 +536,39 @@ impl VideoReader {
             frame_linesize(self.dec_frame, 2),
             frame_linesize(self.dec_frame, 3),
         ];
+        if self.rgba_frame.is_null() {
+            let mut frame = (ff.av_frame_alloc)();
+            if frame.is_null() {
+                bail!("Allocate RGBA decode frame");
+            }
+            frame_set_dimensions(frame, self.width as c_int, self.height as c_int);
+            frame_set_format(frame, AV_PIX_FMT_RGBA);
+            // Align destination rows to 64 bytes so libswscale SIMD kernels (which can
+            // write up to the next 16-pixel / 64-byte boundary for non-aligned widths
+            // such as 570 or 360) always land inside allocated row padding.
+            let r = (ff.av_frame_get_buffer)(frame, 64);
+            if r < 0 {
+                (ff.av_frame_free)(&mut frame);
+                ff.check(r, "Allocate RGBA frame buffer")?;
+            }
+            self.rgba_frame = frame;
+        }
+
+        let dst_ptr = frame_data(self.rgba_frame, 0);
+        let dst_stride = frame_linesize(self.rgba_frame, 0);
+        let row_bytes = (self.width as usize)
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("RGBA row size overflow"))?;
+        if dst_ptr.is_null() || dst_stride <= 0 || (dst_stride as usize) < row_bytes {
+            bail!("Invalid RGBA decode frame buffer");
+        }
         let dst_ptrs: [*mut u8; 4] = [
-            rgba.as_mut_ptr(),
+            dst_ptr,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         ];
-        let dst_strides: [c_int; 4] = [(self.width * 4) as c_int, 0, 0, 0];
+        let dst_strides: [c_int; 4] = [dst_stride, 0, 0, 0];
 
         let r = (ff.sws_scale)(
             self.sws_ctx,
@@ -551,6 +581,24 @@ impl VideoReader {
         );
         if r <= 0 {
             bail!("Convert decoded frame to RGBA");
+        }
+
+        let height = self.height as usize;
+        let total_bytes = row_bytes
+            .checked_mul(height)
+            .ok_or_else(|| anyhow!("RGBA frame size overflow"))?;
+        let mut rgba = vec![0u8; total_bytes];
+        let dst_stride_usize = dst_stride as usize;
+        if dst_stride_usize == row_bytes {
+            std::ptr::copy_nonoverlapping(dst_ptr, rgba.as_mut_ptr(), total_bytes);
+        } else {
+            for y in 0..height {
+                std::ptr::copy_nonoverlapping(
+                    dst_ptr.add(y * dst_stride_usize),
+                    rgba.as_mut_ptr().add(y * row_bytes),
+                    row_bytes,
+                );
+            }
         }
 
         RgbaImage::from_raw(self.width, self.height, rgba)
@@ -2815,6 +2863,115 @@ mod crossfade_tests {
                 "f={f}: got {}, expected {expected}",
                 mixed[(f - 2) * 2]
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod non_aligned_dimension_tests {
+    use super::*;
+    use crate::screenplay::Screenplay;
+
+    #[test]
+    fn renders_and_decodes_non_aligned_and_control_h264_sources() {
+        if Ffmpeg::get().is_err() {
+            eprintln!("Skipping non-aligned H.264 test: FFmpeg 8.1 shared libraries unavailable");
+            return;
+        }
+
+        // Cover both non-16-aligned even dimensions (570x570, 360x640) and
+        // 16-aligned control dimensions (576x576, 640x360).
+        let cases = [(570u32, 570u32), (360, 640), (576, 576), (640, 360)];
+        let fps = 15u32;
+        let src_frames = 15usize;
+        let out_w = 1440u32;
+        let out_h = 810u32;
+
+        for (w, h) in cases {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let src = dir.path().join(format!("src_{w}x{h}.mp4"));
+            let mut enc = VideoEncoder::for_format(
+                &src,
+                w,
+                h,
+                fps,
+                EncodeProfile::Offline,
+                None,
+                VideoFormat::Mp4,
+            )
+            .unwrap_or_else(|e| panic!("create encoder for {w}x{h}: {e}"));
+
+            for i in 0..src_frames {
+                let shift = (i as u32) * 12;
+                let frame = RgbaImage::from_fn(w, h, |x, y| {
+                    let r = ((x + shift) % 256) as u8;
+                    let g = ((y + shift) % 256) as u8;
+                    let b = (((x ^ y) + shift) % 256) as u8;
+                    image::Rgba([r, g, b, 255])
+                });
+                enc.encode_rgba(&frame, i as i64)
+                    .unwrap_or_else(|e| panic!("encode {w}x{h} frame {i}: {e}"));
+            }
+            enc.finish()
+                .unwrap_or_else(|e| panic!("finish {w}x{h} source: {e}"));
+
+            let info = inspect_video(&src).unwrap_or_else(|e| panic!("inspect {w}x{h}: {e}"));
+            assert_eq!((info.width, info.height), (w, h));
+            assert_eq!(info.codec, "h264");
+            assert_eq!(info.pixel_format, "yuv420p");
+
+            // Decode every source frame directly to verify stride-aligned conversion.
+            let mut src_reader =
+                VideoReader::open(&src).unwrap_or_else(|e| panic!("open {w}x{h} reader: {e}"));
+            let mut decoded_src = 0usize;
+            while let Some((_ms, img)) = src_reader
+                .next_sequential()
+                .unwrap_or_else(|e| panic!("decode {w}x{h} frame {decoded_src}: {e}"))
+            {
+                assert_eq!(img.dimensions(), (w, h));
+                decoded_src += 1;
+            }
+            assert_eq!(decoded_src, src_frames, "{w}x{h} source frame count");
+
+            let sp_path = dir.path().join("screenplay.json");
+            let sp: Screenplay = serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "recording": { "path": src.file_name().unwrap().to_str().unwrap() },
+                "edit": {
+                    "clips": [{ "start_ms": 0, "end_ms": 400 }],
+                    "cover": { "at_ms": 0 }
+                },
+                "render": { "width": out_w, "height": out_h, "fps": fps, "fit": true }
+            }))
+            .expect("parse screenplay");
+            let story = CompiledStory::compile(&sp, &sp_path, &info)
+                .unwrap_or_else(|e| panic!("compile {w}x{h}: {e}"));
+
+            let out_mp4 = dir.path().join(format!("out_{w}x{h}.mp4"));
+            let report = render_screenplay(&story, &out_mp4)
+                .unwrap_or_else(|e| panic!("render {w}x{h}: {e}"));
+            assert_eq!(report.dimensions, [out_w, out_h]);
+            assert_eq!(report.codec, "h264");
+            assert_eq!(report.pixel_format, "yuv420p");
+            assert_eq!(report.frames, story.story_frames + 1);
+
+            let mut out_reader = VideoReader::open(&out_mp4)
+                .unwrap_or_else(|e| panic!("open rendered {w}x{h}: {e}"));
+            let mut decoded_out = 0usize;
+            while let Some((_ms, img)) = out_reader
+                .next_sequential()
+                .unwrap_or_else(|e| panic!("decode rendered {w}x{h} frame {decoded_out}: {e}"))
+            {
+                assert_eq!(img.dimensions(), (out_w, out_h));
+                decoded_out += 1;
+            }
+            assert_eq!(decoded_out, report.frames, "{w}x{h} rendered frame count");
+
+            let out_png = dir.path().join(format!("frame_{w}x{h}.png"));
+            render_single_frame(&story, 0, &out_png)
+                .unwrap_or_else(|e| panic!("render single frame {w}x{h}: {e}"));
+            let png = image::open(&out_png).expect("open rendered png");
+            assert_eq!((png.width(), png.height()), (out_w, out_h));
         }
     }
 }
