@@ -50,7 +50,7 @@ stagecut record --list --json
 ```
 
 - Read the StageCut build and release state from `doctor --json` under `runtime`. Report them separately from the DCC-CUA binding. Preserve `unknown`, `disabled` and `unverified` as reported. Check `capture.runtime` after recording.
-- Reuse the existing authorized DCC instance and scene — never launch a duplicate host.
+- Reuse a suitable authorized DCC instance and disposable scene. If none exists, locate the documented host/plugin build and launch route, verify the tested version, and start an authorized isolated instance only when resources and permissions allow; never launch a conflicting duplicate host or touch unrelated scenes. If the required software, launch script or environment remains missing, ask the user to identify it. Do not replace the real viewport recording with a slide, chart, prerecorded unrelated footage, or an animated file-only explanation. For editable results, capture the actual native edit and independent save/reopen/readback in the same workflow.
 - For an explicitly dispatched companion demonstration only, use `dcc-buddy ensure --capture-visible --json` if already available and authorized. Skip overlays for headless work.
 - Sanitize the DCC viewport: hide personal shelves, internal studio paths, and private bookmarks.
 

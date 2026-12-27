@@ -22,7 +22,7 @@ metadata:
 # Record a Demo
 
 Show one operation and its observable outcome on the requested revision. Use
-safe fixture data and hold on the outcome long enough for it to be read.
+safe fixture data and hold on the outcome long enough for it to be read. For software/PR demos, discover the documented build/start command, run the actual target, and capture the verified operation; text-only cards, fabricated terminal output, diagrams and charts are not live evidence. If the target executable/script/environment remains unavailable after discovery, ask for it and report capture pending. The knowledge-explainer route is separate and never substitutes for software evidence.
 
 - **Live UI capture.** Run `stagecut ensure-cua --status --json`. Bind the exact
   target using project-owned DCC-CUA. Before the first observation or input,
