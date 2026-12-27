@@ -8,7 +8,7 @@ Do not force one tool to do what another specializes in. Choose native StageCut 
 | --- | --- | --- | --- |
 | Live UI, IDE, DCC viewport, Browser walkthrough | **StageCut** (`record` / `cua` / `encode-capture`) | Optional `edit.graphics` overlay | Zero-latency native compositor, exact cursor & keycap telemetry |
 | CLI install, GitHub repo demo, README GIF | **StageCut** (`record-cli` + `Terminal` + `CodeCard`) | Optional `stagecut narrate` | Crisp VT100 rendering + pattern redaction + seamless looping GIF |
-| PR review video / Before-After comparison | **StageCut** (`DiffCard` + `Compare wipe_slider`) | — | Single-pass 720p MP4 / VP9 WebM + 3×3 `review-sheet` |
+| PR review video / Before-After comparison | **StageCut** (real capture + optional `Compare wipe_slider` / brief `DiffCard`) | — | Single-pass 720p MP4 / VP9 WebM + 3×3 `review-sheet` |
 | Travel / studio Vlog + Douyin / TikTok / Shorts | **StageCut** (`detect-beats` + `vlog-assemble`) | `media-use` (custom music / voice) | Beat-snapped cuts, `BlurFill`, `BoldPop`, 9:16 UI safe-zone linting |
 | Quick Tech / Science Explainer (architecture, TCP/HTTP, orbits) | **StageCut** (`Scene::Diagram` + `stagecut narrate`) | `media-use` (MusicGen / Lyria BGM, AI B-roll, Voice Turbo) | Pure Rust Audio-First auto-pacing, 5 diagram archetypes, `.srt` export |
 | Bespoke Hero Film / 3D WebGL / Kinetic Typography / Animated Maps / Complex Infographic | **HyperFrames** or **Remotion** | **StageCut** (BGM ducking, desktop/DCC footage insets, final stitch) | Full GSAP / Three.js / Lottie / React SVG freedom -> stitch MP4 clips via `edit.sources` |

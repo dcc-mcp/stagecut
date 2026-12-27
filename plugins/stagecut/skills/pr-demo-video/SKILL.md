@@ -39,6 +39,8 @@ setting. Use Ask each time if no value can be read.
   runtime and inputs are available.
 - **Never offer.** Skip unsolicited evidence work.
 
+**Preflight real execution before choosing a video.** Identify the candidate and baseline, locate the documented build/start command and a safe authorized fixture, then run the actual software or CLI and verify its version and outcome. If the needed executable, script, license/environment or launch command is missing after discovery, ask the user for that specific prerequisite. Do not publish a text-card, diff-only animation, chart, or scripted terminal recording as PR evidence; provide a concise written note or pending capture handoff instead. A real screenshot pair is appropriate for a static change, and an actual command capture is appropriate for a CLI-only change.
+
 Choose the evidence from the user-visible impact:
 
 - **Static change** (styling, spacing, layout, icon, single render frame) → capture matched Before / After PNGs with `stagecut screenshot` and highlight/caption with `stagecut annotate`.
@@ -56,9 +58,7 @@ For the full checklist, load the StageCut skill and read its Tool Demo Productio
 
 ## 3. Capture, compose, and visually verify
 
-Use supplied footage for headless rendering or supplied images for annotation.
-If the executor lacks both the input and an authorized desktop, give the
-revision, fixture, expected result, and required files for a capture handoff.
+Use supplied verified real footage for headless rendering or real before/after images for annotation. If the executor lacks the actual software, input or authorized desktop, give the revision, fixture, actual build/launch command if known, expected result and missing prerequisite for a capture handoff. Ask the user to clarify the missing prerequisite rather than inventing a recording.
 
 For live capture, bind the exact target through project-owned DCC-CUA. Before
 observing or acting, report `provider=dcc-cua runtime=<version> pid=<PID> hwnd=<HWND>`.

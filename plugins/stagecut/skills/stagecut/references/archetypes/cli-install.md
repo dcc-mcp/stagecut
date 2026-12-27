@@ -8,7 +8,7 @@ Use when the user asks to demonstrate installing a CLI, SDK, package, or tool in
    ```bash
    stagecut record-cli -o session.cast --cols 96 --rows 24 --title "Install & Verify" -- <cmd> [args...]
    ```
-   Or author a deterministic `TerminalInput::Script` scene with `Type` + `Output` + `Wait` steps when demonstrating interactive multi-command onboarding.
+   For multi-command onboarding, execute the documented commands in a safe test shell and record the actual interactive session, including resulting output, exit status and any generated artifact opened or independently inspected. If the shell/tool is missing, ask for the executable, script or environment after checking the project. A scripted `TerminalInput::Script` scene is an illustrative tutorial only when explicitly requested; never type or replay invented output as a runnable demo or PR proof.
 
 ## Composition Recipe
 1. **Opening (`TitleCard`, 1.8 s)**: Project name, tagline, and version badge.
