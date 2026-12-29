@@ -427,16 +427,18 @@ pub fn run_record_with_ready(
                     next_poll_at = (next_poll_at + capture_interval).max(now + capture_interval / 4);
                 }
                 let result = session.next_frame();
-                let at = rec_start.elapsed();
                 match result {
                     Ok(CapturedFrame::Pending) => continue,
                     Ok(CapturedFrame::SourceEnded) => {
                         cap_stop.store(true, Ordering::SeqCst);
                         let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
-                        st.ended_at = Some(at);
+                        // Read elapsed time under the lock so the stop loop cannot
+                        // observe a later duration cutoff before ended_at is published.
+                        st.ended_at = Some(rec_start.elapsed());
                         break;
                     }
                     Ok(CapturedFrame::Image(img)) => {
+                        let at = rec_start.elapsed();
                         if max_duration.is_some_and(|limit| at >= limit)
                             || cap_interrupted.get().is_some()
                             || cap_stop.load(Ordering::SeqCst)
@@ -456,14 +458,21 @@ pub fn run_record_with_ready(
                         cap_stop.store(true, Ordering::SeqCst);
                         #[cfg(windows)]
                         if let Some(hidden) = e.downcast_ref::<windows::HiddenWindow>() {
-                            cap_shared.lock().unwrap_or_else(|e| e.into_inner()).hidden_at = Some(at);
+                            // Stamp hidden_at under the same lock used by the stop loop
+                            // so cutoff publication and duration checks share one ordering.
+                            let hidden_at = {
+                                let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
+                                let now = rec_start.elapsed();
+                                st.hidden_at = Some(now);
+                                now
+                            };
                             // Close WGC and its callbacks before the bounded
                             // metadata-only check. Never resume this session.
                             drop(session);
-                            let result = hidden.confirm(rec_start + at);
+                            let result = hidden.confirm(rec_start + hidden_at);
                             let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
                             match result {
-                                Ok(wait) => st.ended_at = Some(at + wait),
+                                Ok(wait) => st.ended_at = Some(hidden_at + wait),
                                 Err(error) => st.error = Some(error.to_string()),
                             }
                             return;

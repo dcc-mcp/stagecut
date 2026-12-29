@@ -163,6 +163,9 @@ impl VideoFrames {
         fps: u32,
         mut encode: impl FnMut(&RgbaImage, i64) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        // PTS 0 is already encoded immediately to signal capture readiness, so
+        // takes shorter than one frame interval (count == 1) intentionally keep
+        // the verified initial frame without retroactively rewriting PTS 0.
         let count = stop.frames(fps);
         while self.next_tick() < count {
             let tick = self.next_tick();
@@ -383,6 +386,31 @@ mod tests {
         assert!(!queue.ready(ms(500), None, true));
         queue.error = Some("capture failed".into());
         assert!(!queue.ready(ms(500), None, false));
+    }
+
+    #[test]
+    fn one_frame_take_retains_initial_ready_frame() {
+        let mut queue = FrameQueue {
+            observed: 1,
+            hidden_at: Some(ms(500)),
+            ..Default::default()
+        };
+        queue.push(ms(200), 1, image(20));
+        let stop = Stop::first(ms(600), queue.cutoff(), None, None).unwrap();
+        assert_eq!(stop.frames(1), 1);
+
+        let mut video = VideoFrames::first(image(10), true);
+        let mut encoded = Vec::new();
+        video
+            .drain(&mut queue, stop, 1, |img, pts| {
+                encoded.push((pts, img.get_pixel(0, 0)[0]));
+                Ok(())
+            })
+            .unwrap();
+        assert!(encoded.is_empty());
+        assert_eq!(video.points, [0]);
+        assert_eq!(video.last, image(10));
+        assert_eq!((video.holds, video.changes), (0, 0));
     }
 
     #[test]
