@@ -248,6 +248,35 @@ See [framing, spotlights and masks](plugins/stagecut/skills/stagecut/references/
 
 `stagecut storyboard board.json --json` locates a box, arrow tip or keyword in each reference screenshot. Review the proposed targets, capture the actual steps and run `stagecut storyboard board.json --screenplay base.json -o tutorial.json` to add highlights, optional per-shot spotlights and camera moves. Windows OCR can also locate words directly in the recording. [Storyboard guide](plugins/stagecut/skills/stagecut/references/storyboards.md)
 
+## Record a short-lived window
+
+Use a fresh stderr log for each take, or read stderr as a live stream.
+
+~~~sh
+stagecut record --window WINDOW_ID --fps 30 --duration-ms 15000 -o dialog.mp4 --json 2>dialog.log
+~~~
+
+Wait for a complete JSON line containing `stagecut_ready`. Match its
+`recorder_pid` to the process you started and its `source_id` to the window ID
+before acting on the dialog. The earlier `stagecut_runtime` line only reports
+the build. If the process exits without readiness, check its exit code, error
+and final report before continuing. A window can close during encoder startup.
+The recording can still finish in that case, with no ready signal.
+
+The first verified frame starts the capture clock. `capture.timing` reports
+`first_frame_unix_ms` for correlation, `startup_ms` from recorder setup to that
+frame, and `encoder_init_ms` for codec setup. `first_encoded_ms`,
+`last_observed_ms`, `source_ended_ms` and `elapsed_ms` are offsets from the
+first frame. The video covers that elapsed time rounded up to a frame interval.
+Encoder shutdown and time before the first frame are excluded.
+
+`capture.frames` counts output frames. `encoded_source_frames` counts samples
+used, `duplicated_frames` counts holds and `dropped_frames` counts observations
+that did not reach the output. `effective_capture_fps` measures samples used per
+second. After the initial sample, `changed_frames` and `unchanged_frames`
+distinguish pixel changes from identical samples. A static WGC window can
+produce a full-length recording with zero changes.
+
 ## Follow a resizing window on Windows
 
 For a responsive tutorial, start with the widest layout and opt in to

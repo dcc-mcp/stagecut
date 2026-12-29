@@ -5,6 +5,7 @@ pub mod environment;
 #[cfg(any(windows, test))]
 mod fit;
 pub mod system_audio;
+mod timeline;
 
 pub use environment::{detect_capture_environment, CaptureEnvironment};
 
@@ -18,8 +19,8 @@ mod windows;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::ValueEnum;
@@ -32,6 +33,7 @@ use crate::media::{
     publish_capture, verify_timeline, EncodeProfile, VideoEncoder, VideoFormat, VideoTimeline,
 };
 use crate::screenplay::{Dimensions, DEFAULT_FPS, MAX_FPS};
+use timeline::{FrameQueue, Stop, VideoFrames};
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -164,6 +166,11 @@ pub trait PlatformCaptureSession {
     fn is_event_driven(&self) -> bool {
         false
     }
+    /// Backends that fit a window into a canvas can reject blank client
+    /// frames even when the surrounding padding would look like content.
+    fn has_content(&self) -> bool {
+        true
+    }
     fn next_frame(&mut self) -> Result<CapturedFrame>;
 }
 
@@ -225,22 +232,31 @@ pub fn run_screenshot(req: &ScreenshotRequest) -> Result<ScreenshotReport> {
 }
 
 pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
-    record_impl(req, false)
+    run_record_with_ready(req, false, |_| {})
 }
 
 /// Keep a Windows window centered in the initial video frame as its client
 /// area changes. The existing recording API keeps its strict geometry checks.
 pub fn run_resizable_window_record(req: &RecordRequest) -> Result<serde_json::Value> {
-    if !cfg!(windows) || req.window.is_none() || req.screen.is_some() || req.list {
-        bail!("--follow-window-resize requires a Windows --window target");
-    }
-    if req.show_pointer {
-        bail!("--show-pointer requires a fixed window coordinate space");
-    }
-    record_impl(req, true)
+    run_record_with_ready(req, true, |_| {})
 }
 
-fn record_impl(req: &RecordRequest, follow_window_resize: bool) -> Result<serde_json::Value> {
+/// Notify a controller once the first verified frame has reached the encoder.
+/// A listing, failed startup or already-ended take never signals readiness.
+pub fn run_record_with_ready(
+    req: &RecordRequest,
+    follow_window_resize: bool,
+    on_ready: impl FnOnce(serde_json::Value),
+) -> Result<serde_json::Value> {
+    let setup_start = Instant::now();
+    if follow_window_resize
+        && (!cfg!(windows) || req.window.is_none() || req.screen.is_some() || req.list)
+    {
+        bail!("--follow-window-resize requires a Windows --window target");
+    }
+    if follow_window_resize && req.show_pointer {
+        bail!("--show-pointer requires a fixed window coordinate space");
+    }
     if req.show_keys && (!cfg!(windows) || req.window.is_none()) {
         bail!("--show-keys requires a Windows --window target");
     }
@@ -293,11 +309,11 @@ fn record_impl(req: &RecordRequest, follow_window_resize: bool) -> Result<serde_
     let tmp_video_path = tmp_video.path().to_path_buf();
 
     // Install Ctrl-C handler for clean stop.
-    let interrupted = Arc::new(AtomicBool::new(false));
+    let interrupted = Arc::new(OnceLock::new());
     {
         let flag = Arc::clone(&interrupted);
         let _ = ctrlc::set_handler(move || {
-            flag.store(true, Ordering::SeqCst);
+            let _ = flag.set(Instant::now());
         });
     }
 
@@ -318,24 +334,11 @@ fn record_impl(req: &RecordRequest, follow_window_resize: bool) -> Result<serde_
     // 3. Event-driven backends (such as WGC on static windows) never starve
     //    the encoder into emitting sparse 1-5 fps VFR files; the encoder
     //    emits a steady CFR stream holding the latest observed frame.
-    struct SharedCaptureState {
-        latest: Option<RgbaImage>,
-        seq: usize,
-        observed_frames: usize,
-        source_ended: bool,
-        error: Option<String>,
-    }
-
-    let shared = Arc::new(Mutex::new(SharedCaptureState {
-        latest: None,
-        seq: 0,
-        observed_frames: 0,
-        source_ended: false,
-        error: None,
-    }));
+    let max_duration = req.duration_ms.map(Duration::from_millis);
+    let windows_window = cfg!(windows) && source.kind == SourceKind::Window;
+    let shared = Arc::new(Mutex::new(FrameQueue::default()));
     let stop_capture = Arc::new(AtomicBool::new(false));
-    let (init_tx, init_rx) =
-        std::sync::mpsc::sync_channel::<Result<(RgbaImage, &'static str)>>(1);
+    let (init_tx, init_rx) = std::sync::mpsc::sync_channel(1);
 
     let cap_source = source.clone();
     let cap_interrupted = Arc::clone(&interrupted);
@@ -360,8 +363,8 @@ fn record_impl(req: &RecordRequest, follow_window_resize: bool) -> Result<serde_
             };
             let capture_mode = session.capture_mode();
             let wait_start = Instant::now();
-            let first_img = loop {
-                if cap_interrupted.load(Ordering::SeqCst) || cap_stop.load(Ordering::SeqCst) {
+            let (first_img, orig_dims, rec_start, first_wall) = loop {
+                if cap_interrupted.get().is_some() || cap_stop.load(Ordering::SeqCst) {
                     let _ = init_tx.send(Err(anyhow!("Capture ended before its first frame")));
                     return;
                 }
@@ -370,7 +373,22 @@ fn record_impl(req: &RecordRequest, follow_window_resize: bool) -> Result<serde_
                     return;
                 }
                 match session.next_frame() {
-                    Ok(CapturedFrame::Image(img)) => break img,
+                    Ok(CapturedFrame::Image(img)) => {
+                        let at = Instant::now();
+                        let wall = SystemTime::now();
+                        let dims = img.dimensions();
+                        let Ok((w, h)) = even_dimensions(dims.0, dims.1) else {
+                            let _ = init_tx.send(Err(anyhow!(
+                                "Captured frame dimensions are too small ({}x{})", dims.0, dims.1
+                            )));
+                            return;
+                        };
+                        let img = crop_to_even(img, w, h);
+                        if windows_window && (!session.has_content() || is_uniform_frame(&img)) {
+                            continue;
+                        }
+                        break (img, dims, at, wall);
+                    }
                     Ok(CapturedFrame::Pending) => continue,
                     Ok(CapturedFrame::SourceEnded) => {
                         let _ = init_tx.send(Err(anyhow!("Capture ended before its first frame")));
@@ -383,28 +401,23 @@ fn record_impl(req: &RecordRequest, follow_window_resize: bool) -> Result<serde_
                 }
             };
 
-            let orig_dims = first_img.dimensions();
-            let Ok((enc_w, enc_h)) = even_dimensions(orig_dims.0, orig_dims.1) else {
-                let _ = init_tx.send(Err(anyhow!(
-                    "Captured frame dimensions are too small ({}x{})",
-                    orig_dims.0,
-                    orig_dims.1
-                )));
-                return;
-            };
+            let (enc_w, enc_h) = first_img.dimensions();
             {
                 let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
-                st.observed_frames = 1;
+                st.observed = 1;
             }
-            if init_tx.send(Ok((first_img, capture_mode))).is_err() {
+            if init_tx.send(Ok((first_img, capture_mode, rec_start, first_wall))).is_err() {
                 return;
             }
 
             let event_driven = session.is_event_driven();
             let capture_interval = Duration::from_secs_f64(1.0 / fps as f64);
-            let mut next_poll_at = Instant::now() + capture_interval;
+            let mut next_poll_at = rec_start + capture_interval;
 
-            while !cap_stop.load(Ordering::SeqCst) && !cap_interrupted.load(Ordering::SeqCst) {
+            while !cap_stop.load(Ordering::SeqCst) && cap_interrupted.get().is_none() {
+                if max_duration.is_some_and(|limit| rec_start.elapsed() >= limit) {
+                    break;
+                }
                 if !event_driven {
                     let now = Instant::now();
                     if let Some(delay) = next_poll_at.checked_duration_since(now) {
@@ -413,14 +426,22 @@ fn record_impl(req: &RecordRequest, follow_window_resize: bool) -> Result<serde_
                     }
                     next_poll_at = (next_poll_at + capture_interval).max(now + capture_interval / 4);
                 }
-                match session.next_frame() {
+                let result = session.next_frame();
+                let at = rec_start.elapsed();
+                match result {
                     Ok(CapturedFrame::Pending) => continue,
                     Ok(CapturedFrame::SourceEnded) => {
                         let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
-                        st.source_ended = true;
+                        st.ended_at = Some(at);
                         break;
                     }
                     Ok(CapturedFrame::Image(img)) => {
+                        if max_duration.is_some_and(|limit| at >= limit)
+                            || cap_interrupted.get().is_some()
+                            || cap_stop.load(Ordering::SeqCst)
+                        {
+                            break;
+                        }
                         if img.dimensions() != orig_dims {
                             let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
                             st.error = Some("Source resized during capture".to_string());
@@ -428,9 +449,7 @@ fn record_impl(req: &RecordRequest, follow_window_resize: bool) -> Result<serde_
                         }
                         let even = crop_to_even(img, enc_w, enc_h);
                         let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
-                        st.latest = Some(even);
-                        st.seq += 1;
-                        st.observed_frames += 1;
+                        st.push(at, fps, even);
                     }
                     Err(e) => {
                         let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -466,27 +485,16 @@ fn record_impl(req: &RecordRequest, follow_window_resize: bool) -> Result<serde_
         handle: Some(capture_thread),
     };
 
-    let (first_img, capture_mode) = match init_rx.recv() {
+    let (first_img, capture_mode, rec_start, first_wall) = match init_rx.recv() {
         Ok(res) => res?,
         Err(_) => bail!("Capture worker exited before delivering its first frame"),
     };
+    let (enc_w, enc_h) = first_img.dimensions();
+    let startup = rec_start.duration_since(setup_start);
+    let first_frame_unix_ms = first_wall.duration_since(UNIX_EPOCH).ok().map(|d| d.as_millis());
+    let interrupted_at = || interrupted.get().map(|at| at.saturating_duration_since(rec_start));
 
-    // Ensure even dimensions for YUV420P encoding (crop at most 1px edge if odd).
-    let (enc_w, enc_h) = even_dimensions(first_img.width(), first_img.height())?;
-
-    let mut encoder = VideoEncoder::for_format(
-        &tmp_video_path,
-        enc_w,
-        enc_h,
-        fps,
-        EncodeProfile::Realtime,
-        None,
-        format,
-    )?;
-
-    let max_duration = req.duration_ms.map(Duration::from_millis);
-    let mut last_frame = crop_to_even(first_img, enc_w, enc_h);
-    let rec_start = Instant::now();
+    // Sample input against the same clock, including time spent opening codecs.
     #[cfg(windows)]
     let keys = req
         .show_keys
@@ -501,110 +509,67 @@ fn record_impl(req: &RecordRequest, follow_window_resize: bool) -> Result<serde_
         })
         .flatten();
 
-    let mut points = vec![0i64];
-    encoder.encode_rgba(&last_frame, 0)?;
-    // The capture worker can overwrite an unconsumed frame. Check what
-    // actually reached the encoder as well as the unpadded WGC client.
-    let windows_window = cfg!(windows) && source.kind == SourceKind::Window;
-    let mut content_encoded = !windows_window || !is_uniform_frame(&last_frame);
+    let encoder_start = Instant::now();
+    let mut encoder = VideoEncoder::for_format(
+        &tmp_video_path,
+        enc_w,
+        enc_h,
+        fps,
+        EncodeProfile::Realtime,
+        None,
+        format,
+    )?;
+    let encoder_init = encoder_start.elapsed();
+    encoder.encode_rgba(&first_img, 0)?;
+    let first_encoded = rec_start.elapsed();
+    let mut video = VideoFrames::first(first_img, windows_window);
+    let ready = {
+        let st = shared.lock().unwrap_or_else(|e| e.into_inner());
+        video.content_encoded && st.ready(rec_start.elapsed(), max_duration, interrupted.get().is_some())
+    };
+    if ready {
+        on_ready(serde_json::json!({
+            "recorder_pid": std::process::id(),
+            "source_id": source.id,
+            "source_kind": source.kind,
+            "capture_mode": capture_mode,
+            "first_frame_unix_ms": first_frame_unix_ms,
+            "startup_ms": ms(startup),
+            "encoder_init_ms": ms(encoder_init),
+            "first_encoded_ms": ms(first_encoded),
+        }));
+    }
 
-    let mut next_frame_idx: i64 = 1;
-    let mut last_seq: usize = 0;
-    let mut duplicated_frames: usize = 0;
-    let mut fatal_capture_error: Option<String> = None;
-
-    let stop_reason = loop {
-        if interrupted.load(Ordering::SeqCst) {
-            break "interrupted";
+    let stop = loop {
+        let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = st.error.take() {
+            bail!("{err}");
         }
-        let elapsed = rec_start.elapsed();
-        if max_duration.is_some_and(|limit| elapsed >= limit) {
-            break "duration";
+        let worker_done = worker_guard.handle.as_ref().is_some_and(|h| h.is_finished());
+        let now = rec_start.elapsed();
+        if let Some(stop) = Stop::first(now, st.ended_at, max_duration, interrupted_at()) {
+            break stop;
         }
-
-        let target_time = Duration::from_secs_f64(next_frame_idx as f64 / fps as f64);
-        let wake = target_time.min(max_duration.unwrap_or(Duration::MAX));
-        if let Some(delay) = wake.checked_sub(elapsed) {
-            if !delay.is_zero() {
-                std::thread::sleep(delay.min(Duration::from_millis(8)));
-                continue;
-            }
+        if worker_done {
+            bail!("Capture worker stopped unexpectedly");
         }
-
-        let now_elapsed = rec_start.elapsed();
-        if max_duration.is_some_and(|limit| now_elapsed >= limit) {
-            break "duration";
+        let tick = video.next_tick();
+        let wake = timeline::wake_at(tick, fps).min(max_duration.unwrap_or(Duration::MAX));
+        if now < wake {
+            drop(st);
+            std::thread::sleep((wake - now).min(Duration::from_millis(8)));
+            continue;
         }
-
-        let (fresh_frame, source_ended, cap_err) = {
-            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-            // A failed worker must not turn an open-ended take into an
-            // endless stream of duplicate frames.
-            if !st.source_ended && st.error.is_none()
-                && worker_guard.handle.as_ref().is_some_and(|h| h.is_finished())
-                && !interrupted.load(Ordering::SeqCst)
-            {
-                bail!("Capture worker stopped unexpectedly");
-            }
-            let err = st.error.take();
-            let frame = if st.seq > last_seq {
-                last_seq = st.seq;
-                st.latest.take()
-            } else {
-                None
-            };
-            (frame, st.source_ended, err)
-        };
-
-        if let Some(err) = cap_err {
-            fatal_capture_error = Some(err);
-            break "error";
-        }
-
-        if fresh_frame.is_none() && source_ended {
-            break "source_ended";
-        }
-
-        // Advance CFR frame indices up to the current wall-clock tick. Fill any
-        // missed intermediate ticks with the previous frame first so a newly
-        // arrived image is never placed before its capture timestamp, and check
-        // interruption/duration between frames.
-        let target_tick = capture_tick(now_elapsed, fps).max(next_frame_idx);
-        let mut tick = next_frame_idx;
-        let mut interrupted_during_catchup = false;
-        while tick < target_tick {
-            if interrupted.load(Ordering::SeqCst) {
-                interrupted_during_catchup = true;
-                break;
-            }
-            encoder.encode_rgba(&last_frame, tick)?;
-            points.push(tick);
-            duplicated_frames += 1;
-            tick += 1;
-        }
-        if interrupted_during_catchup {
-            next_frame_idx = tick;
-            break "interrupted";
-        }
-        if let Some(img) = fresh_frame {
-            last_frame = img;
-        } else {
-            duplicated_frames += 1;
-        }
-        encoder.encode_rgba(&last_frame, target_tick)?;
-        content_encoded = content_encoded || !is_uniform_frame(&last_frame);
-        points.push(target_tick);
-        next_frame_idx = target_tick + 1;
+        let fresh = st.take(tick, None);
+        drop(st);
+        video.write(fresh, |image, pts| encoder.encode_rgba(image, pts))?;
     };
 
     // Freeze the event cutoff and CFR endpoint before backend teardown.
-    // Joining a pending capture can otherwise add a frozen tail and late clicks.
-    let elapsed = rec_start.elapsed().min(max_duration.unwrap_or(Duration::MAX));
+    let elapsed = stop.at;
     stop_capture.store(true, Ordering::SeqCst);
     #[cfg(windows)]
     let events = {
-        // Stop sampling before joining the capture backend. A late release
-        // could otherwise upgrade an earlier click to a double click.
         let mut combined = pointer
             .map(|p| p.finish(elapsed))
             .transpose()?
@@ -621,30 +586,26 @@ fn record_impl(req: &RecordRequest, follow_window_resize: bool) -> Result<serde_
     let events = Vec::new();
     worker_guard.stop_and_join()?;
 
-    if fatal_capture_error.is_none() {
-        fatal_capture_error = shared.lock().unwrap_or_else(|e| e.into_inner()).error.take();
-    }
-    if let Some(err) = fatal_capture_error {
+    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(err) = st.error.take() {
         bail!("{err}");
     }
-
-    let (observed_frames, window_destroyed) = {
-        let st = shared.lock().unwrap_or_else(|e| e.into_inner());
-        // A Windows window session emits SourceEnded only on confirmed
-        // destruction. Also report it when the duration limit raced the worker.
-        (st.observed_frames.max(1), windows_window && st.source_ended)
-    };
-    let end_warning = window_end_warning(window_destroyed, content_encoded)?;
-
-    // Fill any remaining ticks up to the exact wall-clock stop time so the
-    // verified duration matches elapsed wall-clock time at constant fps.
-    let end_tick = capture_tick(elapsed.saturating_sub(Duration::from_nanos(1)), fps);
-    while next_frame_idx <= end_tick {
-        encoder.encode_rgba(&last_frame, next_frame_idx)?;
-        points.push(next_frame_idx);
-        duplicated_frames += 1;
-        next_frame_idx += 1;
-    }
+    // The source may have ended while the encoder was opening. Drain only
+    // the real capture interval. Pending WGC polls and encoder time are not
+    // new observations, and a late frame must not fill earlier empty slots.
+    video.drain(&mut st, stop, fps, |image, pts| encoder.encode_rgba(image, pts))?;
+    let observed_frames = st.observed;
+    let last_observed = st.last_at;
+    let source_ended = st.ended_at;
+    drop(st);
+    let end_warning = window_end_warning(
+        windows_window && stop.reason == "source_ended",
+        video.content_encoded,
+    )?;
+    let duplicated_frames = video.holds;
+    let encoded_source_frames = video.points.len() - duplicated_frames;
+    let changed_frames = video.changes;
+    let points = video.points;
     encoder.finish()?;
     let verified = verify_timeline(
         &tmp_video_path,
@@ -657,7 +618,7 @@ fn record_impl(req: &RecordRequest, follow_window_resize: bool) -> Result<serde_
     )?;
 
     let effective_capture_fps = if verified.duration_ms > 0.0 {
-        ((observed_frames as f64) / (verified.duration_ms / 1000.0) * 10.0).round() / 10.0
+        ((encoded_source_frames as f64) / (verified.duration_ms / 1000.0) * 10.0).round() / 10.0
     } else {
         0.0
     };
@@ -699,17 +660,36 @@ fn record_impl(req: &RecordRequest, follow_window_resize: bool) -> Result<serde_
             duration_ms: verified.duration_ms,
             audio_streams: verified.audio_streams,
             observed_frames,
-            stop_reason: stop_reason.to_owned(),
+            stop_reason: stop.reason.to_owned(),
             warnings,
         },
     };
 
     let mut report = serde_json::to_value(report)?;
+    report["capture"]["timing"] = serde_json::json!({
+        "origin": "first_verified_frame",
+        "first_frame_unix_ms": first_frame_unix_ms,
+        "startup_ms": ms(startup),
+        "encoder_init_ms": ms(encoder_init),
+        "first_encoded_ms": ms(first_encoded),
+        "last_observed_ms": ms(last_observed),
+        "source_ended_ms": source_ended.map(ms),
+        "elapsed_ms": ms(elapsed),
+        "ready": ready,
+    });
+    report["capture"]["encoded_source_frames"] = encoded_source_frames.into();
+    report["capture"]["dropped_frames"] = observed_frames.saturating_sub(encoded_source_frames).into();
+    report["capture"]["changed_frames"] = changed_frames.into();
+    report["capture"]["unchanged_frames"] = (encoded_source_frames - 1 - changed_frames).into();
     if follow_window_resize {
         report["capture"]["window_resize"] = "fit".into();
     }
     publish_capture(tmp_video, output, meta_path, &report)?;
     Ok(report)
+}
+
+fn ms(duration: Duration) -> f64 {
+    duration.as_micros() as f64 / 1000.0
 }
 
 fn window_end_warning(destroyed: bool, content_encoded: bool) -> Result<Option<String>> {
@@ -843,6 +823,7 @@ fn even_dimensions(w: u32, h: u32) -> Result<(u32, u32)> {
     Ok((ew, eh))
 }
 
+#[cfg(test)]
 fn capture_tick(elapsed: Duration, fps: u32) -> i64 {
     (elapsed.as_nanos() * u128::from(fps) / 1_000_000_000) as i64
 }

@@ -43,7 +43,9 @@ use stagecut::qa::{
     lint_screenplay, render_review_sheet, render_review_sheet_from_video,
     render_review_strip_from_story, render_review_strip_from_video,
 };
-use stagecut::record::{run_record, run_screenshot, CursorMode, RecordRequest, ScreenshotRequest};
+use stagecut::record::{
+    run_record_with_ready, run_screenshot, CursorMode, RecordRequest, ScreenshotRequest,
+};
 use stagecut::screenplay::{
     load_screenplay, screenplay_schema, CaptionPosition, CaptionTheme, ColorPreset, DesktopPreset,
     RenderPreset, DEFAULT_FPS,
@@ -1047,11 +1049,13 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
                 duration_ms,
                 cursor,
             };
-            let result = if follow_window_resize {
-                stagecut::record::run_resizable_window_record(&req)?
-            } else {
-                run_record(&req)?
-            };
+            let result = run_record_with_ready(&req, follow_window_resize, |ready| {
+                if compact {
+                    eprintln!("{}", serde_json::json!({ "stagecut_ready": ready }));
+                } else {
+                    eprintln!("StageCut ready: first frame accepted by the encoder.");
+                }
+            })?;
             emit_json(&result, compact)?;
         }
         Command::Screenshot {
@@ -1980,6 +1984,27 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_window_example_selects_exact_window_and_json_notifications() {
+        let cli = Cli::try_parse_from([
+            "stagecut", "record", "--window", "12345", "--fps", "30",
+            "--duration-ms", "15000", "-o", "dialog.mp4", "--json",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        assert!(matches!(
+            cli.command,
+            Command::Record {
+                window: Some(ref id),
+                screen: None,
+                list: false,
+                fps: Some(30),
+                duration_ms: Some(15000),
+                ..
+            } if id == "12345"
+        ));
+    }
 
     #[test]
     fn rebase_screenplay_paths_rewrites_relative_assets_for_new_directory() {

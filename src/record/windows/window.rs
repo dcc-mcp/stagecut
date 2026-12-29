@@ -525,6 +525,10 @@ impl PlatformCaptureSession for WgcCapture {
         true
     }
 
+    fn has_content(&self) -> bool {
+        matches!(self.target, WgcTarget::Monitor) || self.window_frames.has_content
+    }
+
     fn next_frame(&mut self) -> Result<CapturedFrame> {
         match self.target {
             WgcTarget::Window { owner } => {
