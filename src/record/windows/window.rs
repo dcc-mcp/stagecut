@@ -9,6 +9,7 @@
 //! - Drains queued WGC frames to always read the latest compositor surface
 //!   without falling behind or failing on duplicate `FrameArrived` signals.
 
+use super::closing::{HiddenWindow, State as CloseState};
 use super::{
     current_source_rect, CapturedFrame, CursorMode, PlatformCaptureSession, Source, WindowOwner,
 };
@@ -48,6 +49,13 @@ fn invalid_window_handle(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<windows::core::Error>()
         .is_some_and(|e| e.code() == HRESULT::from_win32(ERROR_INVALID_WINDOW_HANDLE.0))
+}
+
+// A transport or readback failure cannot start the hidden-window grace
+// period. Only an already-destroyed target can explain a lost handle here.
+fn already_destroyed(owner: WindowOwner) -> bool {
+    WindowOwner::lookup(owner.handle).is_none()
+        && !unsafe { IsWindow(Some(HWND(owner.handle as *mut _))).as_bool() }
 }
 
 // A failed client query also occurs for a hidden or minimized window. Only
@@ -323,12 +331,13 @@ impl WgcCapture {
     fn window_region(&self, owner: WindowOwner) -> Result<Option<ClientRect>> {
         let region = current_source_rect(&self.source)?;
         let closed = self.closed.load(Ordering::SeqCst);
-        let mut current = WindowOwner::lookup(owner.handle);
-        if (closed || region.is_none()) && current == Some(owner) {
-            // A dialog can hide just before DestroyWindow completes. Allow
-            // one frame-poll interval for teardown, without reading pixels.
-            std::thread::sleep(Duration::from_millis(12));
-            current = WindowOwner::lookup(owner.handle);
+        let current = WindowOwner::lookup(owner.handle);
+        if region.is_none() && current == Some(owner) && self.window_frames.has_content {
+            let window = HiddenWindow(owner);
+            return match window.probe()? {
+                CloseState::Hidden => Err(window.into()),
+                CloseState::Destroyed => Ok(None),
+            };
         }
         checked_region(
             owner,
@@ -547,7 +556,7 @@ impl PlatformCaptureSession for WgcCapture {
                         Err(RecvTimeoutError::Timeout) => return Ok(CapturedFrame::Pending),
                         Err(RecvTimeoutError::Disconnected) => {
                             ensure!(
-                                self.window_region(owner)?.is_none(),
+                                already_destroyed(owner),
                                 "Window capture channel disconnected"
                             );
                             return self.window_frames.destroyed();
@@ -574,7 +583,7 @@ impl PlatformCaptureSession for WgcCapture {
                     }
                 }
                 let img = match self.read_window_frame(frame, region) {
-                    Err(e) if invalid_window_handle(&e) && self.window_region(owner)?.is_none() => {
+                    Err(e) if invalid_window_handle(&e) && already_destroyed(owner) => {
                         return self.window_frames.destroyed();
                     }
                     result => result?,

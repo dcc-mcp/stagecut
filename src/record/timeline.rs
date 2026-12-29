@@ -53,14 +53,31 @@ pub(super) struct FrameQueue {
     pending: VecDeque<(i64, Duration, RgbaImage)>,
     pub observed: usize,
     pub last_at: Duration,
+    pub hidden_at: Option<Duration>,
     pub ended_at: Option<Duration>,
     pub error: Option<String>,
 }
 
 impl FrameQueue {
+    // Stop the video and input timeline at first hide. The worker must still
+    // prove destruction before the recorder is allowed to publish the take.
+    pub fn cutoff(&self) -> Option<Duration> {
+        self.hidden_at.or(self.ended_at)
+    }
+
+    pub fn confirmed_hide_wait(&self) -> anyhow::Result<Option<Duration>> {
+        let Some(hidden) = self.hidden_at else {
+            return Ok(None);
+        };
+        self.ended_at
+            .and_then(|end| end.checked_sub(hidden))
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("Hidden capture window destruction was not verified"))
+    }
+
     pub fn ready(&self, now: Duration, limit: Option<Duration>, interrupted: bool) -> bool {
         self.error.is_none()
-            && self.ended_at.is_none()
+            && self.cutoff().is_none()
             && !interrupted
             && limit.is_none_or(|max| now < max)
     }
@@ -293,6 +310,30 @@ mod tests {
         assert_eq!(video.points, [0]);
         assert_eq!(video.last, image(10));
         assert_eq!((video.holds, video.changes), (0, 0));
+    }
+
+    #[test]
+    fn hidden_window_freezes_seven_seconds_and_requires_later_proof() {
+        let mut queue = FrameQueue::default();
+        queue.push(ms(6998), 30, image(20));
+        queue.hidden_at = Some(ms(7000));
+        assert!(!queue.ready(ms(7010), None, false));
+        assert!(queue.confirmed_hide_wait().is_err());
+        // A duration limit during WebView cleanup cannot authorize publication.
+        let limit = Some(ms(7300));
+        let stop = Stop::first(ms(7500), queue.cutoff(), limit, None).unwrap();
+        assert_eq!((stop.at, stop.reason), (ms(7000), "source_ended"));
+        queue.ended_at = Some(ms(7750));
+        assert_eq!(queue.confirmed_hide_wait().unwrap(), Some(ms(750)));
+        assert_eq!(
+            Stop::first(ms(9000), queue.cutoff(), limit, None),
+            Some(stop)
+        );
+        let mut video = VideoFrames::first(image(10), true);
+        video.drain(&mut queue, stop, 30, |_, _| Ok(())).unwrap();
+        assert_eq!(video.points.len(), 210);
+        assert_eq!(video.last, image(20));
+        assert_eq!((video.holds, video.changes), (208, 1));
     }
 
     #[test]

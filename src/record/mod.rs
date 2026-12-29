@@ -431,6 +431,7 @@ pub fn run_record_with_ready(
                 match result {
                     Ok(CapturedFrame::Pending) => continue,
                     Ok(CapturedFrame::SourceEnded) => {
+                        cap_stop.store(true, Ordering::SeqCst);
                         let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
                         st.ended_at = Some(at);
                         break;
@@ -452,6 +453,21 @@ pub fn run_record_with_ready(
                         st.push(at, fps, even);
                     }
                     Err(e) => {
+                        cap_stop.store(true, Ordering::SeqCst);
+                        #[cfg(windows)]
+                        if let Some(hidden) = e.downcast_ref::<windows::HiddenWindow>() {
+                            cap_shared.lock().unwrap_or_else(|e| e.into_inner()).hidden_at = Some(at);
+                            // Close WGC and its callbacks before the bounded
+                            // metadata-only check. Never resume this session.
+                            drop(session);
+                            let result = hidden.confirm(rec_start + at);
+                            let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
+                            match result {
+                                Ok(wait) => st.ended_at = Some(at + wait),
+                                Err(error) => st.error = Some(error.to_string()),
+                            }
+                            return;
+                        }
                         let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
                         st.error = Some(e.to_string());
                         break;
@@ -498,14 +514,21 @@ pub fn run_record_with_ready(
     #[cfg(windows)]
     let keys = req
         .show_keys
-        .then(|| window_owner.map(|owner| windows::KeySampler::start(owner, rec_start)))
+        .then(|| {
+            window_owner.map(|owner| {
+                windows::KeySampler::start(owner, rec_start, Arc::clone(&stop_capture))
+            })
+        })
         .flatten();
     #[cfg(windows)]
     let pointer = req
         .show_pointer
         .then(|| {
-            window_owner
-                .map(|owner| windows::PointerSampler::start(owner, rec_start, enc_w, enc_h, req.show_keys))
+            window_owner.map(|owner| {
+                windows::PointerSampler::start(
+                    owner, rec_start, enc_w, enc_h, req.show_keys, Arc::clone(&stop_capture),
+                )
+            })
         })
         .flatten();
 
@@ -525,7 +548,9 @@ pub fn run_record_with_ready(
     let mut video = VideoFrames::first(first_img, windows_window);
     let ready = {
         let st = shared.lock().unwrap_or_else(|e| e.into_inner());
-        video.content_encoded && st.ready(rec_start.elapsed(), max_duration, interrupted.get().is_some())
+        video.content_encoded
+            && !stop_capture.load(Ordering::SeqCst)
+            && st.ready(rec_start.elapsed(), max_duration, interrupted.get().is_some())
     };
     if ready {
         on_ready(serde_json::json!({
@@ -547,7 +572,7 @@ pub fn run_record_with_ready(
         }
         let worker_done = worker_guard.handle.as_ref().is_some_and(|h| h.is_finished());
         let now = rec_start.elapsed();
-        if let Some(stop) = Stop::first(now, st.ended_at, max_duration, interrupted_at()) {
+        if let Some(stop) = Stop::first(now, st.cutoff(), max_duration, interrupted_at()) {
             break stop;
         }
         if worker_done {
@@ -590,6 +615,8 @@ pub fn run_record_with_ready(
     if let Some(err) = st.error.take() {
         bail!("{err}");
     }
+    let hide_wait = st.confirmed_hide_wait()?;
+    let hidden_at = st.hidden_at;
     // The source may have ended while the encoder was opening. Drain only
     // the real capture interval. Pending WGC polls and encoder time are not
     // new observations, and a late frame must not fill earlier empty slots.
@@ -630,6 +657,12 @@ pub fn run_record_with_ready(
         verified.duration_ms,
     );
     warnings.extend(end_warning);
+    if let Some(wait) = hide_wait {
+        warnings.push(format!(
+            "Window destruction confirmed {:.1} ms after hiding. The metadata-only wait is excluded from the video.",
+            ms(wait)
+        ));
+    }
 
     let rel_name = output
         .file_name()
@@ -673,6 +706,8 @@ pub fn run_record_with_ready(
         "encoder_init_ms": ms(encoder_init),
         "first_encoded_ms": ms(first_encoded),
         "last_observed_ms": ms(last_observed),
+        "window_hidden_ms": hidden_at.map(ms),
+        "destruction_wait_ms": hide_wait.map(ms),
         "source_ended_ms": source_ended.map(ms),
         "elapsed_ms": ms(elapsed),
         "ready": ready,

@@ -270,6 +270,14 @@ frame, and `encoder_init_ms` for codec setup. `first_encoded_ms`,
 first frame. The video covers that elapsed time rounded up to a frame interval.
 Encoder shutdown and time before the first frame are excluded.
 
+On Windows, some apps hide the window before destroying it. StageCut stops
+capture and input sampling at first hide. It checks only that HWND's ownership
+and visibility for up to two seconds. It finalizes the existing frames only
+after verifying destruction. A hidden tray window, minimization, reappearance,
+changed owner or uncertain identity fails the take. The report gives
+`capture.timing.window_hidden_ms` and `destruction_wait_ms` for this path.
+The wait is excluded from playback and input events.
+
 `capture.frames` counts output frames. `encoded_source_frames` counts samples
 used, `duplicated_frames` counts holds and `dropped_frames` counts observations
 that did not reach the output. `effective_capture_fps` measures samples used per
