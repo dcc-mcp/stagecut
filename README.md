@@ -248,6 +248,23 @@ See [framing, spotlights and masks](plugins/stagecut/skills/stagecut/references/
 
 `stagecut storyboard board.json --json` locates a box, arrow tip or keyword in each reference screenshot. Review the proposed targets, capture the actual steps and run `stagecut storyboard board.json --screenplay base.json -o tutorial.json` to add highlights, optional per-shot spotlights and camera moves. Windows OCR can also locate words directly in the recording. [Storyboard guide](plugins/stagecut/skills/stagecut/references/storyboards.md)
 
+## Follow a resizing window on Windows
+
+For a responsive tutorial, start with the widest layout and opt in to
+`--follow-window-resize`. The video keeps its initial dimensions. StageCut
+centers the same window on opaque padding when it shrinks and fits larger
+clients without stretching. The recorder keeps the original Windows Graphics
+Capture item and never fills the margins from the desktop.
+
+~~~sh
+stagecut record --window WINDOW_ID --follow-window-resize --duration-ms 15000 -o responsive.mp4 --json
+~~~
+
+The sidecar reports `capture.window_resize = "fit"`. Resize transitions can
+hold the last valid frame briefly while the client and compositor catch up.
+The default still rejects size changes. Pointer event coordinates require a
+fixed client size, so this option cannot be combined with `--show-pointer`.
+
 ## Record and replay mouse gestures
 
 On a Windows window recording, `--show-pointer` records left, middle, right,

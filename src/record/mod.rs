@@ -2,6 +2,8 @@
 //! screenshot capture (`stagecut screenshot`).
 
 pub mod environment;
+#[cfg(any(windows, test))]
+mod fit;
 pub mod system_audio;
 
 pub use environment::{detect_capture_environment, CaptureEnvironment};
@@ -223,6 +225,22 @@ pub fn run_screenshot(req: &ScreenshotRequest) -> Result<ScreenshotReport> {
 }
 
 pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
+    record_impl(req, false)
+}
+
+/// Keep a Windows window centered in the initial video frame as its client
+/// area changes. The existing recording API keeps its strict geometry checks.
+pub fn run_resizable_window_record(req: &RecordRequest) -> Result<serde_json::Value> {
+    if !cfg!(windows) || req.window.is_none() || req.screen.is_some() || req.list {
+        bail!("--follow-window-resize requires a Windows --window target");
+    }
+    if req.show_pointer {
+        bail!("--show-pointer requires a fixed window coordinate space");
+    }
+    record_impl(req, true)
+}
+
+fn record_impl(req: &RecordRequest, follow_window_resize: bool) -> Result<serde_json::Value> {
     if req.show_keys && (!cfg!(windows) || req.window.is_none()) {
         bail!("--show-keys requires a Windows --window target");
     }
@@ -327,14 +345,19 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
     let capture_thread = std::thread::Builder::new()
         .name("stagecut-capture".to_string())
         .spawn(move || {
-            let mut session =
-                match start_capture_session(&cap_source, cursor, fps, cap_system_audio) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = init_tx.send(Err(e));
-                        return;
-                    }
-                };
+            let mut session = match start_capture_session(
+                &cap_source,
+                cursor,
+                fps,
+                cap_system_audio,
+                follow_window_resize,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = init_tx.send(Err(e));
+                    return;
+                }
+            };
             let capture_mode = session.capture_mode();
             let wait_start = Instant::now();
             let first_img = loop {
@@ -673,7 +696,10 @@ pub fn run_record(req: &RecordRequest) -> Result<serde_json::Value> {
         },
     };
 
-    let report = serde_json::to_value(report)?;
+    let mut report = serde_json::to_value(report)?;
+    if follow_window_resize {
+        report["capture"]["window_resize"] = "fit".into();
+    }
     publish_capture(tmp_video, output, meta_path, &report)?;
     Ok(report)
 }
@@ -739,11 +765,14 @@ fn start_capture_session(
     cursor: CursorMode,
     fps: u32,
     system_audio: bool,
+    follow_window_resize: bool,
 ) -> Result<Box<dyn PlatformCaptureSession>> {
+    #[cfg(not(windows))]
+    let _ = follow_window_resize;
     #[cfg(windows)]
     {
         let _ = (fps, system_audio);
-        windows::start_session(source.clone(), cursor)
+        windows::start_session(source.clone(), cursor, follow_window_resize)
     }
     #[cfg(target_os = "linux")]
     {

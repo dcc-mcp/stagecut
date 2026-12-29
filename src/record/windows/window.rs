@@ -17,7 +17,7 @@ use image::RgbaImage;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::{factory, Interface};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
@@ -44,6 +44,10 @@ enum WgcTarget {
 
 pub(super) struct WgcCapture {
     source: Source,
+    canvas: Option<(u32, u32)>,
+    resizing_since: Option<Instant>,
+    device: ID3D11Device,
+    winrt: IDirect3DDevice,
     target: WgcTarget,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
@@ -91,7 +95,7 @@ fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext, bool)> {
 }
 
 impl WgcCapture {
-    pub fn open_window(source: Source, cursor: CursorMode) -> Result<Self> {
+    pub fn open_window(source: Source, cursor: CursorMode, follow_resize: bool) -> Result<Self> {
         let owner = WindowOwner::bind(&source)?;
         let hwnd = HWND(source.id.parse::<usize>()? as *mut _);
         ensure!(
@@ -100,13 +104,16 @@ impl WgcCapture {
         );
         let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()?;
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }?;
-        Self::open_item(
+        let canvas = follow_resize.then_some((source.width, source.height));
+        let mut capture = Self::open_item(
             source,
             WgcTarget::Window { owner },
             item,
             cursor,
             true,
-        )
+        )?;
+        capture.canvas = canvas;
+        Ok(capture)
     }
 
     pub fn open_monitor(source: Source, hmonitor: HMONITOR, cursor: CursorMode) -> Result<Self> {
@@ -149,23 +156,7 @@ impl WgcCapture {
         } else {
             (size.Width as u32, size.Height as u32)
         };
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: staging_w,
-            Height: staging_h,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_STAGING,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            ..Default::default()
-        };
-        let mut staging = None;
-        unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging))? };
-        let staging = staging.context("Create CPU readback texture")?;
+        let staging = staging_texture(&device, staging_w, staging_h)?;
 
         let (tx, ready) = sync_channel(2);
         let token = pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
@@ -181,6 +172,10 @@ impl WgcCapture {
 
         let capture = Self {
             source,
+            canvas: None,
+            resizing_since: None,
+            device,
+            winrt,
             target,
             pool,
             session,
@@ -210,14 +205,35 @@ impl WgcCapture {
         latest
     }
 
+    // The client and compositor can report the new bounds on different ticks.
+    // Recreate only the pool and staging buffer, never rebind a numeric HWND.
+    // No old-size frame or uninitialized texture margin may reach the encoder.
+    fn resize_pool(&mut self, size: SizeInt32, width: u32, height: u32) -> Result<()> {
+        ensure!(size.Width > 0 && size.Height > 0, "Window has no capture area");
+        self.resizing_since.get_or_insert_with(Instant::now);
+        let staging = staging_texture(&self.device, width, height)?;
+        self.pool.Recreate(
+            &self.winrt,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            size,
+        )?;
+        self.size = size;
+        self.staging = staging;
+        self.source.width = width;
+        self.source.height = height;
+        Ok(())
+    }
+
     fn read_window_frame(
         &self,
         frame: Direct3D11CaptureFrame,
         region: (i32, i32, u32, u32),
-    ) -> Result<RgbaImage> {
-        let res = (|| -> Result<RgbaImage> {
+    ) -> Result<Option<RgbaImage>> {
+        let res = (|| -> Result<Option<RgbaImage>> {
             ensure!(
-                frame.ContentSize()? == self.size && self.item.Size()? == self.size,
+                frame.ContentSize()? == self.size
+                    && (self.canvas.is_some() || self.item.Size()? == self.size),
                 "Window resized during capture"
             );
             let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
@@ -243,12 +259,15 @@ impl WgcCapture {
                     std::mem::size_of::<RECT>() as u32,
                 )?;
             }
-            let bounds = [visible, outer]
-                .into_iter()
-                .find(|r| {
-                    r.right - r.left == self.size.Width && r.bottom - r.top == self.size.Height
-                })
-                .context("Window capture dimensions do not match the native window")?;
+            let bounds = [visible, outer].into_iter().find(|r| {
+                r.right - r.left == self.size.Width && r.bottom - r.top == self.size.Height
+            });
+            // A Win32 resize may precede the corresponding DWM frame.
+            // Discard the mismatched frame, never crop it with the new bounds.
+            if self.canvas.is_some() && bounds.is_none() {
+                return Ok(None);
+            }
+            let bounds = bounds.context("Window capture dimensions do not match the native window")?;
             let (x, y, w, h) = region;
             ensure!(
                 w == self.source.width
@@ -269,7 +288,7 @@ impl WgcCapture {
                 front: 0,
                 back: 1,
             };
-            self.copy_and_map(&texture, Some(&area), w, h)
+            self.copy_and_map(&texture, Some(&area), w, h).map(Some)
         })();
         let _ = frame.Close();
         res
@@ -352,6 +371,26 @@ impl WgcCapture {
     }
 }
 
+fn staging_texture(device: &ID3D11Device, width: u32, height: u32) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        ..Default::default()
+    };
+    let mut staging = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging))? };
+    staging.context("Create CPU readback texture")
+}
+
 impl PlatformCaptureSession for WgcCapture {
     fn capture_mode(&self) -> &'static str {
         if self.software_renderer {
@@ -375,6 +414,16 @@ impl PlatformCaptureSession for WgcCapture {
                     return Ok(CapturedFrame::SourceEnded);
                 };
                 ensure!(owner.current(), "Capture window identity changed");
+                let client_changed = (region.2, region.3) != (self.source.width, self.source.height);
+                if self.canvas.is_some() && client_changed {
+                    self.resizing_since.get_or_insert_with(Instant::now);
+                }
+                if let Some(start) = self.resizing_since {
+                    ensure!(
+                        start.elapsed() < Duration::from_secs(3),
+                        "Window resize did not settle"
+                    );
+                }
                 // Check if a frame is already queued before waiting.
                 let frame = match self.drain_latest_frame() {
                     Some(f) => f,
@@ -389,13 +438,34 @@ impl PlatformCaptureSession for WgcCapture {
                         },
                     },
                 };
+                if self.canvas.is_some() {
+                    let size = frame.ContentSize()?;
+                    if size != self.size || client_changed {
+                        frame.Close()?;
+                        drop(frame);
+                        ensure!(owner.current(), "Capture window identity changed");
+                        self.resize_pool(size, region.2, region.3)?;
+                        return Ok(CapturedFrame::Pending);
+                    }
+                }
                 let img = self.read_window_frame(frame, region)?;
                 ensure!(owner.current(), "Capture window identity changed");
+                let after = current_source_rect(&self.source)?;
+                if let Some(canvas) = self.canvas {
+                    let Some(img) = img.filter(|_| after == Some(region)) else {
+                        self.resizing_since.get_or_insert_with(Instant::now);
+                        return Ok(CapturedFrame::Pending);
+                    };
+                    self.resizing_since = None;
+                    return Ok(CapturedFrame::Image(super::super::fit::fit_window(
+                        img, canvas,
+                    )));
+                }
                 ensure!(
-                    current_source_rect(&self.source)? == Some(region),
+                    after == Some(region),
                     "Window moved during capture"
                 );
-                Ok(CapturedFrame::Image(img))
+                Ok(CapturedFrame::Image(img.context("Missing window frame")?))
             }
             WgcTarget::Monitor => {
                 let frame = match self.drain_latest_frame() {
