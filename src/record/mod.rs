@@ -503,6 +503,10 @@ fn record_impl(req: &RecordRequest, follow_window_resize: bool) -> Result<serde_
 
     let mut points = vec![0i64];
     encoder.encode_rgba(&last_frame, 0)?;
+    // The capture worker can overwrite an unconsumed frame. Check what
+    // actually reached the encoder as well as the unpadded WGC client.
+    let windows_window = cfg!(windows) && source.kind == SourceKind::Window;
+    let mut content_encoded = !windows_window || !is_uniform_frame(&last_frame);
 
     let mut next_frame_idx: i64 = 1;
     let mut last_seq: usize = 0;
@@ -588,6 +592,7 @@ fn record_impl(req: &RecordRequest, follow_window_resize: bool) -> Result<serde_
             duplicated_frames += 1;
         }
         encoder.encode_rgba(&last_frame, target_tick)?;
+        content_encoded = content_encoded || !is_uniform_frame(&last_frame);
         points.push(target_tick);
         next_frame_idx = target_tick + 1;
     };
@@ -623,11 +628,13 @@ fn record_impl(req: &RecordRequest, follow_window_resize: bool) -> Result<serde_
         bail!("{err}");
     }
 
-    let observed_frames = shared
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .observed_frames
-        .max(1);
+    let (observed_frames, window_destroyed) = {
+        let st = shared.lock().unwrap_or_else(|e| e.into_inner());
+        // A Windows window session emits SourceEnded only on confirmed
+        // destruction. Also report it when the duration limit raced the worker.
+        (st.observed_frames.max(1), windows_window && st.source_ended)
+    };
+    let end_warning = window_end_warning(window_destroyed, content_encoded)?;
 
     // Fill any remaining ticks up to the exact wall-clock stop time so the
     // verified duration matches elapsed wall-clock time at constant fps.
@@ -654,13 +661,14 @@ fn record_impl(req: &RecordRequest, follow_window_resize: bool) -> Result<serde_
     } else {
         0.0
     };
-    let warnings = environment::capture_degradation_warnings(
+    let mut warnings = environment::capture_degradation_warnings(
         &env_report,
         capture_mode,
         fps,
         effective_capture_fps,
         verified.duration_ms,
     );
+    warnings.extend(end_warning);
 
     let rel_name = output
         .file_name()
@@ -702,6 +710,19 @@ fn record_impl(req: &RecordRequest, follow_window_resize: bool) -> Result<serde_
     }
     publish_capture(tmp_video, output, meta_path, &report)?;
     Ok(report)
+}
+
+fn window_end_warning(destroyed: bool, content_encoded: bool) -> Result<Option<String>> {
+    if !destroyed {
+        return Ok(None);
+    }
+    if !content_encoded {
+        bail!("Window destroyed before a non-blank frame reached the encoder");
+    }
+    Ok(Some(
+        "The selected window was destroyed. Recording stopped at the last verified window frame."
+            .into(),
+    ))
 }
 
 fn resolve_target(screen: &Option<String>, window: &Option<String>) -> Result<CaptureTarget> {
@@ -837,6 +858,13 @@ fn crop_to_even(img: RgbaImage, ew: u32, eh: u32) -> RgbaImage {
 mod timing_tests {
     use super::*;
     use crate::media::available_video_formats;
+
+    #[test]
+    fn window_destruction_requires_encoded_content_and_reports_early_stop() {
+        assert!(window_end_warning(true, false).is_err());
+        assert!(window_end_warning(true, true).unwrap().unwrap().contains("destroyed"));
+        assert_eq!(window_end_warning(false, false).unwrap(), None);
+    }
 
     #[test]
     fn uniform_frame_detector_distinguishes_blank_and_ui_frames() {

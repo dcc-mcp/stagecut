@@ -18,14 +18,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::core::{factory, Interface};
+use windows::core::{factory, Interface, HRESULT};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat};
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::Foundation::{ERROR_INVALID_WINDOW_HANDLE, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
@@ -35,7 +35,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
 
 enum WgcTarget {
     Window { owner: WindowOwner },
@@ -43,6 +43,31 @@ enum WgcTarget {
 }
 
 type ClientRect = (i32, i32, u32, u32);
+
+fn invalid_window_handle(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<windows::core::Error>()
+        .is_some_and(|e| e.code() == HRESULT::from_win32(ERROR_INVALID_WINDOW_HANDLE.0))
+}
+
+// A failed client query also occurs for a hidden or minimized window. Only
+// report EOF if both the owner and the native handle have disappeared.
+fn checked_region(
+    bound: WindowOwner,
+    current: Option<WindowOwner>,
+    region: Option<ClientRect>,
+    closed: bool,
+    is_window: impl FnOnce() -> bool,
+) -> Result<Option<ClientRect>> {
+    if current.is_none() && !is_window() {
+        return Ok(None);
+    }
+    ensure!(current == Some(bound), "Capture window identity changed");
+    ensure!(!closed, "Capture item closed while the window still exists");
+    region
+        .context("Capture window is hidden, minimized or unavailable")
+        .map(Some)
+}
 
 // Time out only when geometry stops advancing while the surfaces disagree.
 #[derive(Default)]
@@ -89,10 +114,53 @@ fn client_area(
     }))
 }
 
+#[derive(Default)]
+struct WindowFrames {
+    resize_wait: ResizeWait,
+    has_content: bool,
+}
+
+impl WindowFrames {
+    fn destroyed(&self) -> Result<CapturedFrame> {
+        ensure!(
+            self.has_content,
+            "Window destroyed before its first complete, non-blank frame"
+        );
+        Ok(CapturedFrame::SourceEnded)
+    }
+
+    fn finish_readback(
+        &mut self,
+        region: ClientRect,
+        after: Option<ClientRect>,
+        img: Option<RgbaImage>,
+        canvas: Option<(u32, u32)>,
+    ) -> Result<CapturedFrame> {
+        // A dialog may close during readback. Discard the in-flight image
+        // before it can count as evidence, even in resize-following mode.
+        let Some(after) = after else {
+            return self.destroyed();
+        };
+        if canvas.is_some() && (img.is_none() || after != region) {
+            self.resize_wait.observe(region, Instant::now())?;
+            return Ok(CapturedFrame::Pending);
+        }
+        ensure!(after == region, "Window moved during capture");
+        let img = img.context("Missing window frame")?;
+        self.resize_wait = ResizeWait::default();
+        // Check the client before padding, and only until content is seen.
+        self.has_content = self.has_content || !super::super::is_uniform_frame(&img);
+        Ok(CapturedFrame::Image(match canvas {
+            Some(canvas) => super::super::fit::fit_window(img, canvas),
+            None => img,
+        }))
+    }
+}
+
 pub(super) struct WgcCapture {
     source: Source,
     canvas: Option<(u32, u32)>,
-    resize_wait: ResizeWait,
+    window_frames: WindowFrames,
     device: ID3D11Device,
     winrt: IDirect3DDevice,
     target: WgcTarget,
@@ -220,7 +288,7 @@ impl WgcCapture {
         let capture = Self {
             source,
             canvas: None,
-            resize_wait: ResizeWait::default(),
+            window_frames: WindowFrames::default(),
             device,
             winrt,
             target,
@@ -250,6 +318,25 @@ impl WgcCapture {
             }
         }
         latest
+    }
+
+    fn window_region(&self, owner: WindowOwner) -> Result<Option<ClientRect>> {
+        let region = current_source_rect(&self.source)?;
+        let closed = self.closed.load(Ordering::SeqCst);
+        let mut current = WindowOwner::lookup(owner.handle);
+        if (closed || region.is_none()) && current == Some(owner) {
+            // A dialog can hide just before DestroyWindow completes. Allow
+            // one frame-poll interval for teardown, without reading pixels.
+            std::thread::sleep(Duration::from_millis(12));
+            current = WindowOwner::lookup(owner.handle);
+        }
+        checked_region(
+            owner,
+            current,
+            region,
+            closed,
+            || unsafe { IsWindow(Some(HWND(owner.handle as *mut _))).as_bool() },
+        )
     }
 
     // The client and compositor can report the new bounds on different ticks.
@@ -439,18 +526,15 @@ impl PlatformCaptureSession for WgcCapture {
     }
 
     fn next_frame(&mut self) -> Result<CapturedFrame> {
-        if self.closed.load(Ordering::SeqCst) {
-            return Ok(CapturedFrame::SourceEnded);
-        }
         match self.target {
             WgcTarget::Window { owner } => {
-                let Some(region) = current_source_rect(&self.source)? else {
-                    return Ok(CapturedFrame::SourceEnded);
+                let Some(region) = self.window_region(owner)? else {
+                    return self.window_frames.destroyed();
                 };
-                ensure!(owner.current(), "Capture window identity changed");
                 let client_changed = (region.2, region.3) != (self.source.width, self.source.height);
-                if self.canvas.is_some() && (client_changed || self.resize_wait.0.is_some()) {
-                    self.resize_wait.observe(region, Instant::now())?;
+                let wait = &mut self.window_frames.resize_wait;
+                if self.canvas.is_some() && (client_changed || wait.0.is_some()) {
+                    wait.observe(region, Instant::now())?;
                 }
                 // Check if a frame is already queued before waiting.
                 let frame = match self.drain_latest_frame() {
@@ -458,7 +542,11 @@ impl PlatformCaptureSession for WgcCapture {
                     None => match self.ready.recv_timeout(Duration::from_millis(12)) {
                         Err(RecvTimeoutError::Timeout) => return Ok(CapturedFrame::Pending),
                         Err(RecvTimeoutError::Disconnected) => {
-                            return Ok(CapturedFrame::SourceEnded)
+                            ensure!(
+                                self.window_region(owner)?.is_none(),
+                                "Window capture channel disconnected"
+                            );
+                            return self.window_frames.destroyed();
                         }
                         Ok(()) => match self.drain_latest_frame() {
                             Some(f) => f,
@@ -471,34 +559,30 @@ impl PlatformCaptureSession for WgcCapture {
                     if size != self.size || client_changed {
                         frame.Close()?;
                         drop(frame);
-                        ensure!(owner.current(), "Capture window identity changed");
+                        if self.window_region(owner)?.is_none() {
+                            return self.window_frames.destroyed();
+                        }
                         self.resize_pool(size, region.2, region.3)?;
                         // Receiving a changed compositor size is progress even
                         // if Win32 already reported the final client region.
-                        self.resize_wait = ResizeWait(Some((region, Instant::now())));
+                        self.window_frames.resize_wait = ResizeWait(Some((region, Instant::now())));
                         return Ok(CapturedFrame::Pending);
                     }
                 }
-                let img = self.read_window_frame(frame, region)?;
-                ensure!(owner.current(), "Capture window identity changed");
-                let after = current_source_rect(&self.source)?;
-                if let Some(canvas) = self.canvas {
-                    let Some(img) = img.filter(|_| after == Some(region)) else {
-                        self.resize_wait.observe(region, Instant::now())?;
-                        return Ok(CapturedFrame::Pending);
-                    };
-                    self.resize_wait = ResizeWait::default();
-                    return Ok(CapturedFrame::Image(super::super::fit::fit_window(
-                        img, canvas,
-                    )));
-                }
-                ensure!(
-                    after == Some(region),
-                    "Window moved during capture"
-                );
-                Ok(CapturedFrame::Image(img.context("Missing window frame")?))
+                let img = match self.read_window_frame(frame, region) {
+                    Err(e) if invalid_window_handle(&e) && self.window_region(owner)?.is_none() => {
+                        return self.window_frames.destroyed();
+                    }
+                    result => result?,
+                };
+                let after = self.window_region(owner)?;
+                self.window_frames
+                    .finish_readback(region, after, img, self.canvas)
             }
             WgcTarget::Monitor => {
+                if self.closed.load(Ordering::SeqCst) {
+                    return Ok(CapturedFrame::SourceEnded);
+                }
                 let frame = match self.drain_latest_frame() {
                     Some(f) => f,
                     None => match self.ready.recv_timeout(Duration::from_millis(12)) {
@@ -531,6 +615,104 @@ impl Drop for WgcCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const OWNER: WindowOwner = WindowOwner {
+        handle: 10,
+        pid: 20,
+        thread: 30,
+    };
+    const REGION: ClientRect = (40, 50, 8, 8);
+
+    fn client() -> RgbaImage {
+        let mut image = RgbaImage::from_pixel(8, 8, image::Rgba([24, 24, 28, 255]));
+        image.put_pixel(4, 4, image::Rgba([244, 244, 244, 255]));
+        image
+    }
+
+    #[test]
+    fn only_native_invalid_hwnd_errors_are_candidates_for_a_destruction_check() {
+        let native = |hr| anyhow::Error::new(windows::core::Error::from_hresult(hr));
+        assert!(invalid_window_handle(&native(HRESULT::from_win32(
+            ERROR_INVALID_WINDOW_HANDLE.0
+        ))));
+        assert!(!invalid_window_handle(&native(
+            windows::Win32::Foundation::E_ACCESSDENIED
+        )));
+        assert!(!invalid_window_handle(&anyhow::anyhow!(
+            "Window moved during capture"
+        )));
+    }
+
+    #[test]
+    fn destroyed_during_readback_drops_the_unverified_frame_and_ends_the_take() {
+        for canvas in [None, Some((12, 12))] {
+            let mut frames = WindowFrames::default();
+            let before = checked_region(OWNER, Some(OWNER), Some(REGION), false, || true);
+            assert!(matches!(
+                frames.finish_readback(REGION, before.unwrap(), Some(client()), canvas),
+                Ok(CapturedFrame::Image(_))
+            ));
+            // The Win32 handle may vanish before WGC's Closed callback.
+            let after = checked_region(OWNER, None, None, false, || false).unwrap();
+            assert!(matches!(
+                frames.finish_readback(REGION, after, Some(client()), canvas),
+                Ok(CapturedFrame::SourceEnded)
+            ));
+        }
+    }
+
+    #[test]
+    fn closing_before_valid_content_cannot_publish_a_blank_or_in_flight_frame() {
+        let mut frames = WindowFrames::default();
+        let gone = checked_region(OWNER, None, None, true, || false).unwrap();
+        assert!(frames.destroyed().is_err());
+        assert!(frames
+            .finish_readback(REGION, gone, Some(client()), None)
+            .is_err());
+        let blank = RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 255]));
+        frames
+            .finish_readback(REGION, Some(REGION), Some(blank), Some((12, 12)))
+            .unwrap();
+        assert!(frames.destroyed().is_err(), "padding is not client content");
+    }
+
+    #[test]
+    fn unavailable_live_or_reused_window_is_never_a_clean_end() {
+        for current in [
+            Some(OWNER),
+            Some(WindowOwner { pid: 21, ..OWNER }),
+            Some(WindowOwner {
+                thread: 31,
+                ..OWNER
+            }),
+            None,
+        ] {
+            assert!(checked_region(OWNER, current, None, false, || true).is_err());
+            assert!(checked_region(OWNER, current, Some(REGION), true, || true).is_err());
+            if current != Some(OWNER) {
+                assert!(checked_region(OWNER, current, Some(REGION), false, || true).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn live_movement_and_missing_readback_remain_errors_in_fixed_mode() {
+        let mut frames = WindowFrames::default();
+        frames
+            .finish_readback(REGION, Some(REGION), Some(client()), None)
+            .unwrap();
+        let moved = Some((41, 50, 8, 8));
+        assert!(frames
+            .finish_readback(REGION, moved, Some(client()), None)
+            .is_err());
+        assert!(frames
+            .finish_readback(REGION, Some(REGION), None, None)
+            .is_err());
+        assert!(matches!(
+            frames.finish_readback(REGION, moved, Some(client()), Some((8, 8))),
+            Ok(CapturedFrame::Pending)
+        ));
+    }
 
     #[test]
     fn moving_the_window_before_readback_discards_stale_client_coordinates_only_when_enabled() {
