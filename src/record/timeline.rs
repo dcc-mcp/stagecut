@@ -337,6 +337,45 @@ mod tests {
     }
 
     #[test]
+    fn slow_shutdown_keeps_the_quit_sequence_and_excludes_the_hidden_interval() {
+        // Encoder startup and a long WebView shutdown must not move the
+        // trigger, the confirmation UI, or the last visible partial tick.
+        let mut queue = FrameQueue {
+            observed: 1,
+            ..Default::default()
+        };
+        for (at, pixel) in [(7050, 20), (9440, 30), (9910, 40), (10012, 50)] {
+            queue.push(ms(at), 30, image(pixel));
+        }
+        queue.hidden_at = Some(ms(10013));
+        let cutoff = Stop::first(ms(10013), queue.cutoff(), None, None).unwrap();
+        assert!(queue.confirmed_hide_wait().is_err());
+        queue.ended_at = Some(ms(18488));
+        assert_eq!(queue.confirmed_hide_wait().unwrap(), Some(ms(8475)));
+        let stop = Stop::first(ms(19000), queue.cutoff(), Some(ms(15000)), Some(ms(16000)));
+        assert_eq!(stop, Some(cutoff));
+        assert_eq!((cutoff.at, cutoff.reason), (ms(10013), "source_ended"));
+
+        let mut video = VideoFrames::first(image(10), true);
+        let mut changes = vec![(0, 10)];
+        video
+            .drain(&mut queue, cutoff, 30, |img, pts| {
+                let pixel = img.get_pixel(0, 0)[0];
+                if changes.last().unwrap().1 != pixel {
+                    changes.push((pts, pixel));
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            changes,
+            [(0, 10), (212, 20), (284, 30), (298, 40), (300, 50)]
+        );
+        assert_eq!(video.points.len(), 301);
+        assert_eq!(video.points.len() - video.holds, queue.observed);
+    }
+
+    #[test]
     fn readiness_rejects_expired_interrupted_and_failed_captures() {
         let mut queue = FrameQueue::default();
         assert!(queue.ready(ms(500), Some(ms(501)), false));

@@ -270,13 +270,19 @@ frame, and `encoder_init_ms` for codec setup. `first_encoded_ms`,
 first frame. The video covers that elapsed time rounded up to a frame interval.
 Encoder shutdown and time before the first frame are excluded.
 
-On Windows, some apps hide the window before destroying it. StageCut stops
-capture and input sampling at first hide. It checks only that HWND's ownership
-and visibility for up to two seconds. It finalizes the existing frames only
-after verifying destruction. A hidden tray window, minimization, reappearance,
-changed owner or uncertain identity fails the take. The report gives
-`capture.timing.window_hidden_ms` and `destruction_wait_ms` for this path.
-The wait is excluded from playback and input events.
+On Windows, some apps hide the window while shutting down their WebViews.
+StageCut stops capturing pixels and input at the first hide and closes WGC.
+It checks the same HWND, process ID and thread ID every 25 ms for up to
+15 seconds from that hide, including WGC teardown. If Windows denied a
+synchronization handle to the original window thread at binding, the limit
+stays at two seconds. StageCut never switches to a different window or screen.
+
+Finalization requires both an invalid HWND and no remaining window owner.
+Thread exit alone cannot confirm destruction. A window still hidden at the
+deadline, minimization, reappearance, changed owner or uncertain identity
+fails the take. `capture.timing.window_hidden_ms` marks the cutoff and
+`destruction_wait_ms` reports the subsequent check. The wait adds no frames
+or input events to the recording.
 
 `capture.frames` counts output frames. `encoded_source_frames` counts samples
 used, `duplicated_frames` counts holds and `dropped_frames` counts observations

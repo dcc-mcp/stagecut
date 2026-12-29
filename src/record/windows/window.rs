@@ -9,7 +9,7 @@
 //! - Drains queued WGC frames to always read the latest compositor surface
 //!   without falling behind or failing on duplicate `FrameArrived` signals.
 
-use super::closing::{HiddenWindow, State as CloseState};
+use super::closing::{HiddenWindow, State as CloseState, WindowBinding};
 use super::{
     current_source_rect, CapturedFrame, CursorMode, PlatformCaptureSession, Source, WindowOwner,
 };
@@ -39,7 +39,7 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
 
 enum WgcTarget {
-    Window { owner: WindowOwner },
+    Window(WindowBinding),
     Monitor,
 }
 
@@ -219,8 +219,8 @@ fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext, bool)> {
 
 impl WgcCapture {
     pub fn open_window(source: Source, cursor: CursorMode, follow_resize: bool) -> Result<Self> {
-        let owner = WindowOwner::bind(&source)?;
-        let hwnd = HWND(source.id.parse::<usize>()? as *mut _);
+        let bound = WindowBinding::bind(&source)?;
+        let hwnd = HWND(bound.owner.handle as *mut _);
         ensure!(
             GraphicsCaptureSession::IsSupported()?,
             "Windows Graphics Capture is unavailable"
@@ -228,13 +228,7 @@ impl WgcCapture {
         let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()?;
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }?;
         let canvas = follow_resize.then_some((source.width, source.height));
-        let mut capture = Self::open_item(
-            source,
-            WgcTarget::Window { owner },
-            item,
-            cursor,
-            true,
-        )?;
+        let mut capture = Self::open_item(source, WgcTarget::Window(bound), item, cursor, true)?;
         capture.canvas = canvas;
         Ok(capture)
     }
@@ -257,7 +251,10 @@ impl WgcCapture {
         use_source_staging_dims: bool,
     ) -> Result<Self> {
         let size = item.Size()?;
-        ensure!(size.Width > 0 && size.Height > 0, "Capture target has no pixels");
+        ensure!(
+            size.Width > 0 && size.Height > 0,
+            "Capture target has no pixels"
+        );
 
         let (device, context, software_renderer) = create_d3d11_device()?;
         let dxgi: IDXGIDevice = device.cast()?;
@@ -328,31 +325,30 @@ impl WgcCapture {
         latest
     }
 
-    fn window_region(&self, owner: WindowOwner) -> Result<Option<ClientRect>> {
+    fn window_region(&self, bound: &WindowBinding) -> Result<Option<ClientRect>> {
+        let owner = bound.owner;
         let region = current_source_rect(&self.source)?;
         let closed = self.closed.load(Ordering::SeqCst);
-        let current = WindowOwner::lookup(owner.handle);
+        let current = bound.current_owner()?;
         if region.is_none() && current == Some(owner) && self.window_frames.has_content {
-            let window = HiddenWindow(owner);
-            return match window.probe()? {
-                CloseState::Hidden => Err(window.into()),
+            return match bound.probe()? {
+                CloseState::Hidden => Err(HiddenWindow(bound.clone()).into()),
                 CloseState::Destroyed => Ok(None),
             };
         }
-        checked_region(
-            owner,
-            current,
-            region,
-            closed,
-            || unsafe { IsWindow(Some(HWND(owner.handle as *mut _))).as_bool() },
-        )
+        checked_region(owner, current, region, closed, || unsafe {
+            IsWindow(Some(HWND(owner.handle as *mut _))).as_bool()
+        })
     }
 
     // The client and compositor can report the new bounds on different ticks.
     // Recreate only the pool and staging buffer, never rebind a numeric HWND.
     // No old-size frame or uninitialized texture margin may reach the encoder.
     fn resize_pool(&mut self, size: SizeInt32, width: u32, height: u32) -> Result<()> {
-        ensure!(size.Width > 0 && size.Height > 0, "Window has no capture area");
+        ensure!(
+            size.Width > 0 && size.Height > 0,
+            "Window has no capture area"
+        );
         let staging = staging_texture(&self.device, width, height)?;
         self.pool.Recreate(
             &self.winrt,
@@ -409,16 +405,19 @@ impl WgcCapture {
             if self.canvas.is_some() && bounds.is_none() {
                 return Ok(None);
             }
-            let bounds = bounds.context("Window capture dimensions do not match the native window")?;
+            let bounds =
+                bounds.context("Window capture dimensions do not match the native window")?;
             let Some(area) = client_area(
                 bounds,
                 region,
                 (self.source.width, self.source.height),
                 self.canvas.is_some(),
-            )? else {
+            )?
+            else {
                 return Ok(None);
             };
-            self.copy_and_map(&texture, Some(&area), region.2, region.3).map(Some)
+            self.copy_and_map(&texture, Some(&area), region.2, region.3)
+                .map(Some)
         })();
         let _ = frame.Close();
         res
@@ -483,7 +482,10 @@ impl WgcCapture {
             for (row, dst) in out.as_mut().chunks_exact_mut(row_bytes).enumerate() {
                 // Map owns the staging texture until Unmap. Copy only initialized row bytes.
                 let src = unsafe {
-                    std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(row * pitch), row_bytes)
+                    std::slice::from_raw_parts(
+                        mapped.pData.cast::<u8>().add(row * pitch),
+                        row_bytes,
+                    )
                 };
                 for (s, d) in src
                     .as_chunks::<4>()
@@ -539,12 +541,14 @@ impl PlatformCaptureSession for WgcCapture {
     }
 
     fn next_frame(&mut self) -> Result<CapturedFrame> {
-        match self.target {
-            WgcTarget::Window { owner } => {
-                let Some(region) = self.window_region(owner)? else {
+        match &self.target {
+            WgcTarget::Window(bound) => {
+                let owner = bound.owner;
+                let Some(region) = self.window_region(bound)? else {
                     return self.window_frames.destroyed();
                 };
-                let client_changed = (region.2, region.3) != (self.source.width, self.source.height);
+                let client_changed =
+                    (region.2, region.3) != (self.source.width, self.source.height);
                 let wait = &mut self.window_frames.resize_wait;
                 if self.canvas.is_some() && (client_changed || wait.0.is_some()) {
                     wait.observe(region, Instant::now())?;
@@ -572,7 +576,7 @@ impl PlatformCaptureSession for WgcCapture {
                     if size != self.size || client_changed {
                         frame.Close()?;
                         drop(frame);
-                        if self.window_region(owner)?.is_none() {
+                        if self.window_region(bound)?.is_none() {
                             return self.window_frames.destroyed();
                         }
                         self.resize_pool(size, region.2, region.3)?;
@@ -588,7 +592,7 @@ impl PlatformCaptureSession for WgcCapture {
                     }
                     result => result?,
                 };
-                let after = self.window_region(owner)?;
+                let after = self.window_region(bound)?;
                 self.window_frames
                     .finish_readback(region, after, img, self.canvas)
             }
@@ -729,13 +733,25 @@ mod tests {
 
     #[test]
     fn moving_the_window_before_readback_discards_stale_client_coordinates_only_when_enabled() {
-        let bounds = RECT { left: 200, top: 100, right: 1016, bottom: 738 };
+        let bounds = RECT {
+            left: 200,
+            top: 100,
+            right: 1016,
+            bottom: 738,
+        };
         let stale = (108, 130, 800, 600);
-        assert!(client_area(bounds, stale, (800, 600), true).unwrap().is_none());
+        assert!(client_area(bounds, stale, (800, 600), true)
+            .unwrap()
+            .is_none());
         assert!(client_area(bounds, stale, (800, 600), false).is_err());
         let valid = (208, 130, 800, 600);
-        let crop = client_area(bounds, valid, (800, 600), true).unwrap().unwrap();
-        assert_eq!((crop.left, crop.top, crop.right, crop.bottom), (8, 30, 808, 630));
+        let crop = client_area(bounds, valid, (800, 600), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (crop.left, crop.top, crop.right, crop.bottom),
+            (8, 30, 808, 630)
+        );
     }
 
     #[test]
@@ -744,7 +760,8 @@ mod tests {
         let mut wait = ResizeWait::default();
         for second in 0..=6 {
             let region = (0, 0, 800 + second as u32, 600);
-            wait.observe(region, start + Duration::from_secs(second)).unwrap();
+            wait.observe(region, start + Duration::from_secs(second))
+                .unwrap();
         }
         let last = (0, 0, 806, 600);
         wait.observe(last, start + Duration::from_secs(8)).unwrap();
