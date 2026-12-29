@@ -4,6 +4,42 @@
 
 StageCut turns marked screenshots and keywords into timed spotlights, camera moves and highlights. The walkthrough shows desktop framing, double-click feedback and shortcut keys using edited Chrome capture frames.
 
+## [0.14.0](https://github.com/dcc-mcp/stagecut/compare/v0.13.0...v0.14.0) (2026-12-29)
+
+
+### Features
+
+* **color:** add objective scopes, LUT input validation, and regression coverage ([26335da](https://github.com/dcc-mcp/stagecut/commit/26335da0296e1be47dd32098585136649b7541c1))
+* **color:** add objective scopes, LUT input validation, mask and golden regression coverage ([24a0823](https://github.com/dcc-mcp/stagecut/commit/24a08238bae2226c7597a871cc9afe80316a7dfd))
+* **gif:** optimize native GIF89a encoder with shared palettes and delta frames ([#73](https://github.com/dcc-mcp/stagecut/issues/73)) ([e796278](https://github.com/dcc-mcp/stagecut/commit/e7962783efea34ad7072669aad3120c0ca1271ed))
+
+
+### Bug Fixes
+
+* **ci,color:** extract Windows runtime with PowerShell and bound scope sampling ([3319532](https://github.com/dcc-mcp/stagecut/commit/3319532111d0dc60778a366b9fb9369dd0da727f))
+* **ci,color:** provision FFmpeg 8.1 runtime and address review findings ([b9782a5](https://github.com/dcc-mcp/stagecut/commit/b9782a50f57848ed2eb1f3e9ccf74a2071be8b98))
+* **ci:** point Windows runtime env at extracted FFmpeg directory ([b374de5](https://github.com/dcc-mcp/stagecut/commit/b374de5482f88839900c8f10d4b475ec452a41b2))
+* **color,compositor:** preserve hue saturation mass and seal backdrop corners cleanly ([53c9ded](https://github.com/dcc-mcp/stagecut/commit/53c9dede7b458a52fd1a4957199c74eb4c430f0f))
+* **compositor,media:** seal opaque masks once before fades across transitions ([824545e](https://github.com/dcc-mcp/stagecut/commit/824545e8bfb50f99e20acf08a86793937a8e7088))
+* finalize recordings after the bound window closes ([55e2a34](https://github.com/dcc-mcp/stagecut/commit/55e2a345c20aaa5d2a8cf52d6a53bd9be5c8af1e))
+* finalize verified window recordings after target destruction ([ba4c0ce](https://github.com/dcc-mcp/stagecut/commit/ba4c0ceba84660dac96487b8799ed076f655601b))
+* **gif:** prevent playback duration drift for non-divisor frame rates ([97d6977](https://github.com/dcc-mcp/stagecut/commit/97d697784a732b1bb93c26c9530f330ec8b7aba8))
+* **gif:** resample exports above 50 fps and finalize encoder ([56d10d7](https://github.com/dcc-mcp/stagecut/commit/56d10d79bcaab89adf0f11eadebdb2618649ed9c))
+* **gif:** use cumulative rounding for per-frame centisecond delays ([adaf749](https://github.com/dcc-mcp/stagecut/commit/adaf7490e0b99247abea74ce7b5fa09996758e97)), closes [#69](https://github.com/dcc-mcp/stagecut/issues/69)
+* **media:** align decoded RGBA buffers for libswscale ([#75](https://github.com/dcc-mcp/stagecut/issues/75)) ([732dc66](https://github.com/dcc-mcp/stagecut/commit/732dc66bbb29ace931a5291da0c9ab0beeef9b22)), closes [#74](https://github.com/dcc-mcp/stagecut/issues/74)
+* preserve window recordings during slow application shutdown ([08e7ab6](https://github.com/dcc-mcp/stagecut/commit/08e7ab6f3f475838b2c51978e028c755a65a5e74))
+* **project,ci:** restore lut_input_space undo and use Windows PATH ([53a06f1](https://github.com/dcc-mcp/stagecut/commit/53a06f17c4bf1dee34ff1b7f22cb60df0898a787))
+* **record:** follow resizes of the same Windows capture item ([#77](https://github.com/dcc-mcp/stagecut/issues/77)) ([1bec0f9](https://github.com/dcc-mcp/stagecut/commit/1bec0f99cd84273c81c8034675ad4f60e80e6e69))
+* **record:** stamp source cutoffs under shared lock and document one-frame take ([dcadf7f](https://github.com/dcc-mcp/stagecut/commit/dcadf7f4e2d1abffa46b2c0a8c9a43791db32a7a))
+* time recordings from the first captured frame and signal readiness ([834660b](https://github.com/dcc-mcp/stagecut/commit/834660b91923f8a79b3cb230aa6354c8f7265a5b))
+* verify hidden window destruction before finalizing capture ([e3b9f7f](https://github.com/dcc-mcp/stagecut/commit/e3b9f7f58aa4fbee925b371f51b008b24147c9c8))
+
+
+### Documentation
+
+* **cli:** expose .gif output in render help, errors, doctor, and README ([ee74234](https://github.com/dcc-mcp/stagecut/commit/ee74234a8eb1806e7ee9a60b0ca94e2449667e6d))
+* **skills:** require real execution evidence for tool demos ([#76](https://github.com/dcc-mcp/stagecut/issues/76)) ([d105f75](https://github.com/dcc-mcp/stagecut/commit/d105f753315bc979c1eaaba973823a32cf0047d8))
+
 ## [0.13.0](https://github.com/dcc-mcp/stagecut/compare/v0.12.0...v0.13.0) (2026-12-24)
 
 
