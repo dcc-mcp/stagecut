@@ -641,8 +641,15 @@ impl KeySampler {
         Self { stop, worker }
     }
 
-    pub fn finish(self, elapsed: std::time::Duration) -> Result<Vec<serde_json::Value>> {
+    pub fn finish(
+        self,
+        elapsed: std::time::Duration,
+        deadline: std::time::Instant,
+    ) -> Result<Vec<serde_json::Value>> {
         drop(self.stop);
+        if !super::worker::exited_by(&self.worker, deadline) {
+            bail!("Key sampler shutdown timed out");
+        }
         let keys = self
             .worker
             .join()
@@ -784,8 +791,15 @@ impl PointerSampler {
         Self { stop, worker }
     }
 
-    pub fn finish(self, elapsed: std::time::Duration) -> Result<Vec<serde_json::Value>> {
+    pub fn finish(
+        self,
+        elapsed: std::time::Duration,
+        deadline: std::time::Instant,
+    ) -> Result<Vec<serde_json::Value>> {
         drop(self.stop);
+        if !super::worker::exited_by(&self.worker, deadline) {
+            bail!("Pointer sampler shutdown timed out");
+        }
         let tracker = self
             .worker
             .join()

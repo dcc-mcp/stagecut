@@ -29,9 +29,8 @@ fn pin_thread(id: u32) -> Option<Arc<OwnedHandle>> {
     Some(Arc::new(unsafe { OwnedHandle::from_raw_handle(handle.0) }))
 }
 
-/// A provisional stop. Only the recording worker can turn it into a
-/// confirmed end after dropping the capture session and freezing its clock.
-#[derive(Debug)]
+/// Metadata-only proof can outlive the WGC worker and its native teardown.
+#[derive(Clone, Debug)]
 pub(in crate::record) struct HiddenWindow(pub(super) WindowBinding);
 
 impl fmt::Display for HiddenWindow {
@@ -143,11 +142,21 @@ fn destruction_budget(pinned: bool) -> Duration {
 }
 
 impl HiddenWindow {
-    pub(in crate::record) fn confirm(&self, since: Instant) -> Result<Duration> {
+    pub(in crate::record) fn confirm(
+        &self,
+        since: Instant,
+        interrupted: impl Fn() -> bool,
+    ) -> Result<Duration> {
         wait_for_destruction(
             destruction_budget(self.0.thread.is_some()),
             || since.elapsed(),
-            || self.0.probe(),
+            || {
+                ensure!(
+                    !interrupted(),
+                    "Interrupted before window destruction was verified"
+                );
+                self.0.probe()
+            },
             std::thread::sleep,
         )
     }

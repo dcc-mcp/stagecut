@@ -4,6 +4,33 @@ use std::time::Duration;
 
 use image::RgbaImage;
 
+// Even a static WGC source completes a Pending poll about every 12 ms.
+// Only a missing poll (not a missing compositor frame) trips this deadline.
+const WINDOW_POLL_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Outcome {
+    Completed,
+    Interrupted,
+    Partial,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum WorkerExit {
+    Joined,
+    TeardownTimeout,
+    CaptureTimeout,
+}
+
+#[derive(Debug)]
+pub(super) struct End {
+    pub video: Stop,
+    pub outcome: Outcome,
+    pub worker: WorkerExit,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Stop {
     pub at: Duration,
@@ -18,9 +45,9 @@ impl Stop {
         interrupted: Option<Duration>,
     ) -> Option<Self> {
         [
+            (interrupted, "interrupted"),
             (ended, "source_ended"),
             (limit, "duration"),
-            (interrupted, "interrupted"),
         ]
         .into_iter()
         .filter_map(|(at, reason)| at.filter(|&at| at <= now).map(|at| Self { at, reason }))
@@ -169,15 +196,71 @@ pub(super) struct FrameQueue {
     pub observed: usize,
     pub last_at: Duration,
     pub hidden_at: Option<Duration>,
+    #[cfg(windows)]
+    pub pending_hide: Option<super::windows::HiddenWindow>,
     pub ended_at: Option<Duration>,
+    pub last_window_poll: Option<Duration>,
+    // The worker has made its final queue update, before entering native Drop.
+    pub sealed: bool,
     pub gaps: WindowGaps,
     pub partial_warning: Option<String>,
     pub error: Option<String>,
 }
 
 impl FrameQueue {
-    // Stop the video and input timeline at first hide. The worker must still
-    // prove destruction before the recorder is allowed to publish the take.
+    pub fn poll_complete(&mut self, now: Duration) -> bool {
+        if self.sealed {
+            return false;
+        }
+        if let Some(previous) = self.last_window_poll {
+            if now >= previous + WINDOW_POLL_TIMEOUT {
+                return false;
+            }
+            self.last_window_poll = Some(now);
+        }
+        true
+    }
+
+    pub fn can_encode(&self, wake: Duration) -> bool {
+        self.last_window_poll.is_none_or(|last| last >= wake)
+    }
+
+    pub fn finish(&self, decision: Stop, joined: bool) -> End {
+        let worker = if joined {
+            WorkerExit::Joined
+        } else if self.sealed {
+            WorkerExit::TeardownTimeout
+        } else {
+            WorkerExit::CaptureTimeout
+        };
+        let mut video = self.gaps.video_stop(decision);
+        if worker == WorkerExit::CaptureTimeout || decision.reason == "window_capture_stalled" {
+            // Nothing observed while blocked can justify padding out the
+            // video to a duration limit or to the end of the watchdog.
+            video.at = video.at.min(self.last_window_poll.unwrap_or(self.last_at));
+            if decision.reason != "interrupted" {
+                video.reason = if self.last_window_poll.is_some() {
+                    "window_capture_stalled"
+                } else {
+                    "capture_worker_timeout"
+                };
+            }
+        }
+        let outcome = match video.reason {
+            "interrupted" => Outcome::Interrupted,
+            "duration" if self.gaps.active().is_none() => Outcome::Completed,
+            "source_ended" if self.ended_at.is_some() => Outcome::Completed,
+            _ => Outcome::Partial,
+        };
+        End {
+            video,
+            outcome,
+            worker,
+        }
+    }
+
+    // The strict hide cutoff is provisional until the pinned metadata
+    // verifies destruction independently of the native capture thread.
     pub fn cutoff(&self) -> Option<Duration> {
         self.hidden_at.or(self.ended_at)
     }
@@ -212,10 +295,15 @@ impl FrameQueue {
             at: start + wait,
             reason: "window_restore_timeout",
         });
+        let stalled = self.last_window_poll.map(|last| Stop {
+            at: last + WINDOW_POLL_TIMEOUT,
+            reason: "window_capture_stalled",
+        });
         [
             Stop::first(now, self.cutoff(), limit, interrupted),
             self.gaps.terminal,
             timeout,
+            stalled,
         ]
         .into_iter()
         .flatten()
@@ -362,6 +450,109 @@ mod tests {
         let mut frame = RgbaImage::from_pixel(4, 4, Rgba([0, 0, 0, 255]));
         frame.put_pixel(0, 0, Rgba([value, 0, 0, 255]));
         frame
+    }
+
+    #[test]
+    fn confirmed_source_end_before_stuck_teardown_keeps_the_exact_cutoff() {
+        let mut queue = FrameQueue {
+            observed: 1,
+            last_window_poll: Some(ms(7000)),
+            ended_at: Some(ms(7000)),
+            sealed: true,
+            ..Default::default()
+        };
+        queue.push(ms(6980), 18, image(20));
+        let stop = queue
+            .stop(ms(51_000), Some(ms(16_000)), None, Some(ms(12_000)))
+            .unwrap();
+        let end = queue.finish(stop, false);
+        assert_eq!(end.worker, WorkerExit::TeardownTimeout);
+        assert_eq!(end.outcome, Outcome::Completed);
+        assert_eq!(
+            end.video,
+            Stop {
+                at: ms(7000),
+                reason: "source_ended"
+            }
+        );
+        let mut video = VideoFrames::first(image(10), true);
+        video
+            .drain(&mut queue, end.video, 18, |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(video.points.len(), 126);
+        assert_eq!(video.last, image(20));
+    }
+
+    #[test]
+    fn pending_polls_keep_a_static_window_live_but_a_blocked_read_cannot_pad_time() {
+        let mut queue = FrameQueue {
+            last_window_poll: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        for i in 1..=700 {
+            let now = ms(i * 10);
+            assert!(queue.poll_complete(now));
+            assert!(queue.stop(now, None, None, None).is_none());
+        }
+        assert!(queue.can_encode(ms(7000)));
+        assert!(!queue.can_encode(ms(7001)));
+        let deadline = ms(7000) + WINDOW_POLL_TIMEOUT;
+        assert!(!queue.poll_complete(deadline));
+        let stop = queue.stop(deadline, None, None, None).unwrap();
+        for joined in [false, true] {
+            let end = queue.finish(stop, joined);
+            assert_eq!(end.video.reason, "window_capture_stalled");
+            assert_eq!(end.outcome, Outcome::Partial);
+            assert_eq!(end.video.at, ms(7000));
+        }
+        assert_eq!(queue.ended_at, None);
+    }
+
+    #[test]
+    fn duration_or_ctrl_during_a_blocked_read_never_claims_a_full_take() {
+        let queue = FrameQueue {
+            last_window_poll: Some(ms(400)),
+            ..Default::default()
+        };
+        let limit = Some(ms(700));
+        let stop = queue.stop(ms(800), limit, None, None).unwrap();
+        let end = queue.finish(stop, false);
+        assert_eq!(end.worker, WorkerExit::CaptureTimeout);
+        assert_eq!(end.video.at, ms(400));
+        assert_eq!(end.outcome, Outcome::Partial);
+        assert_eq!(queue.finish(stop, true).outcome, Outcome::Completed);
+        for interrupt in [ms(500), ms(700)] {
+            let stop = queue.stop(ms(800), limit, Some(interrupt), None).unwrap();
+            let end = queue.finish(stop, false);
+            assert_eq!(end.video.reason, "interrupted");
+            assert_eq!(end.outcome, Outcome::Interrupted);
+            assert_eq!(end.video.at, ms(400));
+        }
+    }
+
+    #[test]
+    fn unresolved_restore_and_unconfirmed_close_never_count_as_completion() {
+        let mut queue = FrameQueue::default();
+        queue.gaps.pause(ms(500), "hidden");
+        let stop = queue
+            .stop(ms(800), Some(ms(750)), None, Some(ms(1000)))
+            .unwrap();
+        assert_eq!(queue.finish(stop, true).outcome, Outcome::Partial);
+        let stop = queue.stop(ms(1800), None, None, Some(ms(1000))).unwrap();
+        let end = queue.finish(stop, true);
+        assert_eq!(end.video.at, ms(500));
+        assert_eq!(end.video.reason, "window_restore_timeout");
+        assert_eq!(end.outcome, Outcome::Partial);
+        queue.gaps.end(ms(1100), "window_capture_failed");
+        let stop = queue.stop(ms(1800), None, None, None).unwrap();
+        assert_eq!(queue.finish(stop, true).outcome, Outcome::Partial);
+        let hidden = FrameQueue {
+            hidden_at: Some(ms(300)),
+            ..Default::default()
+        };
+        let stop = hidden.stop(ms(400), None, None, None).unwrap();
+        assert!(hidden.confirmed_hide_wait().is_err());
+        assert_eq!(hidden.finish(stop, true).outcome, Outcome::Partial);
     }
 
     #[test]

@@ -43,6 +43,8 @@ enum WgcTarget {
     Monitor,
 }
 
+const POOL_DEPTH: i32 = 2;
+
 type ClientRect = (i32, i32, u32, u32);
 
 fn invalid_window_handle(error: &anyhow::Error) -> bool {
@@ -272,7 +274,7 @@ impl WgcCapture {
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
+            POOL_DEPTH,
             size,
         )?;
         let session = pool.CreateCaptureSession(&item)?;
@@ -287,7 +289,7 @@ impl WgcCapture {
         };
         let staging = staging_texture(&device, staging_w, staging_h)?;
 
-        let (tx, ready) = sync_channel(2);
+        let (tx, ready) = sync_channel(POOL_DEPTH as usize);
         let token = pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
             let _ = tx.try_send(());
             Ok(())
@@ -322,11 +324,17 @@ impl WgcCapture {
         Ok(capture)
     }
 
-    /// Drain all queued frames from the pool, closing stale intermediate frames
-    /// and returning only the freshest compositor frame.
+    /// Drain at most one pool's worth. A producer refilling released slots
+    /// cannot starve cancellation or the next native identity check.
     fn drain_latest_frame(&self) -> Option<Direct3D11CaptureFrame> {
         let mut latest: Option<Direct3D11CaptureFrame> = None;
-        while let Ok(frame) = self.pool.TryGetNextFrame() {
+        for _ in 0..POOL_DEPTH {
+            if self.closed() {
+                break;
+            }
+            let Ok(frame) = self.pool.TryGetNextFrame() else {
+                break;
+            };
             if let Some(stale) = latest.replace(frame) {
                 let _ = stale.Close();
             }
@@ -362,7 +370,7 @@ impl WgcCapture {
         self.pool.Recreate(
             &self.winrt,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
+            POOL_DEPTH,
             size,
         )?;
         self.size = size;
@@ -568,7 +576,7 @@ impl WgcCapture {
         self.pool.Recreate(
             &self.winrt,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
+            POOL_DEPTH,
             self.size,
         )?;
         Ok(())

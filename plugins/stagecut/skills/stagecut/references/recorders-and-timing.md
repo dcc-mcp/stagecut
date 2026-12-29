@@ -27,8 +27,12 @@ and the command's help before choosing flags.
 On Windows, opt in with `record --window WINDOW_ID --window-restore-ms 5000`
 when the exact HWND may start hidden or briefly minimize. The budget is
 1–30000 ms per interruption. Wait for `stagecut_ready` before relying on the
-take. A successful command can publish a partial recording. Check
-`capture.stop_reason`, `capture.warnings` and `capture.window_restore.gaps`.
+take. Read piped stdout and stderr concurrently. Save stderr as it arrives
+so the last `stagecut_finalization` phase survives a timeout. Require exit 0,
+`capture.outcome == "completed"` and `capture.media_verified == true` for a
+complete take. Partial and interrupted files can be playable and still
+have a nonzero exit code. Check `capture.stop_reason`, `capture.shutdown`,
+`capture.warnings` and `capture.window_restore.gaps`.
 Each interval reports missing time on the original clock. A player can hold
 the last image there. Never claim those intervals as recorded actions.
 An unresolved final gap is excluded from the video. Without the flag,

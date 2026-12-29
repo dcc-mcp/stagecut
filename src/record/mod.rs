@@ -1,11 +1,13 @@
 //! Cross-platform screen and window recording (`stagecut record`) and PNG
 //! screenshot capture (`stagecut screenshot`).
 
+mod control;
 pub mod environment;
 #[cfg(any(windows, test))]
 mod fit;
 pub mod system_audio;
 mod timeline;
+mod worker;
 
 pub use environment::{detect_capture_environment, CaptureEnvironment};
 
@@ -20,7 +22,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -34,7 +36,8 @@ use crate::media::{
     publish_capture, verify_timeline, EncodeProfile, VideoEncoder, VideoFormat, VideoTimeline,
 };
 use crate::screenplay::{Dimensions, DEFAULT_FPS, MAX_FPS};
-use timeline::{FrameQueue, VideoFrames};
+use timeline::{FrameQueue, Outcome, VideoFrames, WorkerExit};
+use worker::{CaptureWorker, SHUTDOWN_BUDGET};
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -322,15 +325,33 @@ pub fn run_record_with_window_options(
     window_restore_ms: Option<u64>,
     on_ready: impl FnOnce(serde_json::Value),
 ) -> Result<serde_json::Value> {
+    run_record_observed(
+        req,
+        follow_window_resize,
+        window_restore_ms,
+        on_ready,
+        |_| {},
+    )
+}
+
+/// Progress messages are diagnostics, never proof that an output was saved.
+pub fn run_record_observed(
+    req: &RecordRequest,
+    follow_window_resize: bool,
+    window_restore_ms: Option<u64>,
+    on_ready: impl FnOnce(serde_json::Value),
+    on_progress: impl FnMut(serde_json::Value),
+) -> Result<serde_json::Value> {
     if req.list {
         if req.status_file.is_some() {
             bail!("--status-file cannot be used with --list");
         }
-        return run_record_with_window_options_inner(
+        return run_record_observed_inner(
             req,
             follow_window_resize,
             window_restore_ms,
             on_ready,
+            on_progress,
         );
     }
     let recording_id = format!(
@@ -356,8 +377,11 @@ pub fn run_record_with_window_options(
             }),
         )?;
     }
-    let result =
-        run_record_with_window_options_inner(req, follow_window_resize, window_restore_ms, |ready| {
+    let result = run_record_observed_inner(
+        req,
+        follow_window_resize,
+        window_restore_ms,
+        |ready| {
             if let Some(status) = status.as_mut() {
                 let _ = status.write(
                     "ready",
@@ -370,7 +394,9 @@ pub fn run_record_with_window_options(
                 );
             }
             on_ready(ready);
-        });
+        },
+        on_progress,
+    );
     match result {
         Ok(mut report) => {
             report["capture"]["recording_id"] = recording_id.clone().into();
@@ -454,11 +480,12 @@ impl LifecycleStatus {
     }
 }
 
-fn run_record_with_window_options_inner(
+fn run_record_observed_inner(
     req: &RecordRequest,
     follow_window_resize: bool,
     window_restore_ms: Option<u64>,
     on_ready: impl FnOnce(serde_json::Value),
+    mut on_progress: impl FnMut(serde_json::Value),
 ) -> Result<serde_json::Value> {
     let setup_start = Instant::now();
     if let Some(ms) = window_restore_ms {
@@ -549,14 +576,8 @@ fn run_record_with_window_options_inner(
         .context("Create temporary recording file")?;
     let tmp_video_path = tmp_video.path().to_path_buf();
 
-    // Install Ctrl-C handler for clean stop.
-    let interrupted = Arc::new(OnceLock::new());
-    {
-        let flag = Arc::clone(&interrupted);
-        let _ = ctrlc::set_handler(move || {
-            let _ = flag.set(Instant::now());
-        });
-    }
+    let controls = control::RecordingControl::install()?;
+    let interrupted = controls.interrupted();
 
     #[cfg(windows)]
     let _high_res_timer = windows::HighResTimerGuard::acquire();
@@ -580,6 +601,8 @@ fn run_record_with_window_options_inner(
     let cap_stop = Arc::clone(&stop_capture);
     let cap_shared = Arc::clone(&shared);
     let cap_system_audio = req.system_audio;
+    let startup_deadline =
+        Instant::now() + FIRST_FRAME_TIMEOUT + restore_budget.unwrap_or_default();
     let capture_thread = std::thread::Builder::new()
         .name("stagecut-capture".to_string())
         .spawn(move || {
@@ -654,6 +677,7 @@ fn run_record_with_window_options_inner(
             {
                 let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
                 st.observed = 1;
+                st.last_window_poll = windows_window.then_some(Duration::ZERO);
             }
             if init_tx
                 .send(Ok((
@@ -691,130 +715,73 @@ fn run_record_with_window_options_inner(
                     next_poll_at =
                         (next_poll_at + capture_interval).max(now + capture_interval / 4);
                 }
+                // Never hold the queue lock while entering the native backend.
                 let result = session.next_frame();
-                if let Some(budget) = restore_budget {
-                    let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
-                    let at = rec_start.elapsed();
-                    let remaining = st.gaps.remaining(at, budget);
-                    if remaining.is_zero()
-                        || cap_interrupted.get().is_some()
-                        || cap_stop.load(Ordering::SeqCst)
-                        || max_duration.is_some_and(|limit| at >= limit)
-                    {
-                        break;
-                    }
-                    match result {
-                        Ok(CapturedFrame::Pending) => continue,
-                        Ok(CapturedFrame::Image(img)) if img.dimensions() == orig_dims => {
-                            st.push(at, fps, crop_to_even(img, enc_w, enc_h));
-                            continue;
-                        }
-                        Ok(CapturedFrame::Image(_)) => st.gaps.end(at, "window_resized"),
-                        Ok(CapturedFrame::SourceEnded) => st.ended_at = Some(at),
-                        Err(e) => {
-                            #[cfg(windows)]
-                            if let Some(pause) = e.downcast_ref::<windows::restore::Paused>() {
-                                st.gaps.pause(at, pause.0);
-                                drop(st);
-                                std::thread::sleep(Duration::from_millis(8).min(remaining));
-                                continue;
-                            }
-                            st.gaps.end(at, "window_capture_failed");
-                            st.partial_warning = Some(e.to_string());
-                        }
-                    }
-                    cap_stop.store(true, Ordering::SeqCst);
+                let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
+                let at = rec_start.elapsed();
+                if cap_interrupted.get().is_some()
+                    || cap_stop.load(Ordering::Acquire)
+                    || max_duration.is_some_and(|limit| at >= limit)
+                    || restore_budget.is_some_and(|budget| st.gaps.remaining(at, budget).is_zero())
+                    || !st.poll_complete(at)
+                {
                     break;
                 }
                 match result {
                     Ok(CapturedFrame::Pending) => continue,
-                    Ok(CapturedFrame::SourceEnded) => {
-                        cap_stop.store(true, Ordering::SeqCst);
-                        let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
-                        // Read elapsed time under the lock so the stop loop cannot
-                        // observe a later duration cutoff before ended_at is published.
-                        st.ended_at = Some(rec_start.elapsed());
-                        break;
+                    Ok(CapturedFrame::Image(img)) if img.dimensions() == orig_dims => {
+                        st.push(at, fps, crop_to_even(img, enc_w, enc_h));
+                        continue;
                     }
-                    Ok(CapturedFrame::Image(img)) => {
-                        let at = rec_start.elapsed();
-                        if max_duration.is_some_and(|limit| at >= limit)
-                            || cap_interrupted.get().is_some()
-                            || cap_stop.load(Ordering::SeqCst)
-                        {
-                            break;
-                        }
-                        if img.dimensions() != orig_dims {
-                            let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
-                            st.error = Some("Source resized during capture".to_string());
-                            break;
-                        }
-                        let even = crop_to_even(img, enc_w, enc_h);
-                        let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
-                        st.push(at, fps, even);
+                    Ok(CapturedFrame::Image(_)) if restore_budget.is_some() => {
+                        st.gaps.end(at, "window_resized");
                     }
+                    Ok(CapturedFrame::Image(_)) => {
+                        st.error = Some("Source resized during capture".into());
+                    }
+                    Ok(CapturedFrame::SourceEnded) => st.ended_at = Some(at),
                     Err(e) => {
-                        cap_stop.store(true, Ordering::SeqCst);
                         #[cfg(windows)]
-                        if let Some(hidden) = e.downcast_ref::<windows::HiddenWindow>() {
-                            // Stamp hidden_at under the same lock used by the stop loop
-                            // so cutoff publication and duration checks share one ordering.
-                            let hidden_at = {
-                                let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
-                                let now = rec_start.elapsed();
-                                st.hidden_at = Some(now);
-                                now
-                            };
-                            // Close WGC and its callbacks before the bounded
-                            // metadata-only check. Never resume this session.
-                            drop(session);
-                            let result = hidden.confirm(rec_start + hidden_at);
-                            let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
-                            match result {
-                                Ok(wait) => st.ended_at = Some(hidden_at + wait),
-                                Err(error) => st.error = Some(error.to_string()),
-                            }
-                            return;
+                        if let Some((pause, budget)) = e
+                            .downcast_ref::<windows::restore::Paused>()
+                            .zip(restore_budget)
+                        {
+                            st.gaps.pause(at, pause.0);
+                            let delay = Duration::from_millis(8).min(st.gaps.remaining(at, budget));
+                            drop(st);
+                            std::thread::sleep(delay);
+                            continue;
                         }
-                        let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
-                        st.error = Some(e.to_string());
-                        break;
+                        if restore_budget.is_some() {
+                            st.gaps.end(at, "window_capture_failed");
+                            st.partial_warning = Some(e.to_string());
+                        } else {
+                            #[cfg(windows)]
+                            if let Some(hidden) = e.downcast_ref::<windows::HiddenWindow>() {
+                                // Transfer only the pinned metadata. Confirmation must
+                                // not queue behind a potentially blocked WGC Close.
+                                st.hidden_at = Some(at);
+                                st.pending_hide = Some(hidden.clone());
+                                break;
+                            }
+                            st.error = Some(e.to_string());
+                        }
                     }
                 }
+                break;
             }
+
+            // Last hand-off precedes Drop, including WGC event removal and Close.
+            // The worker never touches the media writer or publishes files.
+            cap_shared.lock().unwrap_or_else(|e| e.into_inner()).sealed = true;
+            cap_stop.store(true, Ordering::Release);
+            drop(session);
         })
         .context("Spawn capture worker thread")?;
 
-    // Ensure the capture worker is always signaled and joined even on early errors.
-    struct CaptureWorkerGuard {
-        stop: Arc<AtomicBool>,
-        handle: Option<std::thread::JoinHandle<()>>,
-    }
-    impl CaptureWorkerGuard {
-        fn stop_and_join(&mut self) -> Result<()> {
-            self.stop.store(true, Ordering::SeqCst);
-            if let Some(handle) = self.handle.take() {
-                handle
-                    .join()
-                    .map_err(|_| anyhow!("Capture worker stopped unexpectedly"))?;
-            }
-            Ok(())
-        }
-    }
-    impl Drop for CaptureWorkerGuard {
-        fn drop(&mut self) {
-            let _ = self.stop_and_join();
-        }
-    }
-    let mut worker_guard = CaptureWorkerGuard {
-        stop: Arc::clone(&stop_capture),
-        handle: Some(capture_thread),
-    };
-
-    let (first_img, capture_mode, rec_start, first_wall, selected) = match init_rx.recv() {
-        Ok(res) => res?,
-        Err(_) => bail!("Capture worker exited before delivering its first frame"),
-    };
+    let worker = CaptureWorker::new(Arc::clone(&stop_capture), capture_thread);
+    let (first_img, capture_mode, rec_start, first_wall, selected) =
+        worker::startup(&init_rx, startup_deadline, || interrupted.get().is_some())?;
     let source = selected.source;
     #[cfg(windows)]
     let window_owner = selected.window_owner;
@@ -886,18 +853,16 @@ fn run_record_with_window_options_inner(
         on_ready(ready);
     });
 
-    let (stop, decision) = loop {
+    let decision = loop {
         let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(err) = st.error.take() {
             bail!("{err}");
         }
-        let worker_done = worker_guard
-            .handle
-            .as_ref()
-            .is_some_and(|h| h.is_finished());
+        let worker_done = worker.is_finished();
         let now = rec_start.elapsed();
         if let Some(stop) = st.stop(now, max_duration, interrupted_at(), restore_budget) {
-            break (st.gaps.video_stop(stop), stop);
+            stop_capture.store(true, Ordering::Release);
+            break stop;
         }
         if worker_done {
             bail!("Capture worker stopped unexpectedly");
@@ -917,9 +882,10 @@ fn run_record_with_window_options_inner(
             continue;
         };
         let wake = timeline::wake_at(tick, fps).min(max_duration.unwrap_or(Duration::MAX));
-        if now < wake {
+        if now < wake || !st.can_encode(wake) {
             drop(st);
-            std::thread::sleep((wake - now).min(Duration::from_millis(8)));
+            let poll = Duration::from_millis(8);
+            std::thread::sleep(wake.checked_sub(now).unwrap_or(poll).min(poll));
             continue;
         }
         let fresh = st.take(tick, None);
@@ -928,33 +894,73 @@ fn run_record_with_window_options_inner(
     };
     let ready = signal.is_none();
 
-    // Freeze the event and video cutoff before backend teardown.
-    let elapsed = stop.at;
-    stop_capture.store(true, Ordering::SeqCst);
-    #[cfg(windows)]
-    let events = {
-        let mut combined = pointer
-            .map(|p| p.finish(elapsed))
-            .transpose()?
-            .unwrap_or_default();
-        if let Some(k) = keys {
-            let mut shortcuts = k.finish(elapsed)?;
-            shortcuts.append(&mut combined);
-            combined = shortcuts;
-        }
-        combined.sort_by_key(|e| e["source_ms"].as_u64().unwrap_or(0));
-        combined
+    on_progress(serde_json::json!({
+        "phase": "stopping", "stop_reason": decision.reason, "at_ms": ms(decision.at),
+    }));
+    // Use one shared budget for all workers. A detached native call owns no
+    // references to this snapshot, encoder, temporary file or final report.
+    let shutdown_start = Instant::now();
+    let deadline = shutdown_start + SHUTDOWN_BUDGET;
+    let joined = worker.finish(deadline)?;
+    let mut st = {
+        let mut queue = shared.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *queue)
     };
-    #[cfg(not(windows))]
-    let events = Vec::new();
-    worker_guard.stop_and_join()?;
-
-    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(err) = st.error.take() {
         bail!("{err}");
     }
+    #[cfg(windows)]
+    if let Some(hidden) = st.pending_hide.take() {
+        let at = st.hidden_at.context("Missing window hide timestamp")?;
+        st.ended_at = Some(at + hidden.confirm(rec_start + at, || interrupted.get().is_some())?);
+    }
     let hide_wait = st.confirmed_hide_wait()?;
     let hidden_at = st.hidden_at;
+    let end = st.finish(decision, joined);
+    let stop = end.video;
+    let elapsed = stop.at;
+    let mut shutdown_warnings = Vec::new();
+    match end.worker {
+        WorkerExit::Joined => {}
+        WorkerExit::TeardownTimeout => shutdown_warnings.push(
+            "Capture handed off its final frames but native cleanup did not finish in time."
+                .to_owned(),
+        ),
+        WorkerExit::CaptureTimeout => shutdown_warnings.push(
+            "Capture did not acknowledge stop. Only the verified prefix was retained.".to_owned(),
+        ),
+    }
+    if stop.reason == "window_capture_stalled" {
+        shutdown_warnings.push("The window backend stopped responding. No frames were added for the unverified interval.".into());
+    }
+    #[cfg(windows)]
+    let (events, input_complete) = {
+        let mut combined = Vec::new();
+        let mut complete = true;
+        for result in [
+            keys.map(|k| k.finish(elapsed, deadline)),
+            pointer.map(|p| p.finish(elapsed, deadline)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            match result {
+                Ok(mut events) => combined.append(&mut events),
+                Err(error) => {
+                    shutdown_warnings.push(error.to_string());
+                    complete = false;
+                }
+            }
+        }
+        combined.sort_by_key(|e| e["source_ms"].as_u64().unwrap_or(0));
+        (combined, complete)
+    };
+    #[cfg(not(windows))]
+    let (events, input_complete) = (Vec::new(), true);
+    let shutdown_wait = shutdown_start.elapsed();
+    on_progress(serde_json::json!({
+        "phase": "draining", "worker": end.worker, "elapsed_ms": ms(elapsed),
+    }));
     // The source may have ended while the encoder was opening. Drain only
     // the real capture interval. Pending WGC polls and encoder time are not
     // new observations, and a late frame must not fill earlier empty slots.
@@ -963,6 +969,7 @@ fn run_record_with_window_options_inner(
     })?;
     let observed_frames = st.observed;
     let last_observed = st.last_at;
+    let last_window_poll = st.last_window_poll;
     let source_ended = st.ended_at;
     let gaps = std::mem::take(&mut st.gaps);
     let partial_warning = st.partial_warning.take();
@@ -975,7 +982,9 @@ fn run_record_with_window_options_inner(
     let encoded_source_frames = video.points.len() - duplicated_frames;
     let changed_frames = video.changes;
     let points = video.points;
+    on_progress(serde_json::json!({ "phase": "flushing", "frames": points.len() }));
     encoder.finish()?;
+    on_progress(serde_json::json!({ "phase": "verifying", "frames": points.len() }));
     let verified = verify_timeline(
         &tmp_video_path,
         enc_w,
@@ -999,6 +1008,15 @@ fn run_record_with_window_options_inner(
         verified.duration_ms,
     );
     warnings.extend(end_warning);
+    warnings.extend(shutdown_warnings);
+    let outcome = if interrupted.get().is_some() {
+        warnings.push("Recording was interrupted. Only verified media was saved.".to_string());
+        Outcome::Interrupted
+    } else if !input_complete {
+        Outcome::Partial
+    } else {
+        end.outcome
+    };
     if let Some(detail) = partial_warning {
         warnings.push(format!(
             "Window capture stopped. Kept the verified portion. {detail}"
@@ -1047,6 +1065,15 @@ fn run_record_with_window_options_inner(
     };
 
     let mut report = serde_json::to_value(report)?;
+    report["capture"]["outcome"] = serde_json::to_value(outcome)?;
+    report["capture"]["media_verified"] = true.into();
+    report["capture"]["shutdown"] = serde_json::json!({
+        "worker": end.worker,
+        "wait_ms": ms(shutdown_wait),
+        "input_complete": input_complete,
+        "control_attached": controls.attached,
+        "control_event": controls.cause(),
+    });
     report["capture"]["timing"] = serde_json::json!({
         "origin": "first_verified_frame",
         "first_frame_unix_ms": first_frame_unix_ms,
@@ -1054,6 +1081,7 @@ fn run_record_with_window_options_inner(
         "encoder_init_ms": ms(encoder_init),
         "first_encoded_ms": ms(first_encoded),
         "last_observed_ms": ms(last_observed),
+        "last_window_poll_ms": last_window_poll.map(ms),
         "window_hidden_ms": hidden_at.map(ms),
         "destruction_wait_ms": hide_wait.map(ms),
         "source_ended_ms": source_ended.map(ms),
@@ -1083,6 +1111,7 @@ fn run_record_with_window_options_inner(
         }
     }
     publish_capture(tmp_video, output, meta_path, &report)?;
+    on_progress(serde_json::json!({ "phase": "published", "outcome": outcome }));
     Ok(report)
 }
 
