@@ -291,6 +291,47 @@ second. After the initial sample, `changed_frames` and `unchanged_frames`
 distinguish pixel changes from identical samples. A static WGC window can
 produce a full-length recording with zero changes.
 
+## Wait for a hidden or minimized Windows window
+
+When a window may briefly disappear, set `--window-restore-ms` to a budget
+of 1–30000 ms per interruption. Supply its exact decimal HWND. StageCut
+never shows the window, activates it or searches for a replacement.
+
+~~~sh
+stagecut record --window WINDOW_ID --window-restore-ms 5000 --fps 30 --duration-ms 15000 -o restore.mp4 --json
+~~~
+
+If the window starts hidden, the budget runs through the first verified
+frame. This wait precedes video time zero. A timeout before that frame fails
+without publishing a file. The option requires a top-level window, a pinned
+owner thread and a lifetime watch. The recorder checks the HWND, PID, thread
+and window class, and retains the original WGC item throughout the take.
+With this option the JSON `stagecut_ready` event includes `source_pid` and
+`source_thread_id` alongside the existing `source_id` and `recorder_pid`.
+It never captures the screen as a fallback. Omit the option to keep the
+strict shutdown behavior above.
+
+During a gap, StageCut suspends input sampling and writes no video frames.
+It resumes only after a visible client produces a fresh, non-blank frame.
+The [WGC frame timestamp](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/screen-capture#acquire-capture-frames)
+must follow the visibility check. Playback may hold the last image across
+the missing time. The next frame keeps its position on the original clock.
+If the window closes before the next frame boundary, its final verified
+return can occupy one extra frame slot to avoid backdating it into the gap.
+The duration limit includes this time. Visibility changes and empty frames
+do not restart the budget.
+
+Read `capture.window_restore` in the final report or adjacent JSON. It lists
+the owner PID, thread ID, budget, startup wait and `gaps`. Each gap has
+`start_ms`, `end_ms`, `duration_ms`, `missing_ticks`, `reason`, `outcome` and
+`included_in_video`. Times are relative to the first verified frame.
+Missing ticks are absent frame slots at the requested fps and are counted
+separately from dropped observations. When the budget expires, identity
+becomes uncertain, the item closes or recording ends during a gap, StageCut
+publishes only the verified prefix. The final wait appears in the report
+outside the video. Check `capture.stop_reason` and `capture.warnings` even
+when the command succeeds.
+
 ## Follow a resizing window on Windows
 
 For a responsive tutorial, start with the widest layout and opt in to

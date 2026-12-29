@@ -1,4 +1,4 @@
-//! Once the bound window hides, stop using WGC. An application may destroy
+//! Default policy: once the window hides, stop using WGC. An application may destroy
 //! the HWND a little later while shutting down its WebViews.
 use super::{Source, WindowOwner};
 use anyhow::{ensure, Result};
@@ -79,6 +79,17 @@ fn check_generation(owner: WindowOwner, before: Option<WindowOwner>, exited: boo
 }
 
 impl WindowBinding {
+    pub(super) fn pinned(owner: WindowOwner) -> Result<Self> {
+        let thread = pin_thread(owner.thread);
+        ensure!(thread.is_some(), "Cannot pin the original window thread");
+        let binding = Self { owner, thread };
+        ensure!(
+            binding.current_owner()? == Some(owner),
+            "Capture window identity changed"
+        );
+        Ok(binding)
+    }
+
     pub(super) fn bind(source: &Source) -> Result<Self> {
         let owner = WindowOwner::bind(source)?;
         let thread = pin_thread(owner.thread);
