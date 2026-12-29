@@ -6,13 +6,17 @@
 //! `HWND` for windows) with Windows Graphics Capture for both HWNDs and
 //! per-monitor displays, falling back to cached GDI when WGC is unavailable.
 
+mod closing;
 mod window;
+pub(super) use closing::HiddenWindow;
 
 use crate::gestures::{Gestures, Thresholds};
 use crate::screenplay::{Button, Point, PointerModifier};
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
 use image::RgbaImage;
@@ -219,10 +223,10 @@ fn current_source_rect(source: &Source) -> Result<Option<(i32, i32, u32, u32)>> 
                 .map_err(|_| anyhow!("Invalid window id '{}'", source.id))?;
             let hwnd = HWND(raw_id as *mut c_void);
             unsafe {
-                if !IsWindow(Some(hwnd)).as_bool()
-                    || !IsWindowVisible(hwnd).as_bool()
-                    || IsIconic(hwnd).as_bool()
-                {
+                if IsIconic(hwnd).as_bool() {
+                    bail!("Capture window was minimized");
+                }
+                if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
                     return Ok(None);
                 }
                 let mut client = RECT::default();
@@ -310,7 +314,10 @@ impl WindowOwner {
     }
 
     fn focused(self) -> bool {
-        unsafe { GetForegroundWindow() }.0 as usize == self.handle && self.current()
+        let hwnd = HWND(self.handle as *mut _);
+        unsafe { GetForegroundWindow() }.0 as usize == self.handle
+            && self.current()
+            && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
     }
 
     fn client_bounds(self) -> Option<(i32, i32, u32, u32)> {
@@ -564,7 +571,7 @@ pub(super) struct KeySampler {
 }
 
 impl KeySampler {
-    pub fn start(owner: WindowOwner, start: std::time::Instant) -> Self {
+    pub fn start(owner: WindowOwner, start: std::time::Instant, stopped: Arc<AtomicBool>) -> Self {
         let (stop, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let mut keys = TutorialKeys {
@@ -572,6 +579,9 @@ impl KeySampler {
                 ..TutorialKeys::default()
             };
             loop {
+                if stopped.load(Ordering::SeqCst) {
+                    return Ok(keys);
+                }
                 keys.sample(owner, start.elapsed().as_millis() as u64);
                 match rx.recv_timeout(std::time::Duration::from_millis(8)) {
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -688,6 +698,7 @@ impl PointerSampler {
         enc_w: u32,
         enc_h: u32,
         show_keys: bool,
+        stopped: Arc<AtomicBool>,
     ) -> Self {
         let (stop, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -700,6 +711,9 @@ impl PointerSampler {
                 ..PointerTracker::default()
             };
             loop {
+                if stopped.load(Ordering::SeqCst) {
+                    return Ok(tracker);
+                }
                 tracker.sample(owner, enc_w, enc_h, start.elapsed().as_millis() as u64);
                 match rx.recv_timeout(std::time::Duration::from_millis(12)) {
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
