@@ -42,10 +42,57 @@ enum WgcTarget {
     Monitor,
 }
 
+type ClientRect = (i32, i32, u32, u32);
+
+// Time out only when geometry stops advancing while the surfaces disagree.
+#[derive(Default)]
+struct ResizeWait(Option<(ClientRect, Instant)>);
+
+impl ResizeWait {
+    fn observe(&mut self, region: ClientRect, now: Instant) -> Result<()> {
+        match self.0 {
+            Some((last, since)) if last == region => ensure!(
+                now.duration_since(since) < Duration::from_secs(3),
+                "Window resize did not settle"
+            ),
+            _ => self.0 = Some((region, now)),
+        }
+        Ok(())
+    }
+}
+
+fn client_area(
+    bounds: RECT,
+    region: ClientRect,
+    expected: (u32, u32),
+    follow: bool,
+) -> Result<Option<D3D11_BOX>> {
+    let (x, y, w, h) = region;
+    let fits = (w, h) == expected
+        && x >= bounds.left
+        && y >= bounds.top
+        && i64::from(x) + i64::from(w) <= i64::from(bounds.right)
+        && i64::from(y) + i64::from(h) <= i64::from(bounds.bottom);
+    if !fits {
+        ensure!(follow, "Window client area changed");
+        return Ok(None);
+    }
+    let left = (i64::from(x) - i64::from(bounds.left)) as u32;
+    let top = (i64::from(y) - i64::from(bounds.top)) as u32;
+    Ok(Some(D3D11_BOX {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+        front: 0,
+        back: 1,
+    }))
+}
+
 pub(super) struct WgcCapture {
     source: Source,
     canvas: Option<(u32, u32)>,
-    resizing_since: Option<Instant>,
+    resize_wait: ResizeWait,
     device: ID3D11Device,
     winrt: IDirect3DDevice,
     target: WgcTarget,
@@ -173,7 +220,7 @@ impl WgcCapture {
         let capture = Self {
             source,
             canvas: None,
-            resizing_since: None,
+            resize_wait: ResizeWait::default(),
             device,
             winrt,
             target,
@@ -210,7 +257,6 @@ impl WgcCapture {
     // No old-size frame or uninitialized texture margin may reach the encoder.
     fn resize_pool(&mut self, size: SizeInt32, width: u32, height: u32) -> Result<()> {
         ensure!(size.Width > 0 && size.Height > 0, "Window has no capture area");
-        self.resizing_since.get_or_insert_with(Instant::now);
         let staging = staging_texture(&self.device, width, height)?;
         self.pool.Recreate(
             &self.winrt,
@@ -228,7 +274,7 @@ impl WgcCapture {
     fn read_window_frame(
         &self,
         frame: Direct3D11CaptureFrame,
-        region: (i32, i32, u32, u32),
+        region: ClientRect,
     ) -> Result<Option<RgbaImage>> {
         let res = (|| -> Result<Option<RgbaImage>> {
             ensure!(
@@ -268,27 +314,15 @@ impl WgcCapture {
                 return Ok(None);
             }
             let bounds = bounds.context("Window capture dimensions do not match the native window")?;
-            let (x, y, w, h) = region;
-            ensure!(
-                w == self.source.width
-                    && h == self.source.height
-                    && x >= bounds.left
-                    && y >= bounds.top
-                    && i64::from(x) + i64::from(w) <= i64::from(bounds.right)
-                    && i64::from(y) + i64::from(h) <= i64::from(bounds.bottom),
-                "Window client area changed"
-            );
-            let left = (x - bounds.left) as u32;
-            let top = (y - bounds.top) as u32;
-            let area = D3D11_BOX {
-                left,
-                top,
-                right: left + w,
-                bottom: top + h,
-                front: 0,
-                back: 1,
+            let Some(area) = client_area(
+                bounds,
+                region,
+                (self.source.width, self.source.height),
+                self.canvas.is_some(),
+            )? else {
+                return Ok(None);
             };
-            self.copy_and_map(&texture, Some(&area), w, h).map(Some)
+            self.copy_and_map(&texture, Some(&area), region.2, region.3).map(Some)
         })();
         let _ = frame.Close();
         res
@@ -415,14 +449,8 @@ impl PlatformCaptureSession for WgcCapture {
                 };
                 ensure!(owner.current(), "Capture window identity changed");
                 let client_changed = (region.2, region.3) != (self.source.width, self.source.height);
-                if self.canvas.is_some() && client_changed {
-                    self.resizing_since.get_or_insert_with(Instant::now);
-                }
-                if let Some(start) = self.resizing_since {
-                    ensure!(
-                        start.elapsed() < Duration::from_secs(3),
-                        "Window resize did not settle"
-                    );
+                if self.canvas.is_some() && (client_changed || self.resize_wait.0.is_some()) {
+                    self.resize_wait.observe(region, Instant::now())?;
                 }
                 // Check if a frame is already queued before waiting.
                 let frame = match self.drain_latest_frame() {
@@ -445,6 +473,9 @@ impl PlatformCaptureSession for WgcCapture {
                         drop(frame);
                         ensure!(owner.current(), "Capture window identity changed");
                         self.resize_pool(size, region.2, region.3)?;
+                        // Receiving a changed compositor size is progress even
+                        // if Win32 already reported the final client region.
+                        self.resize_wait = ResizeWait(Some((region, Instant::now())));
                         return Ok(CapturedFrame::Pending);
                     }
                 }
@@ -453,10 +484,10 @@ impl PlatformCaptureSession for WgcCapture {
                 let after = current_source_rect(&self.source)?;
                 if let Some(canvas) = self.canvas {
                     let Some(img) = img.filter(|_| after == Some(region)) else {
-                        self.resizing_since.get_or_insert_with(Instant::now);
+                        self.resize_wait.observe(region, Instant::now())?;
                         return Ok(CapturedFrame::Pending);
                     };
-                    self.resizing_since = None;
+                    self.resize_wait = ResizeWait::default();
                     return Ok(CapturedFrame::Image(super::super::fit::fit_window(
                         img, canvas,
                     )));
@@ -494,5 +525,34 @@ impl Drop for WgcCapture {
         let _ = self.pool.RemoveFrameArrived(self.token);
         let _ = self.session.Close();
         let _ = self.pool.Close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moving_the_window_before_readback_discards_stale_client_coordinates_only_when_enabled() {
+        let bounds = RECT { left: 200, top: 100, right: 1016, bottom: 738 };
+        let stale = (108, 130, 800, 600);
+        assert!(client_area(bounds, stale, (800, 600), true).unwrap().is_none());
+        assert!(client_area(bounds, stale, (800, 600), false).is_err());
+        let valid = (208, 130, 800, 600);
+        let crop = client_area(bounds, valid, (800, 600), true).unwrap().unwrap();
+        assert_eq!((crop.left, crop.top, crop.right, crop.bottom), (8, 30, 808, 630));
+    }
+
+    #[test]
+    fn long_drag_keeps_making_progress_but_stalled_geometry_times_out() {
+        let start = Instant::now();
+        let mut wait = ResizeWait::default();
+        for second in 0..=6 {
+            let region = (0, 0, 800 + second as u32, 600);
+            wait.observe(region, start + Duration::from_secs(second)).unwrap();
+        }
+        let last = (0, 0, 806, 600);
+        wait.observe(last, start + Duration::from_secs(8)).unwrap();
+        assert!(wait.observe(last, start + Duration::from_secs(9)).is_err());
     }
 }
