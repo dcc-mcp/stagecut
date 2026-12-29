@@ -187,6 +187,10 @@ enum Command {
         #[arg(long, requires = "window")]
         show_pointer: bool,
 
+        /// Fit a resizing Windows window inside the initial video frame (WGC only)
+        #[arg(long, requires = "window", conflicts_with = "show_pointer")]
+        follow_window_resize: bool,
+
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
 
@@ -1024,6 +1028,7 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             system_audio,
             show_keys,
             show_pointer,
+            follow_window_resize,
             output,
             fps,
             duration_ms,
@@ -1042,7 +1047,11 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
                 duration_ms,
                 cursor,
             };
-            let result = run_record(&req)?;
+            let result = if follow_window_resize {
+                stagecut::record::run_resizable_window_record(&req)?
+            } else {
+                run_record(&req)?
+            };
             emit_json(&result, compact)?;
         }
         Command::Screenshot {

@@ -245,7 +245,7 @@ fn current_source_rect(source: &Source) -> Result<Option<(i32, i32, u32, u32)>> 
 }
 
 pub fn capture_frame(source: &Source, cursor: CursorMode) -> Result<RgbaImage> {
-    let mut session = start_session(source.clone(), cursor)?;
+    let mut session = start_session(source.clone(), cursor, false)?;
     let started = std::time::Instant::now();
     let mut fallback: Option<(std::time::Instant, RgbaImage)> = None;
     let repaint_grace = std::time::Duration::from_millis(500);
@@ -518,6 +518,7 @@ impl PlatformCaptureSession for MonitorCapture {
 pub fn start_session(
     source: Source,
     cursor: CursorMode,
+    follow_window_resize: bool,
 ) -> Result<Box<dyn PlatformCaptureSession>> {
     match source.kind {
         SourceKind::Screen => {
@@ -534,7 +535,9 @@ pub fn start_session(
                 gdi: None,
             }))
         }
-        SourceKind::Window => Ok(Box::new(window::WgcCapture::open_window(source, cursor)?)),
+        SourceKind::Window => Ok(Box::new(window::WgcCapture::open_window(
+            source, cursor, follow_window_resize,
+        )?)),
     }
 }
 
