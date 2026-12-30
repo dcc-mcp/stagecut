@@ -139,14 +139,31 @@ def _ffmpeg_dir_for_runtime(runtime_dir: Path) -> Path | None:
     return None
 
 
+def _ffmpeg_dir_for_binary(binary: Path) -> Path | None:
+    """Find a co-located or adjacent runtime for an explicitly selected binary."""
+    candidates = [
+        binary.parent,
+        binary.parent / "lib",
+        binary.parent / "runtime",
+        binary.parent.parent / "lib",
+        binary.parent.parent / "runtime",
+        binary.parent.parent / "runtime" / "stagecut-windows-x64",
+    ]
+    for candidate in candidates:
+        ffmpeg_dir = _ffmpeg_dir_for_runtime(candidate)
+        if ffmpeg_dir is not None:
+            return ffmpeg_dir
+    return None
+
+
 def resolve_binary(install_dir: Path | None = None) -> tuple[Path | None, Path | None, str | None]:
     """Locate (binary_path, ffmpeg_dir, source_label) cleanly."""
     exe = _exe_name()
     env_bin = os.environ.get("STAGECUT_BIN", "").strip()
     if env_bin:
-        p = Path(env_bin)
+        p = Path(env_bin).resolve()
         if p.is_file():
-            return p, _ffmpeg_dir_for_runtime(p.parent), "env:STAGECUT_BIN"
+            return p, _ffmpeg_dir_for_binary(p), "env:STAGECUT_BIN"
 
     candidates: list[tuple[Path, str]] = [
         (SKILL_ROOT / "runtime" / exe, "skill-runtime"),

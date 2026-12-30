@@ -41,6 +41,7 @@ mod tests {
             fps: None,
             duration_ms: None,
             cursor: None,
+            status_file: None,
         };
         assert!(run_resizable_window_record(&request).is_err());
         request.screen = None;

@@ -28,22 +28,11 @@ New-Item -ItemType Directory -Force -Path $RuntimeDir | Out-Null
 Copy-Item -Force (Join-Path $TargetDir "release\stagecut.exe") (Join-Path $RuntimeDir "stagecut.exe")
 
 if ($FfmpegSourceDir -and (Test-Path $FfmpegSourceDir)) {
-    $dlls = @(
-        "avcodec-62.dll",
-        "avdevice-62.dll",
-        "avfilter-11.dll",
-        "avformat-62.dll",
-        "avutil-60.dll",
-        "swresample-6.dll",
-        "swscale-9.dll",
-        "libopus-0.dll",
-        "libwinpthread-1.dll"
-    )
-    foreach ($dll in $dlls) {
-        $src = Join-Path $FfmpegSourceDir $dll
-        if (Test-Path $src) {
-            Copy-Item -Force $src (Join-Path $RuntimeDir $dll)
-        }
+    # Copy the complete Windows runtime directory. FFmpeg's transitive DLL set
+    # can change between toolchain versions, so a handwritten allowlist can
+    # produce a bundle that loads the main DLLs but fails to expose an encoder.
+    Get-ChildItem -LiteralPath $FfmpegSourceDir -Filter "*.dll" -File | ForEach-Object {
+        Copy-Item -Force $_.FullName (Join-Path $RuntimeDir $_.Name)
     }
 }
 

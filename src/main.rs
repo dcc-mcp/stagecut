@@ -205,6 +205,10 @@ enum Command {
         /// Include the host cursor in the footage or hide it
         #[arg(long, value_enum)]
         cursor: Option<CursorMode>,
+
+        /// Write append-only lifecycle events for controllers waiting on capture readiness
+        #[arg(long, value_name = "JSONL")]
+        status_file: Option<PathBuf>,
     },
 
     /// Capture a screen or window directly to PNG
@@ -1035,6 +1039,7 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             fps,
             duration_ms,
             cursor,
+            status_file,
         } => {
             let req = RecordRequest {
                 list,
@@ -1048,6 +1053,7 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
                 fps,
                 duration_ms,
                 cursor,
+                status_file,
             };
             let result = run_record_with_ready(&req, follow_window_resize, |ready| {
                 if compact {

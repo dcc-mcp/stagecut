@@ -36,11 +36,13 @@ and CUA both report activity. If the worker excludes its overlay from capture,
 describe the recording as host-only. Label any separate renderer replay with
 its source and timing.
 
-On Windows, StageCut samples the visible desktop region inside the specified
-window. An overlapping app can enter the recording. Take a scoped DCC-CUA
-host snapshot using the normal clean capture handoff, finish the
-host observation, then attach the panel actor. Activate the host and inspect a
-StageCut sample before the take:
+On Windows, StageCut captures the selected HWND client area with Windows
+Graphics Capture. Capture and input have separate contracts. A target can be
+captured while it is not foreground, but physical DCC-CUA input requires the
+same exact target to be foreground and unobscured. A separate popup may be
+outside the selected client area. Take a scoped DCC-CUA host snapshot using the
+normal clean capture handoff, finish the host observation, then attach the
+panel actor. Activate the host and inspect a StageCut sample before the take:
 
 ```bash
 stagecut screenshot --window HOST_HWND -o host-sample.png --json
@@ -55,8 +57,15 @@ companion-layer footage.
 ## Capture and edit
 
 ```bash
-stagecut record --window WINDOW_ID --duration-ms 20000 -o raw.mp4 --json
+stagecut record --window WINDOW_ID --duration-ms 20000 \
+  --status-file raw.status.jsonl -o raw.mp4 --json
 ```
+
+When a controller needs to wait for a safe first frame, watch the status file.
+The `ready` event is published only after a non-uniform first frame has reached
+the encoder. It carries the `first_verified_frame` time origin. Do not send
+input on a fixed sleep or because the output path exists. The `stopped` event
+is the final receipt and the `failed` event is terminal.
 
 - Once capture is running, make scene changes with typed `dccmcp call` operations,
   and yield between calls so docked panels (Outliner, Channel Box, Layer Editor)
@@ -71,6 +80,13 @@ stagecut record --window WINDOW_ID --duration-ms 20000 -o raw.mp4 --json
   `dccmcp ui-control recording-start` and `recording-stop` on the same scoped
   session. Match its clock origin and coordinates to the StageCut clip before
   adding supported events to the screenplay.
+- Prefer the DCC-CUA native recording path when confirmed input, target-process
+  audio, and exact provenance are required together. Its `recording_state`
+  reports `ready` after the first encoded frame and exposes bounded live input
+  counters. Its finalized manifest contains the hashed
+  `dcc-cua-native-input-v1` sidecar that `stagecut import-cua` verifies before
+  adding gestures. Never infer clicks from pixels when the native sidecar is
+  available.
 - Show a DCC Buddy pet only during an explicit, active MCP or CUA
   dispatch. Ordinary conversation keeps the human portrait. A running
   daemon or recording request alone never qualifies. Anchor feedback to the

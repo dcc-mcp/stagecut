@@ -1,6 +1,6 @@
 @echo off
 setlocal
-if defined STAGECUT_BIN if exist "%STAGECUT_BIN%" goto run
+if defined STAGECUT_BIN if exist "%STAGECUT_BIN%" goto env_bin
 
 set "SCRIPT_DIR=%~dp0"
 for %%I in ("%SCRIPT_DIR%..") do set "SKILL_ROOT=%%~fI"
@@ -44,6 +44,14 @@ if exist "%USERPROFILE%\.local\bin\stagecut.exe" (
 
 echo stagecut.exe not found. Install an offline skills bundle or runtime from https://github.com/dcc-mcp/stagecut/releases, or set STAGECUT_BIN. 1>&2
 exit /b 127
+
+:env_bin
+for %%I in ("%STAGECUT_BIN%") do set "STAGECUT_BIN_DIR=%%~dpI"
+if not defined STAGECUT_FFMPEG_DIR if exist "%STAGECUT_BIN_DIR%avutil-60.dll" set "STAGECUT_FFMPEG_DIR=%STAGECUT_BIN_DIR%"
+if not defined STAGECUT_FFMPEG_DIR if exist "%STAGECUT_BIN_DIR%lib\avutil-60.dll" set "STAGECUT_FFMPEG_DIR=%STAGECUT_BIN_DIR%lib"
+if not defined STAGECUT_FFMPEG_DIR if exist "%STAGECUT_BIN_DIR%runtime\avutil-60.dll" set "STAGECUT_FFMPEG_DIR=%STAGECUT_BIN_DIR%runtime"
+if not defined STAGECUT_FFMPEG_DIR if exist "%STAGECUT_BIN_DIR%..\runtime\avutil-60.dll" set "STAGECUT_FFMPEG_DIR=%STAGECUT_BIN_DIR%..\runtime"
+goto run
 
 :run
 "%STAGECUT_BIN%" %*
