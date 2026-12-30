@@ -24,6 +24,20 @@ and the command's help before choosing flags.
 - **Linux**: X11 (`x11rb`) root/window enumeration (`_NET_WM_NAME` / `WM_NAME` + `translate_coordinates`) and frame capture. Under headless CI, run under `xvfb-run -a`.
 - **macOS**: Screen Recording permission check (`stagecut record --list --request-permission`) and CoreGraphics per-display (`CGDisplayCreateImage`) / per-window (`CGWindowListCreateImage`) capture for multi-monitor and Retina setups. Grant Screen Recording permission outside any App Sandbox for best results.
 
+On Windows, opt in with `record --window WINDOW_ID --window-restore-ms 5000`
+when the exact HWND may start hidden or briefly minimize. The budget is
+1–30000 ms per interruption. Wait for `stagecut_ready` before relying on the
+take. Read piped stdout and stderr concurrently. Save stderr as it arrives
+so the last `stagecut_finalization` phase survives a timeout. Require exit 0,
+`capture.outcome == "completed"` and `capture.media_verified == true` for a
+complete take. Partial and interrupted files can be playable and still
+have a nonzero exit code. Check `capture.stop_reason`, `capture.shutdown`,
+`capture.warnings` and `capture.window_restore.gaps`.
+Each interval reports missing time on the original clock. A player can hold
+the last image there. Never claim those intervals as recorded actions.
+An unresolved final gap is excluded from the video. Without the flag,
+minimization still fails and the strict shutdown checks apply.
+
 The Windows sampler tracks each mouse button independently. It scales system
 drag and double-click thresholds into encoded pixels. A stationary press of
 500 ms or longer counts as a hold. Once movement passes the drag threshold,

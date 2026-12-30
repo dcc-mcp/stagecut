@@ -43,6 +43,8 @@ enum WgcTarget {
     Monitor,
 }
 
+const POOL_DEPTH: i32 = 2;
+
 type ClientRect = (i32, i32, u32, u32);
 
 fn invalid_window_handle(error: &anyhow::Error) -> bool {
@@ -220,6 +222,15 @@ fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext, bool)> {
 impl WgcCapture {
     pub fn open_window(source: Source, cursor: CursorMode, follow_resize: bool) -> Result<Self> {
         let bound = WindowBinding::bind(&source)?;
+        Self::open_bound_window(source, cursor, follow_resize, bound)
+    }
+
+    pub(super) fn open_bound_window(
+        source: Source,
+        cursor: CursorMode,
+        follow_resize: bool,
+        bound: WindowBinding,
+    ) -> Result<Self> {
         let hwnd = HWND(bound.owner.handle as *mut _);
         ensure!(
             GraphicsCaptureSession::IsSupported()?,
@@ -263,7 +274,7 @@ impl WgcCapture {
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
+            POOL_DEPTH,
             size,
         )?;
         let session = pool.CreateCaptureSession(&item)?;
@@ -278,7 +289,7 @@ impl WgcCapture {
         };
         let staging = staging_texture(&device, staging_w, staging_h)?;
 
-        let (tx, ready) = sync_channel(2);
+        let (tx, ready) = sync_channel(POOL_DEPTH as usize);
         let token = pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
             let _ = tx.try_send(());
             Ok(())
@@ -313,11 +324,17 @@ impl WgcCapture {
         Ok(capture)
     }
 
-    /// Drain all queued frames from the pool, closing stale intermediate frames
-    /// and returning only the freshest compositor frame.
+    /// Drain at most one pool's worth. A producer refilling released slots
+    /// cannot starve cancellation or the next native identity check.
     fn drain_latest_frame(&self) -> Option<Direct3D11CaptureFrame> {
         let mut latest: Option<Direct3D11CaptureFrame> = None;
-        while let Ok(frame) = self.pool.TryGetNextFrame() {
+        for _ in 0..POOL_DEPTH {
+            if self.closed() {
+                break;
+            }
+            let Ok(frame) = self.pool.TryGetNextFrame() else {
+                break;
+            };
             if let Some(stale) = latest.replace(frame) {
                 let _ = stale.Close();
             }
@@ -353,7 +370,7 @@ impl WgcCapture {
         self.pool.Recreate(
             &self.winrt,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
+            POOL_DEPTH,
             size,
         )?;
         self.size = size;
@@ -367,6 +384,7 @@ impl WgcCapture {
         &self,
         frame: Direct3D11CaptureFrame,
         region: ClientRect,
+        restoring: bool,
     ) -> Result<Option<RgbaImage>> {
         let res = (|| -> Result<Option<RgbaImage>> {
             ensure!(
@@ -402,7 +420,8 @@ impl WgcCapture {
             });
             // A Win32 resize may precede the corresponding DWM frame.
             // Discard the mismatched frame, never crop it with the new bounds.
-            if self.canvas.is_some() && bounds.is_none() {
+            let wait_for_geometry = self.canvas.is_some() || restoring;
+            if wait_for_geometry && bounds.is_none() {
                 return Ok(None);
             }
             let bounds =
@@ -411,7 +430,7 @@ impl WgcCapture {
                 bounds,
                 region,
                 (self.source.width, self.source.height),
-                self.canvas.is_some(),
+                wait_for_geometry,
             )?
             else {
                 return Ok(None);
@@ -541,6 +560,29 @@ impl PlatformCaptureSession for WgcCapture {
     }
 
     fn next_frame(&mut self) -> Result<CapturedFrame> {
+        self.next_frame_since(None)
+    }
+}
+
+impl WgcCapture {
+    pub(super) fn closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn prepare_resume(&mut self) -> Result<()> {
+        // Re-arm only the existing pool, never the session or item. This
+        // drops queued surfaces and releases buffer slots held during hide.
+        self.window_frames.resize_wait = ResizeWait::default();
+        self.pool.Recreate(
+            &self.winrt,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            POOL_DEPTH,
+            self.size,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn next_frame_since(&mut self, after_qpc: Option<i64>) -> Result<CapturedFrame> {
         match &self.target {
             WgcTarget::Window(bound) => {
                 let owner = bound.owner;
@@ -571,6 +613,22 @@ impl PlatformCaptureSession for WgcCapture {
                         },
                     },
                 };
+                if let Some(after) = after_qpc {
+                    // The pool may still contain a pre-minimize or hidden
+                    // surface. Check its compositor time before mapping it.
+                    let size = frame.ContentSize()?;
+                    if frame.SystemRelativeTime()?.Duration <= after
+                        || size.Width <= 0
+                        || size.Height <= 0
+                        || (self.canvas.is_none()
+                            && (client_changed
+                                || size != self.size
+                                || self.item.Size()? != self.size))
+                    {
+                        frame.Close()?;
+                        return Ok(CapturedFrame::Pending);
+                    }
+                }
                 if self.canvas.is_some() {
                     let size = frame.ContentSize()?;
                     if size != self.size || client_changed {
@@ -586,13 +644,20 @@ impl PlatformCaptureSession for WgcCapture {
                         return Ok(CapturedFrame::Pending);
                     }
                 }
-                let img = match self.read_window_frame(frame, region) {
+                let img = match self.read_window_frame(frame, region, after_qpc.is_some()) {
                     Err(e) if invalid_window_handle(&e) && already_destroyed(owner) => {
                         return self.window_frames.destroyed();
                     }
                     result => result?,
                 };
                 let after = self.window_region(bound)?;
+                if after_qpc.is_some()
+                    && after.is_some()
+                    && (after != Some(region)
+                        || img.as_ref().is_none_or(super::super::is_uniform_frame))
+                {
+                    return Ok(CapturedFrame::Pending);
+                }
                 self.window_frames
                     .finish_readback(region, after, img, self.canvas)
             }

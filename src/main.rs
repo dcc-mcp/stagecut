@@ -44,7 +44,7 @@ use stagecut::qa::{
     render_review_strip_from_story, render_review_strip_from_video,
 };
 use stagecut::record::{
-    run_record_with_ready, run_screenshot, CursorMode, RecordRequest, ScreenshotRequest,
+    run_record_observed, run_screenshot, CursorMode, RecordRequest, ScreenshotRequest,
 };
 use stagecut::screenplay::{
     load_screenplay, screenplay_schema, CaptionPosition, CaptionTheme, ColorPreset, DesktopPreset,
@@ -192,6 +192,15 @@ enum Command {
         /// Fit a resizing Windows window inside the initial video frame (WGC only)
         #[arg(long, requires = "window", conflicts_with = "show_pointer")]
         follow_window_resize: bool,
+
+        /// Wait up to 1..30000 ms for the same Windows window to return. Report missing frames.
+        #[arg(
+            long,
+            requires = "window",
+            conflicts_with_all = ["list", "screen"],
+            value_parser = clap::value_parser!(u64).range(1..=30_000)
+        )]
+        window_restore_ms: Option<u64>,
 
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
@@ -869,6 +878,33 @@ struct DoctorReport {
     update: Option<update::Status>,
 }
 
+#[derive(Debug)]
+struct RecordingInterrupted;
+
+impl std::fmt::Display for RecordingInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Recording interrupted. Saved a verified prefix only.")
+    }
+}
+
+impl std::error::Error for RecordingInterrupted {}
+
+fn require_complete_recording(report: &serde_json::Value) -> Result<()> {
+    let capture = &report["capture"];
+    if capture["media_verified"] != true {
+        anyhow::bail!("Recording was not verified");
+    }
+    match capture["outcome"].as_str() {
+        Some("completed") => Ok(()),
+        Some("interrupted") => Err(RecordingInterrupted.into()),
+        Some("partial") => anyhow::bail!(
+            "Only a partial recording was saved ({})",
+            capture["stop_reason"].as_str().unwrap_or("unknown")
+        ),
+        _ => anyhow::bail!("Recording completion was not confirmed"),
+    }
+}
+
 fn emit_json<T: Serialize>(value: &T, compact: bool) -> Result<()> {
     let text = if compact {
         serde_json::to_string(value)?
@@ -1035,6 +1071,7 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             show_keys,
             show_pointer,
             follow_window_resize,
+            window_restore_ms,
             output,
             fps,
             duration_ms,
@@ -1055,14 +1092,27 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
                 cursor,
                 status_file,
             };
-            let result = run_record_with_ready(&req, follow_window_resize, |ready| {
-                if compact {
-                    eprintln!("{}", serde_json::json!({ "stagecut_ready": ready }));
-                } else {
-                    eprintln!("StageCut ready: first frame accepted by the encoder.");
-                }
-            })?;
+            let result = run_record_observed(
+                &req,
+                follow_window_resize,
+                window_restore_ms,
+                |ready| {
+                    if compact {
+                        eprintln!("{}", serde_json::json!({ "stagecut_ready": ready }));
+                    } else {
+                        eprintln!("StageCut ready: first frame accepted by the encoder.");
+                    }
+                },
+                |event| {
+                    if compact {
+                        eprintln!("{}", serde_json::json!({ "stagecut_finalization": event }));
+                    }
+                },
+            )?;
             emit_json(&result, compact)?;
+            if !list {
+                require_complete_recording(&result)?;
+            }
         }
         Command::Screenshot {
             screen,
@@ -1566,9 +1616,9 @@ fn relative_path_from(base: &std::path::Path, target: &std::path::Path) -> std::
     let target_parts = norm(target);
     // Different Windows drive roots have no relative path between them.
     if base_parts.first() != target_parts.first()
-        && base_parts
-            .first()
-            .is_some_and(|root| root.to_string_lossy().len() == 2 && root.to_string_lossy().ends_with(':'))
+        && base_parts.first().is_some_and(|root| {
+            root.to_string_lossy().len() == 2 && root.to_string_lossy().ends_with(':')
+        })
     {
         return target.to_path_buf();
     }
@@ -1982,7 +2032,11 @@ fn main() -> ExitCode {
             } else {
                 eprintln!("stagecut: {msg}");
             }
-            ExitCode::FAILURE
+            if err.is::<RecordingInterrupted>() {
+                ExitCode::from(130)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
@@ -1992,10 +2046,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recording_exit_requires_verified_completed_media_even_when_a_file_was_saved() {
+        let report = |outcome, verified| {
+            serde_json::json!({
+                "capture": {"outcome": outcome, "media_verified": verified, "stop_reason": "duration"}
+            })
+        };
+        assert!(require_complete_recording(&report("completed", true)).is_ok());
+        assert!(require_complete_recording(&report("completed", false)).is_err());
+        assert!(require_complete_recording(&report("partial", true)).is_err());
+        assert!(require_complete_recording(&report("interrupted", true))
+            .unwrap_err()
+            .is::<RecordingInterrupted>());
+        assert!(require_complete_recording(&serde_json::json!({})).is_err());
+    }
+
+    #[test]
+    fn restore_budget_is_explicit_bounded_and_window_only() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["stagecut", "record"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        for value in ["1", "30000"] {
+            assert!(matches!(
+                parse(&["--window", "123", "--window-restore-ms", value])
+                    .unwrap()
+                    .command,
+                Command::Record {
+                    window_restore_ms: Some(_),
+                    ..
+                }
+            ));
+        }
+        for value in ["0", "30001", "-1", "invalid"] {
+            assert!(parse(&["--window", "123", "--window-restore-ms", value]).is_err());
+        }
+        assert!(parse(&["--list", "--window-restore-ms", "1"]).is_err());
+        assert!(parse(&["--screen", "0", "--window-restore-ms", "1"]).is_err());
+    }
+
+    #[test]
     fn short_window_example_selects_exact_window_and_json_notifications() {
         let cli = Cli::try_parse_from([
-            "stagecut", "record", "--window", "12345", "--fps", "30",
-            "--duration-ms", "15000", "-o", "dialog.mp4", "--json",
+            "stagecut",
+            "record",
+            "--window",
+            "12345",
+            "--fps",
+            "30",
+            "--duration-ms",
+            "15000",
+            "-o",
+            "dialog.mp4",
+            "--json",
         ])
         .unwrap();
         assert!(cli.json);
@@ -2003,6 +2109,7 @@ mod tests {
             cli.command,
             Command::Record {
                 window: Some(ref id),
+                window_restore_ms: None,
                 screen: None,
                 list: false,
                 fps: Some(30),
@@ -2056,7 +2163,10 @@ mod tests {
     #[test]
     fn relative_path_from_keeps_absolute_target_across_drives() {
         let target = std::path::Path::new("D:/media/source.webm");
-        assert_eq!(relative_path_from(std::path::Path::new("C:/a/b"), target), target);
+        assert_eq!(
+            relative_path_from(std::path::Path::new("C:/a/b"), target),
+            target
+        );
     }
 
     #[test]

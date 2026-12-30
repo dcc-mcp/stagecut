@@ -251,6 +251,9 @@ See [framing, spotlights and masks](plugins/stagecut/skills/stagecut/references/
 ## Record a short-lived window
 
 Use a fresh stderr log for each take, or read stderr as a live stream.
+When piping both outputs, drain stdout and stderr concurrently until EOF.
+A controller that waits for process exit before reading a full pipe can
+block the writer. Keep the stderr log as it arrives, even on a timeout.
 
 ~~~sh
 stagecut record --window WINDOW_ID --fps 30 --duration-ms 15000 -o dialog.mp4 --json 2>dialog.log
@@ -263,6 +266,33 @@ the build. If the process exits without readiness, check its exit code, error
 and final report before continuing. A window can close during encoder startup.
 The recording can still finish in that case, with no ready signal.
 
+With `--json`, stderr also carries `stagecut_finalization` events. The
+`phase` advances through `stopping`, `draining`, `flushing`, `verifying` and `published`.
+Only the last phase follows successful publication of both files. Check the
+process exit code and the final report, including for a playable video.
+
+| Exit | `capture.outcome` | Meaning |
+| --- | --- | --- |
+| 0 | `completed` | The duration finished or the source ended normally, and the video passed verification. |
+| 1 | `partial` | A verified prefix was saved, for example after a stalled read, an unresolved gap or missing input data. |
+| 130 | `interrupted` | A console control interrupted the take and a verified prefix was saved. |
+
+Startup, encoding, verification or publication failures return a nonzero
+status and may have no final report. `capture.media_verified` describes the
+file. It does not establish that all requested activity was recorded.
+
+For Windows window capture, a static image still produces polling responses.
+Five seconds with no response ends the take at the last completed poll.
+After the cutoff the capture and input workers share a 750 ms shutdown wait.
+If the capture worker already handed off its final state, delayed native
+cleanup (`capture.shutdown.worker = "teardown_timeout"`) cannot extend or
+invalidate otherwise verified footage. Missing handoff (`capture_timeout`)
+cannot count as a completed take. The worker wait excludes encoding and
+verification time. Check `capture.shutdown.control_event` for Ctrl+C,
+Ctrl+Break or console close. A console close has a limited, best-effort
+save interval. A recorder started without a console relies on its capture
+deadline and source lifetime.
+
 The first verified frame starts the capture clock. `capture.timing` reports
 `first_frame_unix_ms` for correlation, `startup_ms` from recorder setup to that
 frame, and `encoder_init_ms` for codec setup. `first_encoded_ms`,
@@ -271,7 +301,7 @@ first frame. The video covers that elapsed time rounded up to a frame interval.
 Encoder shutdown and time before the first frame are excluded.
 
 On Windows, some apps hide the window while shutting down their WebViews.
-StageCut stops capturing pixels and input at the first hide and closes WGC.
+StageCut stops capturing pixels and input at the first hide and requests WGC closure.
 It checks the same HWND, process ID and thread ID every 25 ms for up to
 15 seconds from that hide, including WGC teardown. If Windows denied a
 synchronization handle to the original window thread at binding, the limit
@@ -290,6 +320,47 @@ that did not reach the output. `effective_capture_fps` measures samples used per
 second. After the initial sample, `changed_frames` and `unchanged_frames`
 distinguish pixel changes from identical samples. A static WGC window can
 produce a full-length recording with zero changes.
+
+## Wait for a hidden or minimized Windows window
+
+When a window may briefly disappear, set `--window-restore-ms` to a budget
+of 1–30000 ms per interruption. Supply its exact decimal HWND. StageCut
+never shows the window, activates it or searches for a replacement.
+
+~~~sh
+stagecut record --window WINDOW_ID --window-restore-ms 5000 --fps 30 --duration-ms 15000 -o restore.mp4 --json
+~~~
+
+If the window starts hidden, the budget runs through the first verified
+frame. This wait precedes video time zero. A timeout before that frame fails
+without publishing a file. The option requires a top-level window, a pinned
+owner thread and a lifetime watch. The recorder checks the HWND, PID, thread
+and window class, and retains the original WGC item throughout the take.
+With this option the JSON `stagecut_ready` event includes `source_pid` and
+`source_thread_id` alongside the existing `source_id` and `recorder_pid`.
+It never captures the screen as a fallback. Omit the option to keep the
+strict shutdown behavior above.
+
+During a gap, StageCut suspends input sampling and writes no video frames.
+It resumes only after a visible client produces a fresh, non-blank frame.
+The [WGC frame timestamp](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/screen-capture#acquire-capture-frames)
+must follow the visibility check. Playback may hold the last image across
+the missing time. The next frame keeps its position on the original clock.
+If the window closes before the next frame boundary, its final verified
+return can occupy one extra frame slot to avoid backdating it into the gap.
+The duration limit includes this time. Visibility changes and empty frames
+do not restart the budget.
+
+Read `capture.window_restore` in the final report or adjacent JSON. It lists
+the owner PID, thread ID, budget, startup wait and `gaps`. Each gap has
+`start_ms`, `end_ms`, `duration_ms`, `missing_ticks`, `reason`, `outcome` and
+`included_in_video`. Times are relative to the first verified frame.
+Missing ticks are absent frame slots at the requested fps and are counted
+separately from dropped observations. When the budget expires, identity
+becomes uncertain, the item closes or recording ends during a gap, StageCut
+publishes only the verified prefix. The final wait appears in the report
+outside the video. Check `capture.stop_reason` and `capture.warnings` even
+when the command succeeds.
 
 ## Follow a resizing window on Windows
 

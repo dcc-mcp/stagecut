@@ -1,11 +1,13 @@
 //! Cross-platform screen and window recording (`stagecut record`) and PNG
 //! screenshot capture (`stagecut screenshot`).
 
+mod control;
 pub mod environment;
 #[cfg(any(windows, test))]
 mod fit;
 pub mod system_audio;
 mod timeline;
+mod worker;
 
 pub use environment::{detect_capture_environment, CaptureEnvironment};
 
@@ -20,7 +22,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -34,7 +36,8 @@ use crate::media::{
     publish_capture, verify_timeline, EncodeProfile, VideoEncoder, VideoFormat, VideoTimeline,
 };
 use crate::screenplay::{Dimensions, DEFAULT_FPS, MAX_FPS};
-use timeline::{FrameQueue, Stop, VideoFrames};
+use timeline::{FrameQueue, Outcome, VideoFrames, WorkerExit};
+use worker::{CaptureWorker, SHUTDOWN_BUDGET};
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -153,6 +156,67 @@ pub enum CaptureTarget {
     Window(String),
 }
 
+enum RecordingPlan {
+    Selected(RecordingTarget),
+    #[cfg(windows)]
+    WaitForWindow {
+        id: String,
+        budget: Duration,
+    },
+}
+
+type StartupGap = (Instant, &'static str);
+
+struct RecordingTarget {
+    source: Source,
+    backend: String,
+    startup_gap: Option<StartupGap>,
+    #[cfg(windows)]
+    window_owner: Option<windows::WindowOwner>,
+}
+
+impl RecordingTarget {
+    fn startup_frame(
+        &mut self,
+        session: &mut dyn PlatformCaptureSession,
+        restore_budget: Option<Duration>,
+    ) -> Result<CapturedFrame> {
+        let Some(budget) = restore_budget else {
+            return session.next_frame();
+        };
+        let remaining = || {
+            let elapsed = self
+                .startup_gap
+                .map_or(Duration::ZERO, |(at, _)| at.elapsed());
+            if elapsed >= budget {
+                bail!(
+                    "No verified window frame within {} ms of suspension",
+                    budget.as_millis()
+                );
+            }
+            Ok(budget - elapsed)
+        };
+        remaining()?;
+        let result = session.next_frame();
+        #[cfg(not(windows))]
+        remaining()?;
+        #[cfg(windows)]
+        {
+            let time_left = remaining()?;
+            if let Some(pause) = result
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<windows::restore::Paused>())
+            {
+                self.startup_gap.get_or_insert((Instant::now(), pause.0));
+                std::thread::sleep(Duration::from_millis(8).min(time_left));
+                return Ok(CapturedFrame::Pending);
+            }
+        }
+        result
+    }
+}
+
 pub enum CapturedFrame {
     Image(RgbaImage),
     Pending,
@@ -250,11 +314,45 @@ pub fn run_record_with_ready(
     follow_window_resize: bool,
     on_ready: impl FnOnce(serde_json::Value),
 ) -> Result<serde_json::Value> {
+    run_record_with_window_options(req, follow_window_resize, None, on_ready)
+}
+
+/// An explicit restore budget enables bounded waits on one pinned WGC window.
+/// Existing callers keep strict startup, visibility and shutdown semantics.
+pub fn run_record_with_window_options(
+    req: &RecordRequest,
+    follow_window_resize: bool,
+    window_restore_ms: Option<u64>,
+    on_ready: impl FnOnce(serde_json::Value),
+) -> Result<serde_json::Value> {
+    run_record_observed(
+        req,
+        follow_window_resize,
+        window_restore_ms,
+        on_ready,
+        |_| {},
+    )
+}
+
+/// Progress messages are diagnostics, never proof that an output was saved.
+pub fn run_record_observed(
+    req: &RecordRequest,
+    follow_window_resize: bool,
+    window_restore_ms: Option<u64>,
+    on_ready: impl FnOnce(serde_json::Value),
+    on_progress: impl FnMut(serde_json::Value),
+) -> Result<serde_json::Value> {
     if req.list {
         if req.status_file.is_some() {
             bail!("--status-file cannot be used with --list");
         }
-        return run_record_with_ready_inner(req, follow_window_resize, on_ready);
+        return run_record_observed_inner(
+            req,
+            follow_window_resize,
+            window_restore_ms,
+            on_ready,
+            on_progress,
+        );
     }
     let recording_id = format!(
         "stagecut-{}-{}",
@@ -270,40 +368,58 @@ pub fn run_record_with_ready(
         .map(|path| LifecycleStatus::create(path, &recording_id))
         .transpose()?;
     if let Some(status) = status.as_mut() {
-        status.write("starting", serde_json::json!({
-            "recording_id": recording_id,
-            "pid": std::process::id(),
-            "follow_window_resize": follow_window_resize,
-        }))?;
-    }
-    let result = run_record_with_ready_inner(req, follow_window_resize, |ready| {
-        if let Some(status) = status.as_mut() {
-            let _ = status.write("ready", serde_json::json!({
+        status.write(
+            "starting",
+            serde_json::json!({
                 "recording_id": recording_id,
-                "ready": true,
-                "timing_origin": "first_verified_frame",
-                "details": ready,
-            }));
-        }
-        on_ready(ready);
-    });
+                "pid": std::process::id(),
+                "follow_window_resize": follow_window_resize,
+            }),
+        )?;
+    }
+    let result = run_record_observed_inner(
+        req,
+        follow_window_resize,
+        window_restore_ms,
+        |ready| {
+            if let Some(status) = status.as_mut() {
+                let _ = status.write(
+                    "ready",
+                    serde_json::json!({
+                        "recording_id": recording_id,
+                        "ready": true,
+                        "timing_origin": "first_verified_frame",
+                        "details": ready,
+                    }),
+                );
+            }
+            on_ready(ready);
+        },
+        on_progress,
+    );
     match result {
         Ok(mut report) => {
             report["capture"]["recording_id"] = recording_id.clone().into();
             if let Some(status) = status.as_mut() {
-                status.write("stopped", serde_json::json!({
-                    "recording_id": recording_id,
-                    "report": report,
-                }))?;
+                status.write(
+                    "stopped",
+                    serde_json::json!({
+                        "recording_id": recording_id,
+                        "report": report,
+                    }),
+                )?;
             }
             Ok(report)
         }
         Err(error) => {
             if let Some(status) = status.as_mut() {
-                let _ = status.write("failed", serde_json::json!({
-                    "recording_id": recording_id,
-                    "error": error.to_string(),
-                }));
+                let _ = status.write(
+                    "failed",
+                    serde_json::json!({
+                        "recording_id": recording_id,
+                        "error": error.to_string(),
+                    }),
+                );
             }
             Err(error)
         }
@@ -328,11 +444,15 @@ impl LifecycleStatus {
             .write(true)
             .open(path)
             .with_context(|| format!("Create StageCut status file {}", path.display()))?;
-        writeln!(file, "{}", serde_json::json!({
-            "schema": "stagecut-recording-status-v1",
-            "event": "created",
-            "recording_id": recording_id,
-        }))?;
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({
+                "schema": "stagecut-recording-status-v1",
+                "event": "created",
+                "recording_id": recording_id,
+            })
+        )?;
         file.sync_data()?;
         Ok(Self { file })
     }
@@ -360,12 +480,23 @@ impl LifecycleStatus {
     }
 }
 
-fn run_record_with_ready_inner(
+fn run_record_observed_inner(
     req: &RecordRequest,
     follow_window_resize: bool,
+    window_restore_ms: Option<u64>,
     on_ready: impl FnOnce(serde_json::Value),
+    mut on_progress: impl FnMut(serde_json::Value),
 ) -> Result<serde_json::Value> {
     let setup_start = Instant::now();
+    if let Some(ms) = window_restore_ms {
+        if !cfg!(windows) || req.window.is_none() || req.screen.is_some() || req.list {
+            bail!("--window-restore-ms requires a Windows --window target");
+        }
+        if !(1..=30_000).contains(&ms) {
+            bail!("--window-restore-ms must be in 1..=30000");
+        }
+    }
+    let restore_budget = window_restore_ms.map(Duration::from_millis);
     if follow_window_resize
         && (!cfg!(windows) || req.window.is_none() || req.screen.is_some() || req.list)
     {
@@ -409,8 +540,28 @@ fn run_record_with_ready_inner(
     }
 
     let target = resolve_target(&req.screen, &req.window)?;
-    let listing = list_sources(false)?;
-    let source = select_source(&listing, &target)?;
+    // The ordinary listing intentionally omits hidden windows. Opt-in
+    // startup binds the exact native ID on the capture thread before waiting.
+    let plan = match (&target, restore_budget) {
+        #[cfg(windows)]
+        (CaptureTarget::Window(id), Some(budget)) => RecordingPlan::WaitForWindow {
+            id: id.clone(),
+            budget,
+        },
+        _ => {
+            let listing = list_sources(false)?;
+            let source = select_source(&listing, &target)?;
+            RecordingPlan::Selected(RecordingTarget {
+                #[cfg(windows)]
+                window_owner: (req.show_keys || req.show_pointer)
+                    .then(|| windows::WindowOwner::bind(&source))
+                    .transpose()?,
+                source,
+                backend: listing.backend,
+                startup_gap: None,
+            })
+        }
+    };
 
     let out_parent = output
         .parent()
@@ -425,24 +576,13 @@ fn run_record_with_ready_inner(
         .context("Create temporary recording file")?;
     let tmp_video_path = tmp_video.path().to_path_buf();
 
-    // Install Ctrl-C handler for clean stop.
-    let interrupted = Arc::new(OnceLock::new());
-    {
-        let flag = Arc::clone(&interrupted);
-        let _ = ctrlc::set_handler(move || {
-            let _ = flag.set(Instant::now());
-        });
-    }
+    let controls = control::RecordingControl::install()?;
+    let interrupted = controls.interrupted();
 
     #[cfg(windows)]
     let _high_res_timer = windows::HighResTimerGuard::acquire();
 
     let env_report = detect_capture_environment();
-
-    #[cfg(windows)]
-    let window_owner = (req.show_keys || req.show_pointer)
-        .then(|| windows::WindowOwner::bind(&source))
-        .transpose()?;
 
     // Decouple frame capture from encoding onto a dedicated thread so:
     // 1. OS/COM/GDI session objects remain pinned to a single owning thread.
@@ -450,28 +590,41 @@ fn run_record_with_ready_inner(
     //    max(T_cap, T_enc) instead of T_cap + T_enc).
     // 3. Event-driven backends (such as WGC on static windows) never starve
     //    the encoder into emitting sparse 1-5 fps VFR files; the encoder
-    //    emits a steady CFR stream holding the latest observed frame.
+    //    holds the latest observed frame only outside reported window gaps.
     let max_duration = req.duration_ms.map(Duration::from_millis);
-    let windows_window = cfg!(windows) && source.kind == SourceKind::Window;
+    let windows_window = cfg!(windows) && matches!(target, CaptureTarget::Window(_));
     let shared = Arc::new(Mutex::new(FrameQueue::default()));
     let stop_capture = Arc::new(AtomicBool::new(false));
     let (init_tx, init_rx) = std::sync::mpsc::sync_channel(1);
 
-    let cap_source = source.clone();
     let cap_interrupted = Arc::clone(&interrupted);
     let cap_stop = Arc::clone(&stop_capture);
     let cap_shared = Arc::clone(&shared);
     let cap_system_audio = req.system_audio;
+    let startup_deadline =
+        Instant::now() + FIRST_FRAME_TIMEOUT + restore_budget.unwrap_or_default();
     let capture_thread = std::thread::Builder::new()
         .name("stagecut-capture".to_string())
         .spawn(move || {
-            let mut session = match start_capture_session(
-                &cap_source,
-                cursor,
-                fps,
-                cap_system_audio,
-                follow_window_resize,
-            ) {
+            let open = match plan {
+                RecordingPlan::Selected(selected) => start_capture_session(
+                    &selected.source,
+                    cursor,
+                    fps,
+                    cap_system_audio,
+                    follow_window_resize,
+                )
+                .map(|session| (session, selected)),
+                #[cfg(windows)]
+                RecordingPlan::WaitForWindow { id, budget } => windows::restore::open(
+                    &id,
+                    cursor,
+                    follow_window_resize,
+                    budget,
+                    &cap_interrupted,
+                ),
+            };
+            let (mut session, mut selected) = match open {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = init_tx.send(Err(e));
@@ -485,18 +638,20 @@ fn run_record_with_ready_inner(
                     let _ = init_tx.send(Err(anyhow!("Capture ended before its first frame")));
                     return;
                 }
-                if wait_start.elapsed() >= FIRST_FRAME_TIMEOUT {
+                if selected.startup_gap.is_none() && wait_start.elapsed() >= FIRST_FRAME_TIMEOUT {
                     let _ = init_tx.send(Err(anyhow!("No capture frame within 15 seconds")));
                     return;
                 }
-                match session.next_frame() {
+                match selected.startup_frame(session.as_mut(), restore_budget) {
                     Ok(CapturedFrame::Image(img)) => {
                         let at = Instant::now();
                         let wall = SystemTime::now();
                         let dims = img.dimensions();
                         let Ok((w, h)) = even_dimensions(dims.0, dims.1) else {
                             let _ = init_tx.send(Err(anyhow!(
-                                "Captured frame dimensions are too small ({}x{})", dims.0, dims.1
+                                "Captured frame dimensions are too small ({}x{})",
+                                dims.0,
+                                dims.1
                             )));
                             return;
                         };
@@ -522,8 +677,18 @@ fn run_record_with_ready_inner(
             {
                 let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
                 st.observed = 1;
+                st.last_window_poll = windows_window.then_some(Duration::ZERO);
             }
-            if init_tx.send(Ok((first_img, capture_mode, rec_start, first_wall))).is_err() {
+            if init_tx
+                .send(Ok((
+                    first_img,
+                    capture_mode,
+                    rec_start,
+                    first_wall,
+                    selected,
+                )))
+                .is_err()
+            {
                 return;
             }
 
@@ -535,128 +700,123 @@ fn run_record_with_ready_inner(
                 if max_duration.is_some_and(|limit| rec_start.elapsed() >= limit) {
                     break;
                 }
+                if let Some(budget) = restore_budget {
+                    let st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.gaps.remaining(rec_start.elapsed(), budget).is_zero() {
+                        break;
+                    }
+                }
                 if !event_driven {
                     let now = Instant::now();
                     if let Some(delay) = next_poll_at.checked_duration_since(now) {
                         std::thread::sleep(delay.min(Duration::from_millis(8)));
                         continue;
                     }
-                    next_poll_at = (next_poll_at + capture_interval).max(now + capture_interval / 4);
+                    next_poll_at =
+                        (next_poll_at + capture_interval).max(now + capture_interval / 4);
                 }
+                // Never hold the queue lock while entering the native backend.
                 let result = session.next_frame();
+                let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
+                let at = rec_start.elapsed();
+                if cap_interrupted.get().is_some()
+                    || cap_stop.load(Ordering::Acquire)
+                    || max_duration.is_some_and(|limit| at >= limit)
+                    || restore_budget.is_some_and(|budget| st.gaps.remaining(at, budget).is_zero())
+                    || !st.poll_complete(at)
+                {
+                    break;
+                }
                 match result {
                     Ok(CapturedFrame::Pending) => continue,
-                    Ok(CapturedFrame::SourceEnded) => {
-                        cap_stop.store(true, Ordering::SeqCst);
-                        let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
-                        // Read elapsed time under the lock so the stop loop cannot
-                        // observe a later duration cutoff before ended_at is published.
-                        st.ended_at = Some(rec_start.elapsed());
-                        break;
+                    Ok(CapturedFrame::Image(img)) if img.dimensions() == orig_dims => {
+                        st.push(at, fps, crop_to_even(img, enc_w, enc_h));
+                        continue;
                     }
-                    Ok(CapturedFrame::Image(img)) => {
-                        let at = rec_start.elapsed();
-                        if max_duration.is_some_and(|limit| at >= limit)
-                            || cap_interrupted.get().is_some()
-                            || cap_stop.load(Ordering::SeqCst)
-                        {
-                            break;
-                        }
-                        if img.dimensions() != orig_dims {
-                            let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
-                            st.error = Some("Source resized during capture".to_string());
-                            break;
-                        }
-                        let even = crop_to_even(img, enc_w, enc_h);
-                        let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
-                        st.push(at, fps, even);
+                    Ok(CapturedFrame::Image(_)) if restore_budget.is_some() => {
+                        st.gaps.end(at, "window_resized");
                     }
+                    Ok(CapturedFrame::Image(_)) => {
+                        st.error = Some("Source resized during capture".into());
+                    }
+                    Ok(CapturedFrame::SourceEnded) => st.ended_at = Some(at),
                     Err(e) => {
-                        cap_stop.store(true, Ordering::SeqCst);
                         #[cfg(windows)]
-                        if let Some(hidden) = e.downcast_ref::<windows::HiddenWindow>() {
-                            // Stamp hidden_at under the same lock used by the stop loop
-                            // so cutoff publication and duration checks share one ordering.
-                            let hidden_at = {
-                                let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
-                                let now = rec_start.elapsed();
-                                st.hidden_at = Some(now);
-                                now
-                            };
-                            // Close WGC and its callbacks before the bounded
-                            // metadata-only check. Never resume this session.
-                            drop(session);
-                            let result = hidden.confirm(rec_start + hidden_at);
-                            let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
-                            match result {
-                                Ok(wait) => st.ended_at = Some(hidden_at + wait),
-                                Err(error) => st.error = Some(error.to_string()),
-                            }
-                            return;
+                        if let Some((pause, budget)) = e
+                            .downcast_ref::<windows::restore::Paused>()
+                            .zip(restore_budget)
+                        {
+                            st.gaps.pause(at, pause.0);
+                            let delay = Duration::from_millis(8).min(st.gaps.remaining(at, budget));
+                            drop(st);
+                            std::thread::sleep(delay);
+                            continue;
                         }
-                        let mut st = cap_shared.lock().unwrap_or_else(|e| e.into_inner());
-                        st.error = Some(e.to_string());
-                        break;
+                        if restore_budget.is_some() {
+                            st.gaps.end(at, "window_capture_failed");
+                            st.partial_warning = Some(e.to_string());
+                        } else {
+                            #[cfg(windows)]
+                            if let Some(hidden) = e.downcast_ref::<windows::HiddenWindow>() {
+                                // Transfer only the pinned metadata. Confirmation must
+                                // not queue behind a potentially blocked WGC Close.
+                                st.hidden_at = Some(at);
+                                st.pending_hide = Some(hidden.clone());
+                                break;
+                            }
+                            st.error = Some(e.to_string());
+                        }
                     }
                 }
+                break;
             }
+
+            // Last hand-off precedes Drop, including WGC event removal and Close.
+            // The worker never touches the media writer or publishes files.
+            cap_shared.lock().unwrap_or_else(|e| e.into_inner()).sealed = true;
+            cap_stop.store(true, Ordering::Release);
+            drop(session);
         })
         .context("Spawn capture worker thread")?;
 
-    // Ensure the capture worker is always signaled and joined even on early errors.
-    struct CaptureWorkerGuard {
-        stop: Arc<AtomicBool>,
-        handle: Option<std::thread::JoinHandle<()>>,
-    }
-    impl CaptureWorkerGuard {
-        fn stop_and_join(&mut self) -> Result<()> {
-            self.stop.store(true, Ordering::SeqCst);
-            if let Some(handle) = self.handle.take() {
-                handle.join().map_err(|_| anyhow!("Capture worker stopped unexpectedly"))?;
-            }
-            Ok(())
-        }
-    }
-    impl Drop for CaptureWorkerGuard {
-        fn drop(&mut self) {
-            let _ = self.stop_and_join();
-        }
-    }
-    let mut worker_guard = CaptureWorkerGuard {
-        stop: Arc::clone(&stop_capture),
-        handle: Some(capture_thread),
-    };
-
-    let (first_img, capture_mode, rec_start, first_wall) = match init_rx.recv() {
-        Ok(res) => res?,
-        Err(_) => bail!("Capture worker exited before delivering its first frame"),
-    };
+    let worker = CaptureWorker::new(Arc::clone(&stop_capture), capture_thread);
+    let (first_img, capture_mode, rec_start, first_wall, selected) =
+        worker::startup(&init_rx, startup_deadline, || interrupted.get().is_some())?;
+    let source = selected.source;
+    #[cfg(windows)]
+    let window_owner = selected.window_owner;
     let (enc_w, enc_h) = first_img.dimensions();
     let startup = rec_start.duration_since(setup_start);
-    let first_frame_unix_ms = first_wall.duration_since(UNIX_EPOCH).ok().map(|d| d.as_millis());
-    let interrupted_at = || interrupted.get().map(|at| at.saturating_duration_since(rec_start));
+    let first_frame_unix_ms = first_wall
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis());
+    let interrupted_at = || {
+        interrupted
+            .get()
+            .map(|at| at.saturating_duration_since(rec_start))
+    };
 
     // Sample input against the same clock, including time spent opening codecs.
     #[cfg(windows)]
-    let keys = req
-        .show_keys
-        .then(|| {
-            window_owner.map(|owner| {
-                windows::KeySampler::start(owner, rec_start, Arc::clone(&stop_capture))
-            })
-        })
-        .flatten();
+    let input_target = window_owner
+        .map(|owner| windows::InputTarget::new(owner, restore_budget.map(|_| Arc::clone(&shared))));
     #[cfg(windows)]
-    let pointer = req
-        .show_pointer
-        .then(|| {
-            window_owner.map(|owner| {
-                windows::PointerSampler::start(
-                    owner, rec_start, enc_w, enc_h, req.show_keys, Arc::clone(&stop_capture),
-                )
-            })
-        })
-        .flatten();
+    let keys = input_target
+        .clone()
+        .filter(|_| req.show_keys)
+        .map(|target| windows::KeySampler::start(target, rec_start, Arc::clone(&stop_capture)));
+    #[cfg(windows)]
+    let pointer = input_target.filter(|_| req.show_pointer).map(|target| {
+        windows::PointerSampler::start(
+            target,
+            rec_start,
+            enc_w,
+            enc_h,
+            req.show_keys,
+            Arc::clone(&stop_capture),
+        )
+    });
 
     let encoder_start = Instant::now();
     let mut encoder = VideoEncoder::for_format(
@@ -672,14 +832,8 @@ fn run_record_with_ready_inner(
     encoder.encode_rgba(&first_img, 0)?;
     let first_encoded = rec_start.elapsed();
     let mut video = VideoFrames::first(first_img, windows_window);
-    let ready = {
-        let st = shared.lock().unwrap_or_else(|e| e.into_inner());
-        video.content_encoded
-            && !stop_capture.load(Ordering::SeqCst)
-            && st.ready(rec_start.elapsed(), max_duration, interrupted.get().is_some())
-    };
-    if ready {
-        on_ready(serde_json::json!({
+    let mut signal = Some(|| {
+        let ready = serde_json::json!({
             "recorder_pid": std::process::id(),
             "source_id": source.id,
             "source_kind": source.kind,
@@ -688,68 +842,140 @@ fn run_record_with_ready_inner(
             "startup_ms": ms(startup),
             "encoder_init_ms": ms(encoder_init),
             "first_encoded_ms": ms(first_encoded),
-        }));
-    }
+        });
+        #[cfg(windows)]
+        if let Some(owner) = window_owner.filter(|_| restore_budget.is_some()) {
+            let mut ready = ready;
+            ready["source_pid"] = owner.pid.into();
+            ready["source_thread_id"] = owner.thread.into();
+            return on_ready(ready);
+        }
+        on_ready(ready);
+    });
 
-    let stop = loop {
+    let decision = loop {
         let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(err) = st.error.take() {
             bail!("{err}");
         }
-        let worker_done = worker_guard.handle.as_ref().is_some_and(|h| h.is_finished());
+        let worker_done = worker.is_finished();
         let now = rec_start.elapsed();
-        if let Some(stop) = Stop::first(now, st.cutoff(), max_duration, interrupted_at()) {
+        if let Some(stop) = st.stop(now, max_duration, interrupted_at(), restore_budget) {
+            stop_capture.store(true, Ordering::Release);
             break stop;
         }
         if worker_done {
             bail!("Capture worker stopped unexpectedly");
         }
-        let tick = video.next_tick();
-        let wake = timeline::wake_at(tick, fps).min(max_duration.unwrap_or(Duration::MAX));
-        if now < wake {
+        if signal.is_some()
+            && video.content_encoded
+            && !stop_capture.load(Ordering::SeqCst)
+            && st.ready(now, max_duration, interrupted.get().is_some())
+        {
             drop(st);
-            std::thread::sleep((wake - now).min(Duration::from_millis(8)));
+            signal.take().unwrap()();
+            continue;
+        }
+        let Some(tick) = st.next_tick(video.next_tick(), fps) else {
+            drop(st);
+            std::thread::sleep(Duration::from_millis(8));
+            continue;
+        };
+        let wake = timeline::wake_at(tick, fps).min(max_duration.unwrap_or(Duration::MAX));
+        if now < wake || !st.can_encode(wake) {
+            drop(st);
+            let poll = Duration::from_millis(8);
+            std::thread::sleep(wake.checked_sub(now).unwrap_or(poll).min(poll));
             continue;
         }
         let fresh = st.take(tick, None);
         drop(st);
-        video.write(fresh, |image, pts| encoder.encode_rgba(image, pts))?;
+        video.write_at(tick, fresh, |image, pts| encoder.encode_rgba(image, pts))?;
     };
+    let ready = signal.is_none();
 
-    // Freeze the event cutoff and CFR endpoint before backend teardown.
-    let elapsed = stop.at;
-    stop_capture.store(true, Ordering::SeqCst);
-    #[cfg(windows)]
-    let events = {
-        let mut combined = pointer
-            .map(|p| p.finish(elapsed))
-            .transpose()?
-            .unwrap_or_default();
-        if let Some(k) = keys {
-            let mut shortcuts = k.finish(elapsed)?;
-            shortcuts.append(&mut combined);
-            combined = shortcuts;
-        }
-        combined.sort_by_key(|e| e["source_ms"].as_u64().unwrap_or(0));
-        combined
+    on_progress(serde_json::json!({
+        "phase": "stopping", "stop_reason": decision.reason, "at_ms": ms(decision.at),
+    }));
+    // Use one shared budget for all workers. A detached native call owns no
+    // references to this snapshot, encoder, temporary file or final report.
+    let shutdown_start = Instant::now();
+    let deadline = shutdown_start + SHUTDOWN_BUDGET;
+    let joined = worker.finish(deadline)?;
+    let mut st = {
+        let mut queue = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = std::mem::take(&mut *queue);
+        // Keep gaps visible until input samplers finish their final pause_ms() check.
+        queue.gaps = snapshot.gaps.clone();
+        snapshot
     };
-    #[cfg(not(windows))]
-    let events = Vec::new();
-    worker_guard.stop_and_join()?;
-
-    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(err) = st.error.take() {
         bail!("{err}");
     }
+    #[cfg(windows)]
+    if let Some(hidden) = st.pending_hide.take() {
+        let at = st.hidden_at.context("Missing window hide timestamp")?;
+        st.ended_at = Some(at + hidden.confirm(rec_start + at, || interrupted.get().is_some())?);
+    }
     let hide_wait = st.confirmed_hide_wait()?;
     let hidden_at = st.hidden_at;
+    let end = st.finish(decision, joined);
+    let stop = end.video;
+    let elapsed = stop.at;
+    let mut shutdown_warnings = Vec::new();
+    match end.worker {
+        WorkerExit::Joined => {}
+        WorkerExit::TeardownTimeout => shutdown_warnings.push(
+            "Capture handed off its final frames but native cleanup did not finish in time."
+                .to_owned(),
+        ),
+        WorkerExit::CaptureTimeout => shutdown_warnings.push(
+            "Capture did not acknowledge stop. Only the verified prefix was retained.".to_owned(),
+        ),
+    }
+    if stop.reason == "window_capture_stalled" {
+        shutdown_warnings.push("The window backend stopped responding. No frames were added for the unverified interval.".into());
+    }
+    #[cfg(windows)]
+    let (events, input_complete) = {
+        let mut combined = Vec::new();
+        let mut complete = true;
+        for result in [
+            keys.map(|k| k.finish(elapsed, deadline)),
+            pointer.map(|p| p.finish(elapsed, deadline)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            match result {
+                Ok(mut events) => combined.append(&mut events),
+                Err(error) => {
+                    shutdown_warnings.push(error.to_string());
+                    complete = false;
+                }
+            }
+        }
+        combined.sort_by_key(|e| e["source_ms"].as_u64().unwrap_or(0));
+        (combined, complete)
+    };
+    #[cfg(not(windows))]
+    let (events, input_complete) = (Vec::new(), true);
+    let shutdown_wait = shutdown_start.elapsed();
+    on_progress(serde_json::json!({
+        "phase": "draining", "worker": end.worker, "elapsed_ms": ms(elapsed),
+    }));
     // The source may have ended while the encoder was opening. Drain only
     // the real capture interval. Pending WGC polls and encoder time are not
     // new observations, and a late frame must not fill earlier empty slots.
-    video.drain(&mut st, stop, fps, |image, pts| encoder.encode_rgba(image, pts))?;
+    video.drain(&mut st, stop, fps, |image, pts| {
+        encoder.encode_rgba(image, pts)
+    })?;
     let observed_frames = st.observed;
     let last_observed = st.last_at;
+    let last_window_poll = st.last_window_poll;
     let source_ended = st.ended_at;
+    let gaps = std::mem::take(&mut st.gaps);
+    let partial_warning = st.partial_warning.take();
     drop(st);
     let end_warning = window_end_warning(
         windows_window && stop.reason == "source_ended",
@@ -759,7 +985,9 @@ fn run_record_with_ready_inner(
     let encoded_source_frames = video.points.len() - duplicated_frames;
     let changed_frames = video.changes;
     let points = video.points;
+    on_progress(serde_json::json!({ "phase": "flushing", "frames": points.len() }));
     encoder.finish()?;
+    on_progress(serde_json::json!({ "phase": "verifying", "frames": points.len() }));
     let verified = verify_timeline(
         &tmp_video_path,
         enc_w,
@@ -783,6 +1011,21 @@ fn run_record_with_ready_inner(
         verified.duration_ms,
     );
     warnings.extend(end_warning);
+    warnings.extend(shutdown_warnings);
+    let outcome = if interrupted.get().is_some() {
+        warnings.push("Recording was interrupted. Only verified media was saved.".to_string());
+        Outcome::Interrupted
+    } else if !input_complete {
+        Outcome::Partial
+    } else {
+        end.outcome
+    };
+    if let Some(detail) = partial_warning {
+        warnings.push(format!(
+            "Window capture stopped. Kept the verified portion. {detail}"
+        ));
+    }
+    let window_gaps = gaps.report(decision, fps, &mut warnings);
     if let Some(wait) = hide_wait {
         warnings.push(format!(
             "Window destruction confirmed {:.1} ms after hiding. The metadata-only wait is excluded from the video.",
@@ -808,7 +1051,7 @@ fn run_record_with_ready_inner(
         },
         capture: RecordCaptureMeta {
             runtime: crate::update::runtime_info(),
-            backend: listing.backend,
+            backend: selected.backend,
             capture_mode: capture_mode.to_string(),
             source,
             cursor,
@@ -825,6 +1068,15 @@ fn run_record_with_ready_inner(
     };
 
     let mut report = serde_json::to_value(report)?;
+    report["capture"]["outcome"] = serde_json::to_value(outcome)?;
+    report["capture"]["media_verified"] = true.into();
+    report["capture"]["shutdown"] = serde_json::json!({
+        "worker": end.worker,
+        "wait_ms": ms(shutdown_wait),
+        "input_complete": input_complete,
+        "control_attached": controls.attached,
+        "control_event": controls.cause(),
+    });
     report["capture"]["timing"] = serde_json::json!({
         "origin": "first_verified_frame",
         "first_frame_unix_ms": first_frame_unix_ms,
@@ -832,6 +1084,7 @@ fn run_record_with_ready_inner(
         "encoder_init_ms": ms(encoder_init),
         "first_encoded_ms": ms(first_encoded),
         "last_observed_ms": ms(last_observed),
+        "last_window_poll_ms": last_window_poll.map(ms),
         "window_hidden_ms": hidden_at.map(ms),
         "destruction_wait_ms": hide_wait.map(ms),
         "source_ended_ms": source_ended.map(ms),
@@ -839,13 +1092,29 @@ fn run_record_with_ready_inner(
         "ready": ready,
     });
     report["capture"]["encoded_source_frames"] = encoded_source_frames.into();
-    report["capture"]["dropped_frames"] = observed_frames.saturating_sub(encoded_source_frames).into();
+    report["capture"]["dropped_frames"] =
+        observed_frames.saturating_sub(encoded_source_frames).into();
     report["capture"]["changed_frames"] = changed_frames.into();
     report["capture"]["unchanged_frames"] = (encoded_source_frames - 1 - changed_frames).into();
     if follow_window_resize {
         report["capture"]["window_resize"] = "fit".into();
     }
+    if let Some(budget) = window_restore_ms {
+        let startup = selected.startup_gap;
+        report["capture"]["window_restore"] = serde_json::json!({
+            "budget_ms": budget,
+            "startup_reason": startup.map(|(_, reason)| reason),
+            "startup_wait_ms": startup.map(|(at, _)| ms(rec_start.saturating_duration_since(at))),
+            "gaps": window_gaps,
+        });
+        #[cfg(windows)]
+        if let Some(owner) = window_owner {
+            report["capture"]["window_restore"]["pid"] = owner.pid.into();
+            report["capture"]["window_restore"]["thread_id"] = owner.thread.into();
+        }
+    }
     publish_capture(tmp_video, output, meta_path, &report)?;
+    on_progress(serde_json::json!({ "phase": "published", "outcome": outcome }));
     Ok(report)
 }
 
@@ -1006,11 +1275,14 @@ mod timing_tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("nested").join("status.jsonl");
         let mut status = LifecycleStatus::create(&path, "recording-1")?;
-        status.write("ready", serde_json::json!({
-            "recording_id": "recording-1",
-            "ready": true,
-            "timing_origin": "first_verified_frame",
-        }))?;
+        status.write(
+            "ready",
+            serde_json::json!({
+                "recording_id": "recording-1",
+                "ready": true,
+                "timing_origin": "first_verified_frame",
+            }),
+        )?;
         status.write("stopped", serde_json::json!({"recording_id":"recording-1"}))?;
         let rows: Vec<serde_json::Value> = std::fs::read_to_string(path)?
             .lines()
@@ -1041,13 +1313,118 @@ mod timing_tests {
             status_file: Some(PathBuf::from("status.jsonl")),
         };
         let err = run_record_with_ready(&req, false, |_| {}).unwrap_err();
-        assert!(err.to_string().contains("--status-file cannot be used with --list"));
+        assert!(err
+            .to_string()
+            .contains("--status-file cannot be used with --list"));
+    }
+
+    #[test]
+    fn window_budget_rejects_invalid_requests_before_source_lookup() {
+        let mut req = RecordRequest {
+            list: false,
+            request_permission: false,
+            screen: None,
+            window: Some("123".into()),
+            system_audio: false,
+            show_keys: false,
+            show_pointer: false,
+            output: None,
+            fps: None,
+            duration_ms: None,
+            cursor: None,
+            status_file: None,
+        };
+        let rejected = |req: &RecordRequest, budget| {
+            run_record_with_window_options(req, false, Some(budget), |_| panic!("unexpected ready"))
+                .unwrap_err()
+                .to_string()
+                .contains("--window-restore-ms")
+        };
+        assert!(rejected(&req, 0) && rejected(&req, 30_001));
+        #[cfg(not(windows))]
+        assert!(rejected(&req, 500));
+        req.list = true;
+        assert!(rejected(&req, 500));
+        req.list = false;
+        req.screen = Some("0".into());
+        assert!(rejected(&req, 500));
+        req.window = None;
+        assert!(rejected(&req, 500));
+    }
+
+    #[test]
+    fn sparse_window_pts_and_truncated_tail_round_trip_through_the_native_encoder() -> Result<()> {
+        let Ok(formats) = available_video_formats() else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let frame = |v| {
+            let mut pixels = RgbaImage::from_pixel(128, 72, image::Rgba([v, 30, 50, 255]));
+            pixels.put_pixel(0, 0, image::Rgba([255; 4]));
+            pixels
+        };
+        let fps = 30;
+        let ms = Duration::from_millis;
+        for name in formats {
+            let output = tmp.path().join(format!("window-{name}.{name}"));
+            let format = VideoFormat::from_output(&output)?;
+            let file = Builder::new()
+                .suffix(format.suffix())
+                .tempfile_in(tmp.path())?;
+            let mut encoder = VideoEncoder::for_format(
+                file.path(),
+                128,
+                72,
+                fps,
+                EncodeProfile::Realtime,
+                None,
+                format,
+            )?;
+            encoder.encode_rgba(&frame(10), 0)?;
+            let mut video = VideoFrames::first(frame(10), true);
+            let mut queue = FrameQueue::default();
+            queue.gaps.pause(ms(200), "minimized");
+            queue.push(ms(1200), fps, frame(70));
+            queue.gaps.pause(ms(1500), "hidden");
+            let decision = queue.stop(ms(3500), None, None, Some(ms(2000))).unwrap();
+            let stop = queue.gaps.video_stop(decision);
+            video.drain(&mut queue, stop, fps, |img, pts| {
+                encoder.encode_rgba(img, pts)
+            })?;
+            encoder.finish()?;
+            assert_eq!(video.points, (0..6).chain(36..45).collect::<Vec<_>>());
+            let verified = verify_timeline(
+                file.path(),
+                128,
+                72,
+                fps,
+                VideoTimeline::Capture(&video.points),
+                None,
+                format,
+            )?;
+            assert_eq!(verified.frames, 15);
+            assert!((verified.duration_ms - 1500.).abs() < 2.);
+            let gaps = queue.gaps.report(decision, fps, &mut Vec::new());
+            let json = output.with_extension("json");
+            publish_capture(file, &output, json.clone(), &gaps)?;
+            let saved: serde_json::Value = serde_json::from_slice(&fs::read(json)?)?;
+            assert_eq!(saved[0]["missing_ticks"], 30);
+            assert_eq!(saved[1]["outcome"], "window_restore_timeout");
+            assert!(output.is_file());
+            eprintln!(
+                "Verified {name} with 15 decoded frames, 30 missing ticks and a 1500 ms cutoff"
+            );
+        }
+        Ok(())
     }
 
     #[test]
     fn window_destruction_requires_encoded_content_and_reports_early_stop() {
         assert!(window_end_warning(true, false).is_err());
-        assert!(window_end_warning(true, true).unwrap().unwrap().contains("destroyed"));
+        assert!(window_end_warning(true, true)
+            .unwrap()
+            .unwrap()
+            .contains("destroyed"));
         assert_eq!(window_end_warning(false, false).unwrap(), None);
     }
 

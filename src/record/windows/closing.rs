@@ -1,4 +1,4 @@
-//! Once the bound window hides, stop using WGC. An application may destroy
+//! Default policy: once the window hides, stop using WGC. An application may destroy
 //! the HWND a little later while shutting down its WebViews.
 use super::{Source, WindowOwner};
 use anyhow::{ensure, Result};
@@ -29,9 +29,8 @@ fn pin_thread(id: u32) -> Option<Arc<OwnedHandle>> {
     Some(Arc::new(unsafe { OwnedHandle::from_raw_handle(handle.0) }))
 }
 
-/// A provisional stop. Only the recording worker can turn it into a
-/// confirmed end after dropping the capture session and freezing its clock.
-#[derive(Debug)]
+/// Metadata-only proof can outlive the WGC worker and its native teardown.
+#[derive(Clone, Debug)]
 pub(in crate::record) struct HiddenWindow(pub(super) WindowBinding);
 
 impl fmt::Display for HiddenWindow {
@@ -79,6 +78,17 @@ fn check_generation(owner: WindowOwner, before: Option<WindowOwner>, exited: boo
 }
 
 impl WindowBinding {
+    pub(super) fn pinned(owner: WindowOwner) -> Result<Self> {
+        let thread = pin_thread(owner.thread);
+        ensure!(thread.is_some(), "Cannot pin the original window thread");
+        let binding = Self { owner, thread };
+        ensure!(
+            binding.current_owner()? == Some(owner),
+            "Capture window identity changed"
+        );
+        Ok(binding)
+    }
+
     pub(super) fn bind(source: &Source) -> Result<Self> {
         let owner = WindowOwner::bind(source)?;
         let thread = pin_thread(owner.thread);
@@ -132,11 +142,21 @@ fn destruction_budget(pinned: bool) -> Duration {
 }
 
 impl HiddenWindow {
-    pub(in crate::record) fn confirm(&self, since: Instant) -> Result<Duration> {
+    pub(in crate::record) fn confirm(
+        &self,
+        since: Instant,
+        interrupted: impl Fn() -> bool,
+    ) -> Result<Duration> {
         wait_for_destruction(
             destruction_budget(self.0.thread.is_some()),
             || since.elapsed(),
-            || self.0.probe(),
+            || {
+                ensure!(
+                    !interrupted(),
+                    "Interrupted before window destruction was verified"
+                );
+                self.0.probe()
+            },
             std::thread::sleep,
         )
     }

@@ -4,6 +4,33 @@ use std::time::Duration;
 
 use image::RgbaImage;
 
+// Even a static WGC source completes a Pending poll about every 12 ms.
+// Only a missing poll (not a missing compositor frame) trips this deadline.
+const WINDOW_POLL_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Outcome {
+    Completed,
+    Interrupted,
+    Partial,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum WorkerExit {
+    Joined,
+    TeardownTimeout,
+    CaptureTimeout,
+}
+
+#[derive(Debug)]
+pub(super) struct End {
+    pub video: Stop,
+    pub outcome: Outcome,
+    pub worker: WorkerExit,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Stop {
     pub at: Duration,
@@ -18,9 +45,9 @@ impl Stop {
         interrupted: Option<Duration>,
     ) -> Option<Self> {
         [
+            (interrupted, "interrupted"),
             (ended, "source_ended"),
             (limit, "duration"),
-            (interrupted, "interrupted"),
         ]
         .into_iter()
         .filter_map(|(at, reason)| at.filter(|&at| at <= now).map(|at| Self { at, reason }))
@@ -36,6 +63,130 @@ impl Stop {
 
 fn ticks_ceil(at: Duration, fps: u32) -> i64 {
     (at.as_nanos() * u128::from(fps)).div_ceil(1_000_000_000) as i64
+}
+
+/// No output samples belong to [start, resumed). An open interval is
+/// provisional until a verified frame arrives or the take ends.
+#[derive(Clone)]
+struct WindowGap {
+    start: Duration,
+    cause: &'static str,
+    resumed: Option<Duration>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct WindowGaps {
+    intervals: Vec<WindowGap>,
+    terminal: Option<Stop>,
+}
+
+impl WindowGaps {
+    pub fn active(&self) -> Option<Duration> {
+        self.intervals
+            .last()
+            .filter(|g| g.resumed.is_none())
+            .map(|g| g.start)
+    }
+
+    #[cfg(windows)]
+    pub fn suspend_input(&self, seen: &mut usize) -> Option<Duration> {
+        // Cancel held keys and gestures even if a full interruption happened
+        // between two input samples. Never import a press from the gap.
+        let missed = self.intervals.get(*seen).map(|g| g.start);
+        *seen = self.intervals.len();
+        missed.or_else(|| self.active())
+    }
+
+    pub fn pause(&mut self, at: Duration, cause: &'static str) {
+        if self.active().is_none() {
+            self.intervals.push(WindowGap {
+                start: at,
+                cause,
+                resumed: None,
+            });
+        }
+    }
+
+    pub fn end(&mut self, at: Duration, reason: &'static str) {
+        self.terminal = Some(Stop { at, reason });
+    }
+
+    pub fn remaining(&self, now: Duration, budget: Duration) -> Duration {
+        self.active()
+            .map_or(budget, |start| (start + budget).saturating_sub(now))
+    }
+
+    fn resume(&mut self, at: Duration) {
+        if let Some(gap) = self.intervals.last_mut().filter(|g| g.resumed.is_none()) {
+            gap.resumed = Some(at);
+        }
+    }
+
+    // Skip PTS values rather than generating hold frames while the source
+    // is unavailable. The live encoder and the post-startup drain agree.
+    pub fn next_tick(&self, mut tick: i64, fps: u32) -> Option<i64> {
+        let past = self
+            .intervals
+            .partition_point(|g| g.resumed.is_some_and(|end| ticks_ceil(end, fps) <= tick));
+        for gap in &self.intervals[past..] {
+            if tick < ticks_ceil(gap.start, fps) {
+                break;
+            }
+            tick = ticks_ceil(gap.resumed?, fps);
+        }
+        Some(tick)
+    }
+
+    fn resumed_at_tick(&self, tick: i64, fps: u32) -> bool {
+        self.intervals
+            .iter()
+            .any(|g| g.resumed.is_some_and(|end| ticks_ceil(end, fps) == tick))
+    }
+
+    pub fn video_stop(&self, mut stop: Stop) -> Stop {
+        if let Some(start) = self
+            .intervals
+            .iter()
+            .find(|g| g.start < stop.at && g.resumed.is_none_or(|end| end > stop.at))
+            .map(|g| g.start)
+        {
+            stop.at = stop.at.min(start);
+        }
+        stop
+    }
+
+    pub fn report(
+        &self,
+        stop: Stop,
+        fps: u32,
+        warnings: &mut Vec<String>,
+    ) -> Vec<serde_json::Value> {
+        use super::ms;
+        self.intervals
+            .iter()
+            .filter(|g| g.start < stop.at)
+            .map(|g| {
+                let end = g.resumed.unwrap_or(stop.at).min(stop.at);
+                let restored = g.resumed.is_some_and(|at| at <= stop.at);
+                let outcome = if restored { "restored" } else { stop.reason };
+                warnings.push(format!(
+                    "No verified window frames from {:.3} to {:.3} ms ({}). Outcome: {outcome}.",
+                    ms(g.start),
+                    ms(end),
+                    g.cause,
+                ));
+                serde_json::json!({
+                    "start_ms": ms(g.start),
+                    "end_ms": ms(end),
+                    "duration_ms": ms(end - g.start),
+                    "reason": g.cause,
+                    "outcome": outcome,
+                    "missing_ticks": ticks_ceil(end, fps) - ticks_ceil(g.start, fps),
+                    "included_in_video": restored,
+                })
+            })
+            .collect()
+    }
 }
 
 /// Keep one final slot open so that a closing dialog's last verified image
@@ -54,13 +205,71 @@ pub(super) struct FrameQueue {
     pub observed: usize,
     pub last_at: Duration,
     pub hidden_at: Option<Duration>,
+    #[cfg(windows)]
+    pub pending_hide: Option<super::windows::HiddenWindow>,
     pub ended_at: Option<Duration>,
+    pub last_window_poll: Option<Duration>,
+    // The worker has made its final queue update, before entering native Drop.
+    pub sealed: bool,
+    pub gaps: WindowGaps,
+    pub partial_warning: Option<String>,
     pub error: Option<String>,
 }
 
 impl FrameQueue {
-    // Stop the video and input timeline at first hide. The worker must still
-    // prove destruction before the recorder is allowed to publish the take.
+    pub fn poll_complete(&mut self, now: Duration) -> bool {
+        if self.sealed {
+            return false;
+        }
+        if let Some(previous) = self.last_window_poll {
+            if now >= previous + WINDOW_POLL_TIMEOUT {
+                return false;
+            }
+            self.last_window_poll = Some(now);
+        }
+        true
+    }
+
+    pub fn can_encode(&self, wake: Duration) -> bool {
+        self.last_window_poll.is_none_or(|last| last >= wake)
+    }
+
+    pub fn finish(&self, decision: Stop, joined: bool) -> End {
+        let worker = if joined {
+            WorkerExit::Joined
+        } else if self.sealed {
+            WorkerExit::TeardownTimeout
+        } else {
+            WorkerExit::CaptureTimeout
+        };
+        let mut video = self.gaps.video_stop(decision);
+        if worker == WorkerExit::CaptureTimeout || decision.reason == "window_capture_stalled" {
+            // Nothing observed while blocked can justify padding out the
+            // video to a duration limit or to the end of the watchdog.
+            video.at = video.at.min(self.last_window_poll.unwrap_or(self.last_at));
+            if decision.reason != "interrupted" {
+                video.reason = if self.last_window_poll.is_some() {
+                    "window_capture_stalled"
+                } else {
+                    "capture_worker_timeout"
+                };
+            }
+        }
+        let outcome = match video.reason {
+            "interrupted" => Outcome::Interrupted,
+            "duration" if self.gaps.active().is_none() => Outcome::Completed,
+            "source_ended" if self.ended_at.is_some() => Outcome::Completed,
+            _ => Outcome::Partial,
+        };
+        End {
+            video,
+            outcome,
+            worker,
+        }
+    }
+
+    // The strict hide cutoff is provisional until the pinned metadata
+    // verifies destruction independently of the native capture thread.
     pub fn cutoff(&self) -> Option<Duration> {
         self.hidden_at.or(self.ended_at)
     }
@@ -78,11 +287,53 @@ impl FrameQueue {
     pub fn ready(&self, now: Duration, limit: Option<Duration>, interrupted: bool) -> bool {
         self.error.is_none()
             && self.cutoff().is_none()
+            && self.gaps.active().is_none()
+            && self.gaps.terminal.is_none()
             && !interrupted
             && limit.is_none_or(|max| now < max)
     }
 
+    pub fn stop(
+        &self,
+        now: Duration,
+        limit: Option<Duration>,
+        interrupted: Option<Duration>,
+        budget: Option<Duration>,
+    ) -> Option<Stop> {
+        let timeout = self.gaps.active().zip(budget).map(|(start, wait)| Stop {
+            at: start + wait,
+            reason: "window_restore_timeout",
+        });
+        let stalled = self.last_window_poll.map(|last| Stop {
+            at: last + WINDOW_POLL_TIMEOUT,
+            reason: "window_capture_stalled",
+        });
+        [
+            Stop::first(now, self.cutoff(), limit, interrupted),
+            self.gaps.terminal,
+            timeout,
+            stalled,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|s| s.at <= now)
+        .min_by_key(|s| s.at)
+    }
+
+    pub fn next_tick(&self, requested: i64, fps: u32) -> Option<i64> {
+        let tick = self.gaps.next_tick(requested, fps)?;
+        if tick == requested && !self.gaps.resumed_at_tick(tick, fps) {
+            return Some(tick);
+        }
+        // If encoder startup overflowed the bounded queue, the first restored
+        // observation may have been evicted. Never reuse a pre-gap image in
+        // its place. Jump to the first retained post-gap observation.
+        let retained = self.pending.iter().find(|(pts, _, _)| *pts >= tick)?.0;
+        self.gaps.next_tick(retained, fps)
+    }
+
     pub fn push(&mut self, at: Duration, fps: u32, image: RgbaImage) {
+        self.gaps.resume(at);
         self.observed += 1;
         self.last_at = at;
         let tick = ticks_ceil(at, fps).max(1);
@@ -135,15 +386,16 @@ impl VideoFrames {
     }
 
     pub fn next_tick(&self) -> i64 {
-        self.points.len() as i64
+        self.points.last().unwrap() + 1
     }
 
-    pub fn write(
+    pub fn write_at(
         &mut self,
+        tick: i64,
         fresh: Option<RgbaImage>,
         encode: impl FnOnce(&RgbaImage, i64) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        let tick = self.next_tick();
+        debug_assert!(tick >= self.next_tick());
         encode(fresh.as_ref().unwrap_or(&self.last), tick)?;
         if let Some(image) = fresh {
             self.changes += usize::from(image.as_raw() != self.last.as_raw());
@@ -167,10 +419,28 @@ impl VideoFrames {
         // takes shorter than one frame interval (count == 1) intentionally keep
         // the verified initial frame without retroactively rewriting PTS 0.
         let count = stop.frames(fps);
-        while self.next_tick() < count {
-            let tick = self.next_tick();
-            let terminal = (tick + 1 == count).then_some(stop.at);
-            self.write(queue.take(tick, terminal), &mut encode)?;
+        while let Some(tick) = queue.next_tick(self.next_tick(), fps) {
+            if tick >= count {
+                // A window can resume and then close within the same frame
+                // period. Use the next grid point for this last real sample
+                // rather than moving it into the gap or losing the whole gap.
+                if tick == count && tick > self.next_tick() {
+                    if let Some(image) = queue.take(tick, Some(stop.at)) {
+                        self.write_at(tick, Some(image), &mut encode)?;
+                    }
+                }
+                break;
+            }
+            // Never backdate a restoration into a partial tick before the gap.
+            let terminal = (tick + 1 == count).then(|| {
+                queue
+                    .gaps
+                    .intervals
+                    .iter()
+                    .find(|gap| ticks_ceil(gap.start, fps) > tick)
+                    .map_or(stop.at, |gap| stop.at.min(gap.start))
+            });
+            self.write_at(tick, queue.take(tick, terminal), &mut encode)?;
         }
         Ok(())
     }
@@ -189,6 +459,351 @@ mod tests {
         let mut frame = RgbaImage::from_pixel(4, 4, Rgba([0, 0, 0, 255]));
         frame.put_pixel(0, 0, Rgba([value, 0, 0, 255]));
         frame
+    }
+
+    #[test]
+    fn confirmed_source_end_before_stuck_teardown_keeps_the_exact_cutoff() {
+        let mut queue = FrameQueue {
+            observed: 1,
+            last_window_poll: Some(ms(7000)),
+            ended_at: Some(ms(7000)),
+            sealed: true,
+            ..Default::default()
+        };
+        queue.push(ms(6980), 18, image(20));
+        let stop = queue
+            .stop(ms(51_000), Some(ms(16_000)), None, Some(ms(12_000)))
+            .unwrap();
+        let end = queue.finish(stop, false);
+        assert_eq!(end.worker, WorkerExit::TeardownTimeout);
+        assert_eq!(end.outcome, Outcome::Completed);
+        assert_eq!(
+            end.video,
+            Stop {
+                at: ms(7000),
+                reason: "source_ended"
+            }
+        );
+        let mut video = VideoFrames::first(image(10), true);
+        video
+            .drain(&mut queue, end.video, 18, |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(video.points.len(), 126);
+        assert_eq!(video.last, image(20));
+    }
+
+    #[test]
+    fn pending_polls_keep_a_static_window_live_but_a_blocked_read_cannot_pad_time() {
+        let mut queue = FrameQueue {
+            last_window_poll: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        for i in 1..=700 {
+            let now = ms(i * 10);
+            assert!(queue.poll_complete(now));
+            assert!(queue.stop(now, None, None, None).is_none());
+        }
+        assert!(queue.can_encode(ms(7000)));
+        assert!(!queue.can_encode(ms(7001)));
+        let deadline = ms(7000) + WINDOW_POLL_TIMEOUT;
+        assert!(!queue.poll_complete(deadline));
+        let stop = queue.stop(deadline, None, None, None).unwrap();
+        for joined in [false, true] {
+            let end = queue.finish(stop, joined);
+            assert_eq!(end.video.reason, "window_capture_stalled");
+            assert_eq!(end.outcome, Outcome::Partial);
+            assert_eq!(end.video.at, ms(7000));
+        }
+        assert_eq!(queue.ended_at, None);
+    }
+
+    #[test]
+    fn duration_or_ctrl_during_a_blocked_read_never_claims_a_full_take() {
+        let queue = FrameQueue {
+            last_window_poll: Some(ms(400)),
+            ..Default::default()
+        };
+        let limit = Some(ms(700));
+        let stop = queue.stop(ms(800), limit, None, None).unwrap();
+        let end = queue.finish(stop, false);
+        assert_eq!(end.worker, WorkerExit::CaptureTimeout);
+        assert_eq!(end.video.at, ms(400));
+        assert_eq!(end.outcome, Outcome::Partial);
+        assert_eq!(queue.finish(stop, true).outcome, Outcome::Completed);
+        for interrupt in [ms(500), ms(700)] {
+            let stop = queue.stop(ms(800), limit, Some(interrupt), None).unwrap();
+            let end = queue.finish(stop, false);
+            assert_eq!(end.video.reason, "interrupted");
+            assert_eq!(end.outcome, Outcome::Interrupted);
+            assert_eq!(end.video.at, ms(400));
+        }
+    }
+
+    #[test]
+    fn unresolved_restore_and_unconfirmed_close_never_count_as_completion() {
+        let mut queue = FrameQueue::default();
+        queue.gaps.pause(ms(500), "hidden");
+        let stop = queue
+            .stop(ms(800), Some(ms(750)), None, Some(ms(1000)))
+            .unwrap();
+        assert_eq!(queue.finish(stop, true).outcome, Outcome::Partial);
+        let stop = queue.stop(ms(1800), None, None, Some(ms(1000))).unwrap();
+        let end = queue.finish(stop, true);
+        assert_eq!(end.video.at, ms(500));
+        assert_eq!(end.video.reason, "window_restore_timeout");
+        assert_eq!(end.outcome, Outcome::Partial);
+        queue.gaps.end(ms(1100), "window_capture_failed");
+        let stop = queue.stop(ms(1800), None, None, None).unwrap();
+        assert_eq!(queue.finish(stop, true).outcome, Outcome::Partial);
+        let hidden = FrameQueue {
+            hidden_at: Some(ms(300)),
+            ..Default::default()
+        };
+        let stop = hidden.stop(ms(400), None, None, None).unwrap();
+        assert!(hidden.confirmed_hide_wait().is_err());
+        assert_eq!(hidden.finish(stop, true).outcome, Outcome::Partial);
+    }
+
+    #[test]
+    fn pauses_skip_pts_without_creating_observations_or_compressing_time() {
+        let mut queue = FrameQueue {
+            observed: 1,
+            ..Default::default()
+        };
+        queue.push(ms(80), 10, image(20));
+        queue.gaps.pause(ms(150), "minimized");
+        queue.gaps.pause(ms(310), "hidden");
+        assert!(!queue.ready(ms(320), None, false));
+        assert_eq!(queue.gaps.next_tick(2, 10), None);
+        queue.push(ms(550), 10, image(30));
+        assert!(queue.ready(ms(551), None, false));
+        queue.gaps.pause(ms(700), "hidden");
+        queue.push(ms(900), 10, image(40));
+        let stop = queue
+            .stop(ms(1100), Some(ms(1100)), None, Some(ms(500)))
+            .unwrap();
+        let mut video = VideoFrames::first(image(10), true);
+        let mut observed = vec![];
+        video
+            .drain(&mut queue, stop, 10, |frame, tick| {
+                observed.push((tick, frame.get_pixel(0, 0)[0]));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(observed, [(1, 20), (6, 30), (9, 40), (10, 40)]);
+        assert_eq!(video.points, [0, 1, 6, 9, 10]);
+        assert_eq!((queue.observed, video.holds), (4, 1));
+        let mut warnings = vec![];
+        let gaps = queue.gaps.report(stop, 10, &mut warnings);
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(
+            gaps[0],
+            serde_json::json!({
+                "start_ms": 150., "end_ms": 550., "duration_ms": 400.,
+                "reason": "minimized", "outcome": "restored",
+                "missing_ticks": 4, "included_in_video": true,
+            })
+        );
+        assert_eq!(gaps[1]["missing_ticks"], 2);
+    }
+
+    #[test]
+    fn resume_stamped_after_stop_is_not_reported_as_restored() {
+        let mut queue = FrameQueue::default();
+        queue.gaps.pause(ms(150), "minimized");
+        queue.push(ms(550), 10, image(30));
+
+        let stopped = Stop {
+            at: ms(400),
+            reason: "interrupted",
+        };
+        let gaps = queue.gaps.report(stopped, 10, &mut Vec::new());
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0]["outcome"], "interrupted");
+        assert_eq!(gaps[0]["included_in_video"], false);
+        assert_eq!(gaps[0]["end_ms"], 400.0);
+
+        let later = Stop {
+            at: ms(1100),
+            reason: "duration",
+        };
+        let gaps = queue.gaps.report(later, 10, &mut Vec::new());
+        assert_eq!(gaps[0]["outcome"], "restored");
+        assert_eq!(gaps[0]["included_in_video"], true);
+    }
+
+    #[test]
+    fn video_stop_clamps_to_gap_resumed_after_stop() {
+        let mut queue = FrameQueue::default();
+        queue.gaps.pause(ms(150), "minimized");
+        queue.push(ms(550), 10, image(30));
+
+        let stopped = Stop {
+            at: ms(400),
+            reason: "interrupted",
+        };
+        assert_eq!(queue.gaps.video_stop(stopped).at, ms(150));
+
+        let later = Stop {
+            at: ms(1100),
+            reason: "duration",
+        };
+        assert_eq!(queue.gaps.video_stop(later).at, ms(1100));
+    }
+
+    #[test]
+    fn same_tick_resume_still_checks_retained_post_gap_observations() {
+        let mut queue = FrameQueue::default();
+        queue.gaps.pause(ms(10), "minimized");
+        queue.push(ms(20), 10, image(20));
+        // Evict the resumed tick-1 image from a 3-slot queue (as in 4K capture).
+        let big = |v: u8| {
+            let mut frame = RgbaImage::from_pixel(3840, 2160, Rgba([0, 0, 0, 255]));
+            frame.put_pixel(0, 0, Rgba([v, 0, 0, 255]));
+            frame
+        };
+        queue.push(ms(200), 10, big(30));
+        queue.push(ms(300), 10, big(40));
+        queue.push(ms(400), 10, big(50));
+        assert_eq!(queue.next_tick(1, 10), Some(2));
+    }
+
+    #[test]
+    fn terminal_slot_clamps_to_earliest_gap_after_tick() {
+        let mut queue = FrameQueue::default();
+        let mut video = VideoFrames::first(image(10), true);
+        queue.gaps.pause(ms(100), "hidden");
+        queue.push(ms(501), 10, image(20));
+        let tick = queue.gaps.next_tick(video.next_tick(), 10).unwrap();
+        video
+            .write_at(tick, queue.take(tick, None), |_, _| Ok(()))
+            .unwrap();
+        queue.gaps.pause(ms(810), "minimized");
+        queue.push(ms(835), 10, image(30));
+        queue.gaps.pause(ms(845), "hidden");
+        let stop = Stop {
+            at: ms(845),
+            reason: "duration",
+        };
+        video.drain(&mut queue, stop, 10, |_, _| Ok(())).unwrap();
+        assert_eq!(video.points, [0, 6, 7, 8]);
+        assert_eq!(video.last, image(20));
+    }
+
+    #[test]
+    fn unresolved_gap_keeps_the_verified_prefix_and_reports_the_real_stop() {
+        for (limit, interrupted, terminal, expected_at, reason) in [
+            (None, None, None, 650, "window_restore_timeout"),
+            (Some(ms(410)), None, None, 410, "duration"),
+            (Some(ms(410)), Some(ms(320)), None, 320, "interrupted"),
+            (
+                None,
+                None,
+                Some("window_capture_failed"),
+                490,
+                "window_capture_failed",
+            ),
+            (None, None, Some("source_ended"), 490, "source_ended"),
+        ] {
+            let mut queue = FrameQueue {
+                observed: 1,
+                ..Default::default()
+            };
+            queue.push(ms(130), 10, image(20));
+            queue.gaps.pause(ms(150), "hidden");
+            queue.gaps.pause(ms(250), "minimized");
+            assert_eq!(queue.gaps.remaining(ms(649), ms(500)), ms(1));
+            assert!(queue.gaps.remaining(ms(650), ms(500)).is_zero());
+            assert!(queue
+                .stop(ms(319), limit, interrupted, Some(ms(500)))
+                .is_none());
+            match terminal {
+                Some("source_ended") => queue.ended_at = Some(ms(490)),
+                Some(why) => queue.gaps.end(ms(490), why),
+                None => {}
+            }
+            let decision = queue
+                .stop(ms(800), limit, interrupted, Some(ms(500)))
+                .unwrap();
+            assert_eq!((decision.at, decision.reason), (ms(expected_at), reason));
+            let stop = queue.gaps.video_stop(decision);
+            assert_eq!(stop.at, ms(150));
+            let mut video = VideoFrames::first(image(10), true);
+            video.drain(&mut queue, stop, 10, |_, _| Ok(())).unwrap();
+            assert_eq!(video.points, [0, 1]);
+            assert_eq!(video.last, image(20));
+            let gaps = queue.gaps.report(decision, 10, &mut Vec::new());
+            assert_eq!(gaps[0]["outcome"], reason);
+            assert_eq!(gaps[0]["end_ms"], expected_at as f64);
+            assert_eq!(gaps[0]["included_in_video"], false);
+        }
+    }
+
+    #[test]
+    fn live_resume_does_not_backdate_frames_into_a_gap_or_touch_an_open_gap() {
+        let mut queue = FrameQueue::default();
+        let mut video = VideoFrames::first(image(10), true);
+        queue.gaps.pause(ms(100), "hidden");
+        assert_eq!(queue.gaps.next_tick(video.next_tick(), 10), None);
+        queue.push(ms(501), 10, image(20));
+        let tick = queue.gaps.next_tick(video.next_tick(), 10).unwrap();
+        assert_eq!(tick, 6);
+        video
+            .write_at(tick, queue.take(tick, None), |_, _| Ok(()))
+            .unwrap();
+        queue.gaps.pause(ms(810), "minimized");
+        queue.push(ms(835), 10, image(30));
+        let stop = Stop {
+            at: ms(850),
+            reason: "duration",
+        };
+        video.drain(&mut queue, stop, 10, |_, _| Ok(())).unwrap();
+        assert_eq!(video.points, [0, 6, 7, 8]);
+        assert_eq!(video.last, image(20));
+    }
+
+    #[test]
+    fn a_real_frame_just_before_close_cannot_collapse_a_long_gap() {
+        let mut queue = FrameQueue::default();
+        let mut video = VideoFrames::first(image(10), true);
+        queue.gaps.pause(ms(200), "hidden");
+        queue.push(ms(2010), 10, image(20));
+        let stop = Stop {
+            at: ms(2011),
+            reason: "source_ended",
+        };
+        video.drain(&mut queue, stop, 10, |_, _| Ok(())).unwrap();
+        assert_eq!(video.points, [0, 1, 21]);
+        assert_eq!(video.last, image(20));
+    }
+
+    #[test]
+    fn a_slow_encoder_waits_for_a_retained_post_gap_image() {
+        let mut queue = FrameQueue::default();
+        queue.gaps.pause(ms(100), "hidden");
+        for n in 1..=130 {
+            queue.push(ms(1000 + n * 100), 10, image(n as u8));
+        }
+        let tick = queue.next_tick(1, 10).unwrap();
+        assert_eq!(tick, 21);
+        assert_eq!(queue.take(tick, None), Some(image(11)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn input_stays_suspended_until_verified_and_notices_sub_poll_gaps() {
+        let mut gaps = WindowGaps::default();
+        let mut seen = 0;
+        assert_eq!(gaps.suspend_input(&mut seen), None);
+        gaps.pause(ms(1), "hidden");
+        assert_eq!(gaps.suspend_input(&mut seen), Some(ms(1)));
+        assert_eq!(gaps.suspend_input(&mut seen), Some(ms(1)));
+        gaps.resume(ms(9));
+        assert_eq!(gaps.suspend_input(&mut seen), None);
+        gaps.pause(ms(10), "minimized");
+        gaps.resume(ms(11));
+        assert_eq!(gaps.suspend_input(&mut seen), Some(ms(10)));
+        assert_eq!(gaps.suspend_input(&mut seen), None);
     }
 
     #[test]
@@ -253,7 +868,7 @@ mod tests {
         };
         queue.push(ms(56), 30, image(20));
         assert!(wake_at(1, 30) < ms(70));
-        video.write(queue.take(1, None), &mut encode).unwrap();
+        video.write_at(1, queue.take(1, None), &mut encode).unwrap();
         queue.push(ms(96), 30, image(30));
         let stop = Stop::first(ms(150), Some(ms(99)), None, None).unwrap();
         video.drain(&mut queue, stop, 30, encode).unwrap();
@@ -308,7 +923,7 @@ mod tests {
     #[test]
     fn encoder_errors_do_not_count_a_failed_image_as_output() {
         let mut video = VideoFrames::first(image(10), true);
-        let result = video.write(Some(image(20)), |_, _| anyhow::bail!("encoder failed"));
+        let result = video.write_at(1, Some(image(20)), |_, _| anyhow::bail!("encoder failed"));
         assert!(result.is_err());
         assert_eq!(video.points, [0]);
         assert_eq!(video.last, image(10));
