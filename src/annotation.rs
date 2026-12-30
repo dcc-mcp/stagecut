@@ -22,6 +22,15 @@ pub struct Annotations {
     pub highlights: Vec<Rect>,
     #[serde(default)]
     pub redactions: Vec<ScreenshotRedaction>,
+    /// Optional GuideKit marks (hand-drawn Beer-Lambert wet ink, chisel highlights, 8-handle marquees, platters).
+    #[serde(default)]
+    pub marks: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub ink_style: Option<String>,
+    #[serde(default)]
+    pub theme: Option<String>,
+    #[serde(default)]
+    pub elapsed_s: Option<f64>,
     #[serde(default)]
     pub accent: Option<String>,
     #[serde(default)]
@@ -79,7 +88,8 @@ pub fn annotate_screenshot(
     let mut de = serde_json::Deserializer::from_str(trimmed);
     let ann: Annotations =
         serde_path_to_error::deserialize(&mut de).context("Read screenshot annotations")?;
-    de.end().context("Trailing data after screenshot annotations")?;
+    de.end()
+        .context("Trailing data after screenshot annotations")?;
 
     if let Some(ref accent) = ann.accent {
         let _ = parse_hex_color(accent)?;
@@ -112,29 +122,42 @@ pub fn annotate_screenshot(
     apply_screenshot_highlights(&mut img, &ann.highlights)?;
     apply_masks(&mut img, masks);
 
+    let font_path_buf = ann
+        .font_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| {
+            let path = Path::new(p);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                annotations_path
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(path)
+            }
+        });
+
+    if !ann.marks.is_empty() {
+        let fonts = FontChain::with_custom_font(font_path_buf.as_deref())?;
+        crate::guidekit_layer::render_guidekit_marks_onto_image(
+            &mut img,
+            &ann.marks,
+            ann.ink_style.as_deref(),
+            ann.theme.as_deref(),
+            ann.elapsed_s,
+            &fonts,
+        )?;
+    }
+
     let final_img = if let Some(ref caption) = ann.caption {
         let trimmed_cap = caption.trim();
         if trimmed_cap.chars().count() > MAX_CAPTION_CHARS {
             bail!("Caption must be at most 512 characters");
         }
         if !trimmed_cap.is_empty() {
-            let font_path_buf = ann
-                .font_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|p| {
-                    let path = Path::new(p);
-                    if path.is_absolute() {
-                        path.to_path_buf()
-                    } else {
-                        annotations_path
-                            .parent()
-                            .filter(|d| !d.as_os_str().is_empty())
-                            .unwrap_or_else(|| Path::new("."))
-                            .join(path)
-                    }
-                });
             let fonts = FontChain::with_custom_font(font_path_buf.as_deref())?;
             append_screenshot_caption_with_fonts(&img, trimmed_cap, &fonts)?
         } else {

@@ -340,10 +340,10 @@ jobs:
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes
           fi
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber ./*.tar.gz ./*.zip ./SHA256SUMS.txt
-          # On retries the downstream demo job may already have uploaded either asset.
+          # On retries downstream demo jobs may already have uploaded their demo assets.
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets |
             jq -er '.assets[] | if .state == "uploaded" and .size > 0 then .name else error("Incomplete asset: " + .name) end' |
-            grep -Fvx -e "${DEMO_PREFIX}.mp4" -e "${DEMO_PREFIX}-cover.png" |
+            grep -Fvx -e "${DEMO_PREFIX}.mp4" -e "${DEMO_PREFIX}-cover.png" -e "stagecut-guidekit-web-annotation-2k.mp4" -e "stagecut-guidekit-web-annotation-2k-cover.png" |
             sort > "$RUNNER_TEMP/uploaded-assets"
           printf '%s\n' *.tar.gz *.zip SHA256SUMS.txt | sort > "$RUNNER_TEMP/expected-assets"
           diff -u "$RUNNER_TEMP/expected-assets" "$RUNNER_TEMP/uploaded-assets"
@@ -362,6 +362,21 @@ jobs:
       asset_prefix: ${{ needs.source.outputs.demo_prefix }}
       section_title: Offline Skills Bundle Installation & Feature Demo
       summary: "Includes self-contained `stagecut-skills-bundle-<version>-<platform>.zip` archives with prebuilt `stagecut` CLI + LGPL 2.1 FFmpeg 8.1 runtime for zero-download offline installation."
+
+  release-guidekit-web-demo:
+    needs: [source, github-release, release-demo-video]
+    if: needs.source.outputs.tag != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-demo-video.yml
+    with:
+      tag: ${{ needs.source.outputs.tag }}
+      video_path: assets/showcase/guidekit-web-github-annotation.mp4
+      cover_path: assets/showcase/guidekit-web-github-annotation-thumb.png
+      asset_prefix: stagecut-guidekit-web-annotation-2k
+      marker_id: stagecut-guidekit-web-demo
+      section_title: Real-Web DOM Annotation & Bilingual Walkthrough (StageCut × GuideKit Web SDK)
+      summary: "Captured directly on live `https://github.com/dcc-mcp` via `scripts/web_annotate.mjs` + embedded `@guidekit/sdk` (`stagecut guidekit web-sdk`), directed with `stagecut auto-camera --focus-track`, and rendered 1:1 unscaled at 2K (`2560×1440`, `dusk` Studio Backdrop)."
 
   publish-clawhub:
     needs: [source, github-release]

@@ -42,7 +42,10 @@ pub struct VlogAssembleReport {
 
 pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
     if opts.output.exists() {
-        bail!("Refusing to overwrite existing screenplay {}", opts.output.display());
+        bail!(
+            "Refusing to overwrite existing screenplay {}",
+            opts.output.display()
+        );
     }
 
     let mut media_files = opts.inputs.clone();
@@ -86,16 +89,21 @@ pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
 
     // 4 beats per shot gives ~1.6-2.4s rhythmic vlog cuts (classic Douyin / TikTok pacing)
     let default_shot_ms = (beat_ms * 4.0).round().clamp(1200.0, 3200.0) as i64;
-    let total_budget_ms = opts.target_duration_ms.unwrap_or(
-        (media_files.len() as i64 * default_shot_ms + 3000).min(45_000),
-    );
+    let total_budget_ms = opts
+        .target_duration_ms
+        .unwrap_or((media_files.len() as i64 * default_shot_ms + 3000).min(45_000));
 
     let mut sources: BTreeMap<String, Recording> = BTreeMap::new();
     let mut scenes: Vec<Scene> = Vec::new();
     let mut cards: Vec<TimedCard> = Vec::new();
     let mut cur_story_ms = 0_i64;
 
-    if let Some(title) = opts.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(title) = opts
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let dur = (beat_ms * 4.0).round().clamp(1400.0, 2400.0) as i64;
         scenes.push(Scene::Card {
             duration_ms: dur,
@@ -132,7 +140,10 @@ pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
     let remaining_after_outro = (total_budget_ms - cur_story_ms - 1800).max(1200);
     let per_item_ms = (remaining_after_outro / media_files.len() as i64).clamp(1100, 4000);
     // Snap per_item_ms to nearest beat multiple
-    let snapped_shot_ms = snap_to_beat_interval(per_item_ms, beat_report.as_ref().map(|b| b.beat_interval_ms));
+    let snapped_shot_ms = snap_to_beat_interval(
+        per_item_ms,
+        beat_report.as_ref().map(|b| b.beat_interval_ms),
+    );
 
     for (idx, path) in media_files.iter().enumerate() {
         let rel = make_relative(out_dir, path);
@@ -207,7 +218,12 @@ pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
         }
     }
 
-    if let Some(loc) = opts.location.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(loc) = opts
+        .location
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if cur_story_ms > 2400 {
             cards.push(TimedCard {
                 start_ms: if opts.title.is_some() { 1800 } else { 300 },
@@ -263,6 +279,7 @@ pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
             captions: Vec::new(),
             chapters: Vec::new(),
             highlights: Vec::new(),
+            guidekit: Vec::new(),
             spotlights: Vec::new(),
             magnifiers: Vec::new(),
             redactions: Vec::new(),
@@ -311,8 +328,9 @@ pub fn assemble_vlog(opts: &VlogAssembleOptions) -> Result<VlogAssembleReport> {
 
     let mut tmp = tempfile::NamedTempFile::new_in(out_dir)?;
     serde_json::to_writer_pretty(&mut tmp, &screenplay)?;
-    tmp.persist_noclobber(&opts.output)
-        .map_err(|e| anyhow::anyhow!("Persist screenplay {}: {}", opts.output.display(), e.error))?;
+    tmp.persist_noclobber(&opts.output).map_err(|e| {
+        anyhow::anyhow!("Persist screenplay {}: {}", opts.output.display(), e.error)
+    })?;
 
     Ok(VlogAssembleReport {
         output: opts.output.to_string_lossy().into_owned(),
@@ -355,14 +373,20 @@ fn is_supported_media(p: &Path) -> bool {
 
 fn is_image_file(p: &Path) -> bool {
     matches!(
-        p.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+        p.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
         Some("png" | "jpg" | "jpeg" | "webp" | "bmp")
     )
 }
 
 fn is_video_file(p: &Path) -> bool {
     matches!(
-        p.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+        p.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
         Some("mp4" | "mov" | "webm" | "mkv")
     )
 }

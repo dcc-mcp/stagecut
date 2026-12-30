@@ -61,13 +61,23 @@ def write_zip_entry(
     zf.writestr(info, data)
 
 
-def write_deterministic_zip(source_dir: Path, output_zip: Path, prefix: str = "") -> Path:
+def write_deterministic_zip(
+    source_dir: Path,
+    output_zip: Path,
+    prefix: str = "",
+    extra_skills_dir: Path | None = None,
+) -> Path:
     output_zip.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(output_zip, "w", compression=ZIP_DEFLATED, compresslevel=9) as zf:
         for file_path, rel in iter_packable_files(source_dir):
             arcname = f"{prefix}/{rel.as_posix()}" if prefix else rel.as_posix()
             is_exec = rel.suffix in {".sh", ".cmd", ".py"} or (os.name != "nt" and os.access(file_path, os.X_OK))
             write_zip_entry(zf, arcname, file_path.read_bytes(), executable=is_exec)
+        if extra_skills_dir is not None and extra_skills_dir.is_dir():
+            for file_path, rel in iter_packable_files(extra_skills_dir):
+                arcname = f"{prefix}/skills/{rel.as_posix()}" if prefix else f"skills/{rel.as_posix()}"
+                is_exec = rel.suffix in {".sh", ".cmd", ".py"} or (os.name != "nt" and os.access(file_path, os.X_OK))
+                write_zip_entry(zf, arcname, file_path.read_bytes(), executable=is_exec)
     return output_zip
 
 
@@ -203,7 +213,7 @@ def offline_install_doc(version: str, platform: str) -> str:
         "This archive contains:\n"
         "- All canonical multi-platform StageCut Agent Skills (`skills/stagecut`, `skills/pr-demo-video`, `skills/dcc-demo-video`, ...)\n"
         "- Agent Plugin manifests for Codex, Claude Code, Antigravity, Cursor, and OpenClaw\n"
-        "- Prebuilt `stagecut` CLI + replaceable LGPL 2.1 FFmpeg 8.1 shared libraries under `runtime/`\n\n"
+        "- Prebuilt `stagecut` CLI (with embedded GuideKit 22-mark annotation engine, `stagecut guidekit web-sdk`, `scripts/web_annotate.mjs` + `@guidekit/sdk`, `edit.guidekit`, and `stagecut annotate` `marks`) + replaceable LGPL 2.1 FFmpeg 8.1 shared libraries under `runtime/`\n\n"
         "Zero internet access or extra downloads are required.\n\n"
         "## Quick Verify\n\n"
         "```sh\n"
@@ -216,7 +226,13 @@ def offline_install_doc(version: str, platform: str) -> str:
     )
 
 
-def build_offline_bundle(version: str, platform: str, runtime_source: Path, output_zip: Path) -> Path:
+def build_offline_bundle(
+    version: str,
+    platform: str,
+    runtime_source: Path,
+    output_zip: Path,
+    guidekit_plugin: Path | None = None,
+) -> Path:
     output_zip.parent.mkdir(parents=True, exist_ok=True)
     runtime_entries = load_runtime_entries(runtime_source)
     has_cli = any(rel.name in {"stagecut", "stagecut.exe"} and not is_sym for rel, _, _, is_sym in runtime_entries)
@@ -227,6 +243,10 @@ def build_offline_bundle(version: str, platform: str, runtime_source: Path, outp
         for file_path, rel in iter_packable_files(ROOT / "plugins/stagecut"):
             is_exec = rel.suffix in {".sh", ".cmd", ".py"} or (os.name != "nt" and os.access(file_path, os.X_OK))
             write_zip_entry(zf, f"stagecut/{rel.as_posix()}", file_path.read_bytes(), executable=is_exec)
+        if guidekit_plugin is not None and (guidekit_plugin / "skills").is_dir():
+            for file_path, rel in iter_packable_files(guidekit_plugin / "skills"):
+                is_exec = rel.suffix in {".sh", ".cmd", ".py"} or (os.name != "nt" and os.access(file_path, os.X_OK))
+                write_zip_entry(zf, f"stagecut/skills/{rel.as_posix()}", file_path.read_bytes(), executable=is_exec)
         for rel, data, is_exec, is_sym in runtime_entries:
             write_zip_entry(
                 zf,
@@ -271,16 +291,43 @@ def main() -> int:
         metavar="PLATFORM=DIR",
         help="Bundle an unpacked runtime directory into stagecut-skills-bundle-<ver>-<platform>.zip",
     )
+    parser.add_argument(
+        "--guidekit-plugin",
+        type=Path,
+        default=None,
+        help="Optional GuideKit Agent Plugin directory (e.g. ../guidekit/plugins/guidekit) whose skills are co-bundled into offline bundles",
+    )
+    parser.add_argument(
+        "--guidekit-web-sdk",
+        type=Path,
+        default=None,
+        help="Optional @guidekit/sdk directory (e.g. ../guidekit/packages/guidekit-js) to sync into skills/stagecut/scripts/guidekit-sdk before packaging",
+    )
     args = parser.parse_args()
+
+    if args.guidekit_web_sdk is not None:
+        sdk_dest = ROOT / "plugins/stagecut/skills/stagecut/scripts/guidekit-sdk"
+        sdk_dest.mkdir(parents=True, exist_ok=True)
+        for name in ("index.mjs", "dom.mjs", "canvas.mjs", "index.d.ts", "package.json"):
+            src_f = args.guidekit_web_sdk / name
+            if not src_f.is_file():
+                raise FileNotFoundError(f"Missing GuideKit Web SDK file: {src_f}")
+            (sdk_dest / name).write_bytes(src_f.read_bytes())
 
     manifest = json.loads((ROOT / ".github/clawhub-skills.json").read_text(encoding="utf-8"))
     plugin_meta = json.loads((ROOT / "plugins/stagecut/plugin.json").read_text(encoding="utf-8"))
     version = plugin_meta["version"]
 
+    extra_skills = (
+        args.guidekit_plugin / "skills"
+        if args.guidekit_plugin is not None and (args.guidekit_plugin / "skills").is_dir()
+        else None
+    )
     plugin_zip = write_deterministic_zip(
         ROOT / "plugins/stagecut",
         args.out_dir / f"stagecut-agent-plugin-{version}.zip",
         prefix="stagecut",
+        extra_skills_dir=extra_skills,
     )
     print(f"Packaged {plugin_zip}")
 
@@ -297,6 +344,7 @@ def main() -> int:
             platform,
             runtime_source,
             args.out_dir / f"stagecut-skills-bundle-{version}-{platform}.zip",
+            guidekit_plugin=args.guidekit_plugin,
         )
         print(f"Packaged offline bundle {bundle_zip}")
     return 0

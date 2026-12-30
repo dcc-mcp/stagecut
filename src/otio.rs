@@ -14,9 +14,9 @@ use serde_json::{json, Map, Value};
 
 use crate::effects::stylize::StylizeConfig;
 use crate::screenplay::{
-    Backdrop, Caption, CardSpec, ColorGrade, CompareSide, Cover, Edit, FitMode, KenBurnsSpec, Recording, Render,
-    RenderPreset, Scene, Screenplay, SoundConfig, Style, TimedCard, TransitionKind, TransitionSpec,
-    DEFAULT_FPS,
+    Backdrop, Caption, CardSpec, ColorGrade, CompareSide, Cover, Edit, FitMode, KenBurnsSpec,
+    Recording, Render, RenderPreset, Scene, Screenplay, SoundConfig, Style, TimedCard,
+    TransitionKind, TransitionSpec, DEFAULT_FPS,
 };
 
 pub type Metadata = Map<String, Value>;
@@ -438,8 +438,14 @@ impl Transition {
         TransitionSpec {
             kind,
             duration_ms: dur_ms.clamp(50, 3000),
-            softness: sc.and_then(|v| v.get("softness")).and_then(Value::as_f64).map(|v| v as f32),
-            motion_blur: sc.and_then(|v| v.get("motion_blur")).and_then(Value::as_f64).map(|v| v as f32),
+            softness: sc
+                .and_then(|v| v.get("softness"))
+                .and_then(Value::as_f64)
+                .map(|v| v as f32),
+            motion_blur: sc
+                .and_then(|v| v.get("motion_blur"))
+                .and_then(Value::as_f64)
+                .map(|v| v as f32),
             cubic_zoom_easing: sc
                 .and_then(|v| v.get("cubic_zoom_easing"))
                 .and_then(Value::as_bool)
@@ -516,10 +522,7 @@ pub struct Track {
 impl Track {
     pub fn new(id: &str, name: impl Into<String>, kind: &str, role: &str) -> Self {
         let mut metadata = Map::new();
-        metadata.insert(
-            "stagecut".to_string(),
-            json!({ "id": id, "role": role }),
-        );
+        metadata.insert("stagecut".to_string(), json!({ "id": id, "role": role }));
         Self {
             otio_schema: "Track.1".to_string(),
             name: name.into(),
@@ -689,7 +692,12 @@ impl OtiodBundle {
     }
 
     pub fn create(root: impl AsRef<Path>, timeline: &Timeline) -> Result<Self> {
-        if timeline.metadata.get("stagecut").and_then(|meta| meta.get("unsupported_recording_overlays")).is_some() {
+        if timeline
+            .metadata
+            .get("stagecut")
+            .and_then(|meta| meta.get("unsupported_recording_overlays"))
+            .is_some()
+        {
             ensure_valid(timeline, None)?;
         }
         let root = root.as_ref().to_path_buf();
@@ -752,19 +760,28 @@ pub fn validate_otio(
 ) -> Result<OtioValidationReport> {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
-    if let Some(skipped) = timeline.metadata.get("stagecut")
+    if let Some(skipped) = timeline
+        .metadata
+        .get("stagecut")
         .and_then(|meta| meta.get("unsupported_recording_overlays"))
         .and_then(Value::as_array)
     {
         for field in skipped.iter().filter_map(Value::as_str) {
             let issue = format!("Cannot map recording-space edit.{field} to a scene timeline. Bake the recording before project export.");
-            if field == "redactions" { errors.push(issue); } else { warnings.push(issue); }
+            if field == "redactions" {
+                errors.push(issue);
+            } else {
+                warnings.push(issue);
+            }
         }
     }
     let mut seen_ids = HashSet::new();
 
     if timeline.otio_schema != "Timeline.1" {
-        errors.push(format!("Invalid root OTIO_SCHEMA: {}", timeline.otio_schema));
+        errors.push(format!(
+            "Invalid root OTIO_SCHEMA: {}",
+            timeline.otio_schema
+        ));
     }
     if timeline.tracks.otio_schema != "Stack.1" {
         errors.push(format!(
@@ -899,7 +916,10 @@ pub fn validate_otio(
 pub fn ensure_valid(timeline: &Timeline, bundle: Option<&OtiodBundle>) -> Result<()> {
     let report = validate_otio(timeline, bundle)?;
     if !report.valid {
-        bail!("OTIO validation failed:\n - {}", report.errors.join("\n - "));
+        bail!(
+            "OTIO validation failed:\n - {}",
+            report.errors.join("\n - ")
+        );
     }
     Ok(())
 }
@@ -914,7 +934,11 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
         .unwrap_or_else(|| (w * 9 / 16).max(2) & !1);
 
     let mut tl = Timeline::new(name.unwrap_or("StageCut Project"), fps, [w, h]);
-    if let Some(sc) = tl.metadata.get_mut("stagecut").and_then(Value::as_object_mut) {
+    if let Some(sc) = tl
+        .metadata
+        .get_mut("stagecut")
+        .and_then(Value::as_object_mut)
+    {
         sc.insert(
             "layout_mode".to_string(),
             Value::String(
@@ -957,8 +981,11 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
                 if let Scene::Compare { before, after, .. } = scene {
                     for side in [before, after] {
                         if let CompareSide::Source { source, .. } = side {
-                            if let Some(rec) = edit.sources.get(source).or_else(||
-                                (source == "default").then_some(&screenplay.recording)) {
+                            if let Some(rec) = edit
+                                .sources
+                                .get(source)
+                                .or_else(|| (source == "default").then_some(&screenplay.recording))
+                            {
                                 compare_sources.insert(source, &rec.path);
                             }
                         }
@@ -968,27 +995,38 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
             if !compare_sources.is_empty() {
                 sc.insert("compare_sources".into(), json!(compare_sources));
             }
-            sc.insert("canvas_overlays".into(), json!({
-                "highlights": edit.highlights,
-                "spotlights": edit.spotlights,
-                "magnifiers": edit.magnifiers,
-                "redactions": edit.redactions,
-                "insets": edit.insets,
-                "graphics": edit.graphics,
-                "luts": edit.luts
-            }));
+            sc.insert(
+                "canvas_overlays".into(),
+                json!({
+                    "highlights": edit.highlights,
+                    "guidekit": edit.guidekit,
+                    "spotlights": edit.spotlights,
+                    "magnifiers": edit.magnifiers,
+                    "redactions": edit.redactions,
+                    "insets": edit.insets,
+                    "graphics": edit.graphics,
+                    "luts": edit.luts
+                }),
+            );
         } else {
             let edit = &screenplay.edit;
             let unsupported: Vec<_> = [
                 ("redactions", !edit.redactions.is_empty()),
                 ("spotlights", !edit.spotlights.is_empty()),
                 ("magnifiers", !edit.magnifiers.is_empty()),
-                ("camera", !edit.camera.is_empty() || edit.camera_auto.is_some_and(|c| c.enabled)),
+                (
+                    "camera",
+                    !edit.camera.is_empty() || edit.camera_auto.is_some_and(|c| c.enabled),
+                ),
                 ("highlights", !edit.highlights.is_empty()),
+                ("guidekit", !edit.guidekit.is_empty()),
                 ("insets", !edit.insets.is_empty()),
                 ("graphics", !edit.graphics.is_empty()),
                 ("luts", !edit.luts.is_empty()),
-            ].into_iter().filter_map(|(key, present)| present.then_some(key)).collect();
+            ]
+            .into_iter()
+            .filter_map(|(key, present)| present.then_some(key))
+            .collect();
             if !unsupported.is_empty() {
                 sc.insert("unsupported_recording_overlays".into(), json!(unsupported));
             }
@@ -1027,179 +1065,178 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
                 | Scene::Diagram { transition_in, .. } => *transition_in,
             };
             if let Some(spec) = tr {
-                v1.children.push(TrackItem::Transition(
-                    Transition::from_stagecut_with_audio(
+                v1.children
+                    .push(TrackItem::Transition(Transition::from_stagecut_with_audio(
                         &format!("tr_{:02}", idx),
                         spec,
                         fps,
                         None,
-                    ),
-                ));
+                    )));
             }
         }
         match scene {
-                Scene::Clip {
-                    source,
-                    crop,
-                    camera,
-                    start_ms,
-                    end_ms,
-                    speed,
-                    fit_mode,
-                    ken_burns,
-                    color,
-                    stylize,
-                    audio_gain,
-                    voiceover,
-                    ..
-                } => {
-                    let media_url = screenplay
-                        .edit
-                        .sources
-                        .get(source)
-                        .map(|r| r.path.clone())
-                        .unwrap_or_else(|| screenplay.recording.path.clone());
-                    let dur_ms = (end_ms - start_ms).max(100);
-                    let mr = MediaReference::external(
-                        media_url,
-                        TimeRange::from_ms(0, (*end_ms).max(dur_ms), fps),
-                        json!({ "source_key": source, "media_kind": "video" }),
-                    );
-                    let mut extra = Map::new();
-                    extra.insert("scene_kind".to_string(), json!("clip"));
-                    extra.insert("source_key".to_string(), json!(source));
-                    extra.insert(
-                        "fit_mode".to_string(),
-                        serde_json::to_value(fit_mode).unwrap_or(json!("cover")),
-                    );
-                    extra.insert("audio_gain".to_string(), json!(audio_gain));
-                    if let Some(crop) = crop {
-                        extra.insert("crop".to_string(), json!(crop));
-                    }
-                    if !camera.is_empty() {
-                        extra.insert("camera".to_string(), json!(camera));
-                    }
-                    if let Some(kb) = ken_burns {
-                        extra.insert(
-                            "ken_burns".to_string(),
-                            serde_json::to_value(kb).unwrap_or(Value::Null),
-                        );
-                    }
-                    if let Some(c) = color {
-                        extra.insert(
-                            "color".to_string(),
-                            serde_json::to_value(c).unwrap_or(Value::Null),
-                        );
-                    }
-                    if let Some(st) = stylize {
-                        extra.insert(
-                            "stylize".to_string(),
-                            serde_json::to_value(st).unwrap_or(Value::Null),
-                        );
-                    }
-                    if let Some(vo) = voiceover {
-                        extra.insert("voiceover".to_string(), json!(vo));
-                    }
-                    let mut clip = Clip::new(
-                        clip_id.clone(),
-                        format!("Clip {}: {}", idx + 1, source),
-                        TimeRange::from_ms(*start_ms, dur_ms, fps),
-                        mr,
-                        Some(extra),
-                    );
-                    if (*speed - 1.0).abs() > 1e-4 {
-                        clip.effects.push(Effect::linear_time_warp(
-                            format!("Speed {:.2}x", speed),
-                            *speed,
-                            &format!("warp_{clip_id}"),
-                        ));
-                    }
-                    v1.children.push(TrackItem::Clip(clip));
+            Scene::Clip {
+                source,
+                crop,
+                camera,
+                start_ms,
+                end_ms,
+                speed,
+                fit_mode,
+                ken_burns,
+                color,
+                stylize,
+                audio_gain,
+                voiceover,
+                ..
+            } => {
+                let media_url = screenplay
+                    .edit
+                    .sources
+                    .get(source)
+                    .map(|r| r.path.clone())
+                    .unwrap_or_else(|| screenplay.recording.path.clone());
+                let dur_ms = (end_ms - start_ms).max(100);
+                let mr = MediaReference::external(
+                    media_url,
+                    TimeRange::from_ms(0, (*end_ms).max(dur_ms), fps),
+                    json!({ "source_key": source, "media_kind": "video" }),
+                );
+                let mut extra = Map::new();
+                extra.insert("scene_kind".to_string(), json!("clip"));
+                extra.insert("source_key".to_string(), json!(source));
+                extra.insert(
+                    "fit_mode".to_string(),
+                    serde_json::to_value(fit_mode).unwrap_or(json!("cover")),
+                );
+                extra.insert("audio_gain".to_string(), json!(audio_gain));
+                if let Some(crop) = crop {
+                    extra.insert("crop".to_string(), json!(crop));
                 }
-                Scene::Image {
-                    path,
-                    duration_ms,
-                    fit_mode,
-                    ken_burns,
-                    color,
-                    stylize,
-                    voiceover,
-                    ..
-                } => {
-                    let mr = MediaReference::external(
-                        path.clone(),
-                        TimeRange::from_ms(0, *duration_ms, fps),
-                        json!({ "media_kind": "image" }),
-                    );
-                    let mut extra = Map::new();
-                    extra.insert("scene_kind".to_string(), json!("image"));
-                    extra.insert(
-                        "fit_mode".to_string(),
-                        serde_json::to_value(fit_mode).unwrap_or(json!("cover")),
-                    );
-                    if let Some(kb) = ken_burns {
-                        extra.insert(
-                            "ken_burns".to_string(),
-                            serde_json::to_value(kb).unwrap_or(Value::Null),
-                        );
-                    }
-                    if let Some(c) = color {
-                        extra.insert(
-                            "color".to_string(),
-                            serde_json::to_value(c).unwrap_or(Value::Null),
-                        );
-                    }
-                    if let Some(st) = stylize {
-                        extra.insert(
-                            "stylize".to_string(),
-                            serde_json::to_value(st).unwrap_or(Value::Null),
-                        );
-                    }
-                    if let Some(vo) = voiceover {
-                        extra.insert("voiceover".to_string(), json!(vo));
-                    }
-                    let clip = Clip::new(
-                        clip_id,
-                        format!("Image {}", idx + 1),
-                        TimeRange::from_ms(0, *duration_ms, fps),
-                        mr,
-                        Some(extra),
-                    );
-                    v1.children.push(TrackItem::Clip(clip));
+                if !camera.is_empty() {
+                    extra.insert("camera".to_string(), json!(camera));
                 }
-                other => {
-                    let dur_ms = match other {
-                        Scene::Card { duration_ms, .. }
-                        | Scene::Compare { duration_ms, .. }
-                        | Scene::Diagram { duration_ms, .. } => *duration_ms,
-                        Scene::Terminal { duration_ms, .. } => duration_ms.unwrap_or(3000),
-                        _ => 2000,
-                    };
-                    let mut params = Map::new();
-                    params.insert(
-                        "scene".to_string(),
-                        serde_json::to_value(other).unwrap_or(Value::Null),
-                    );
-                    let mr = MediaReference::generator(
-                        "stagecut.scene.v1",
-                        TimeRange::from_ms(0, dur_ms, fps),
-                        params,
-                        json!({ "scene_kind": "generator" }),
-                    );
-                    let mut extra = Map::new();
-                    extra.insert("scene_kind".to_string(), json!("generator"));
+                if let Some(kb) = ken_burns {
                     extra.insert(
-                        "scene".to_string(),
-                        serde_json::to_value(other).unwrap_or(Value::Null),
+                        "ken_burns".to_string(),
+                        serde_json::to_value(kb).unwrap_or(Value::Null),
                     );
-                    let clip = Clip::new(
-                        clip_id,
-                        format!("Scene {}", idx + 1),
-                        TimeRange::from_ms(0, dur_ms, fps),
-                        mr,
-                        Some(extra),
+                }
+                if let Some(c) = color {
+                    extra.insert(
+                        "color".to_string(),
+                        serde_json::to_value(c).unwrap_or(Value::Null),
                     );
-                    v1.children.push(TrackItem::Clip(clip));
+                }
+                if let Some(st) = stylize {
+                    extra.insert(
+                        "stylize".to_string(),
+                        serde_json::to_value(st).unwrap_or(Value::Null),
+                    );
+                }
+                if let Some(vo) = voiceover {
+                    extra.insert("voiceover".to_string(), json!(vo));
+                }
+                let mut clip = Clip::new(
+                    clip_id.clone(),
+                    format!("Clip {}: {}", idx + 1, source),
+                    TimeRange::from_ms(*start_ms, dur_ms, fps),
+                    mr,
+                    Some(extra),
+                );
+                if (*speed - 1.0).abs() > 1e-4 {
+                    clip.effects.push(Effect::linear_time_warp(
+                        format!("Speed {:.2}x", speed),
+                        *speed,
+                        &format!("warp_{clip_id}"),
+                    ));
+                }
+                v1.children.push(TrackItem::Clip(clip));
+            }
+            Scene::Image {
+                path,
+                duration_ms,
+                fit_mode,
+                ken_burns,
+                color,
+                stylize,
+                voiceover,
+                ..
+            } => {
+                let mr = MediaReference::external(
+                    path.clone(),
+                    TimeRange::from_ms(0, *duration_ms, fps),
+                    json!({ "media_kind": "image" }),
+                );
+                let mut extra = Map::new();
+                extra.insert("scene_kind".to_string(), json!("image"));
+                extra.insert(
+                    "fit_mode".to_string(),
+                    serde_json::to_value(fit_mode).unwrap_or(json!("cover")),
+                );
+                if let Some(kb) = ken_burns {
+                    extra.insert(
+                        "ken_burns".to_string(),
+                        serde_json::to_value(kb).unwrap_or(Value::Null),
+                    );
+                }
+                if let Some(c) = color {
+                    extra.insert(
+                        "color".to_string(),
+                        serde_json::to_value(c).unwrap_or(Value::Null),
+                    );
+                }
+                if let Some(st) = stylize {
+                    extra.insert(
+                        "stylize".to_string(),
+                        serde_json::to_value(st).unwrap_or(Value::Null),
+                    );
+                }
+                if let Some(vo) = voiceover {
+                    extra.insert("voiceover".to_string(), json!(vo));
+                }
+                let clip = Clip::new(
+                    clip_id,
+                    format!("Image {}", idx + 1),
+                    TimeRange::from_ms(0, *duration_ms, fps),
+                    mr,
+                    Some(extra),
+                );
+                v1.children.push(TrackItem::Clip(clip));
+            }
+            other => {
+                let dur_ms = match other {
+                    Scene::Card { duration_ms, .. }
+                    | Scene::Compare { duration_ms, .. }
+                    | Scene::Diagram { duration_ms, .. } => *duration_ms,
+                    Scene::Terminal { duration_ms, .. } => duration_ms.unwrap_or(3000),
+                    _ => 2000,
+                };
+                let mut params = Map::new();
+                params.insert(
+                    "scene".to_string(),
+                    serde_json::to_value(other).unwrap_or(Value::Null),
+                );
+                let mr = MediaReference::generator(
+                    "stagecut.scene.v1",
+                    TimeRange::from_ms(0, dur_ms, fps),
+                    params,
+                    json!({ "scene_kind": "generator" }),
+                );
+                let mut extra = Map::new();
+                extra.insert("scene_kind".to_string(), json!("generator"));
+                extra.insert(
+                    "scene".to_string(),
+                    serde_json::to_value(other).unwrap_or(Value::Null),
+                );
+                let clip = Clip::new(
+                    clip_id,
+                    format!("Scene {}", idx + 1),
+                    TimeRange::from_ms(0, dur_ms, fps),
+                    mr,
+                    Some(extra),
+                );
+                v1.children.push(TrackItem::Clip(clip));
             }
         }
     }
@@ -1213,8 +1250,8 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
                     .iter()
                     .find(|t| t.after_clip + 1 == idx)
                 {
-                    v1.children.push(TrackItem::Transition(
-                        Transition::from_stagecut_with_audio(
+                    v1.children
+                        .push(TrackItem::Transition(Transition::from_stagecut_with_audio(
                             &format!("tr_{:02}", idx),
                             TransitionSpec {
                                 kind: ct.kind,
@@ -1225,8 +1262,7 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
                             },
                             fps,
                             ct.audio_crossfade_ms,
-                        ),
-                    ));
+                        )));
                 }
             }
             let dur_ms = (c.end_ms - c.start_ms).max(100);
@@ -1279,7 +1315,10 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
             json!({ "card": tc.card }),
         );
         let mut extra = Map::new();
-        extra.insert("timeline_start_s".to_string(), json!(tc.start_ms as f64 / 1000.0));
+        extra.insert(
+            "timeline_start_s".to_string(),
+            json!(tc.start_ms as f64 / 1000.0),
+        );
         extra.insert(
             "card".to_string(),
             serde_json::to_value(&tc.card).unwrap_or(Value::Null),
@@ -1312,7 +1351,10 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
             json!({ "text": cap.text }),
         );
         let mut extra = Map::new();
-        extra.insert("timeline_start_s".to_string(), json!(cap.start_ms as f64 / 1000.0));
+        extra.insert(
+            "timeline_start_s".to_string(),
+            json!(cap.start_ms as f64 / 1000.0),
+        );
         extra.insert("text".to_string(), json!(cap.text));
         if let Some(pos) = cap.position {
             extra.insert(
@@ -1337,11 +1379,14 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
         "Video",
         "adjustment_grade",
     );
-    let mut grade_val =
-        serde_json::to_value(screenplay.edit.color.clone().unwrap_or_default()).unwrap_or(json!({}));
+    let mut grade_val = serde_json::to_value(screenplay.edit.color.clone().unwrap_or_default())
+        .unwrap_or(json!({}));
     if let Some(obj) = grade_val.as_object_mut() {
         obj.insert("id".to_string(), json!("eff_color_grade"));
-        obj.insert("enabled".to_string(), json!(screenplay.edit.color.is_some()));
+        obj.insert(
+            "enabled".to_string(),
+            json!(screenplay.edit.color.is_some()),
+        );
     }
     fx1.effects.push(Effect::new(
         "Global Color Grade & 3D LUT",
@@ -1380,11 +1425,14 @@ pub fn otio_from_screenplay(screenplay: &Screenplay, name: Option<&str>) -> Time
 
     // Track A1: audio_bgm
     let mut a1 = Track::new("track_a1", "A1 BGM & Soundscape", "Audio", "audio_bgm");
-    let mut mix_val =
-        serde_json::to_value(screenplay.edit.sound.clone().unwrap_or_default()).unwrap_or(json!({}));
+    let mut mix_val = serde_json::to_value(screenplay.edit.sound.clone().unwrap_or_default())
+        .unwrap_or(json!({}));
     if let Some(obj) = mix_val.as_object_mut() {
         obj.insert("id".to_string(), json!("eff_audio_mix"));
-        obj.insert("enabled".to_string(), json!(screenplay.edit.sound.is_some()));
+        obj.insert(
+            "enabled".to_string(),
+            json!(screenplay.edit.sound.is_some()),
+        );
     }
     a1.effects.push(Effect::new(
         "Audio Mix & Ducking",
@@ -1403,8 +1451,12 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
     let sc_root = timeline.metadata.get("stagecut");
     // Never drop malformed privacy metadata silently.
     let overlays: Edit = serde_json::from_value(
-        sc_root.and_then(|v| v.get("canvas_overlays")).cloned().unwrap_or_else(|| json!({}))
-    ).context("Invalid StageCut canvas overlays")?;
+        sc_root
+            .and_then(|v| v.get("canvas_overlays"))
+            .cloned()
+            .unwrap_or_else(|| json!({})),
+    )
+    .context("Invalid StageCut canvas overlays")?;
     let fps = timeline.fps().round().clamp(1.0, 240.0) as u32;
     let canvas_dims = sc_root
         .and_then(|v| v.get("canvas"))
@@ -1567,15 +1619,12 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
                         .and_then(|m| m.target_url.clone())
                         .unwrap_or_default();
                     let is_image = scene_kind == "image"
-                        || mr
-                            .as_ref()
-                            .and_then(|m| {
-                                m.metadata
-                                    .get("stagecut")
-                                    .and_then(|s| s.get("media_kind"))
-                                    .and_then(Value::as_str)
-                            })
-                            == Some("image");
+                        || mr.as_ref().and_then(|m| {
+                            m.metadata
+                                .get("stagecut")
+                                .and_then(|s| s.get("media_kind"))
+                                .and_then(Value::as_str)
+                        }) == Some("image");
 
                     let fit_mode: FitMode = sc
                         .and_then(|v| v.get("fit_mode"))
@@ -1616,12 +1665,14 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
                                 src_counter += 1;
                                 format!("src_{src_counter}")
                             });
-                        sources.entry(source_key.clone()).or_insert_with(|| Recording {
-                            path: url,
-                            platform: None,
-                            dimensions: None,
-                            events: Vec::new(),
-                        });
+                        sources
+                            .entry(source_key.clone())
+                            .or_insert_with(|| Recording {
+                                path: url,
+                                platform: None,
+                                dimensions: None,
+                                events: Vec::new(),
+                            });
                         let start_ms = c.source_range.start_time.to_ms().max(0);
                         let end_ms =
                             (start_ms + c.source_range.duration.to_ms().max(100)).max(start_ms + 1);
@@ -1632,10 +1683,18 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
                             .unwrap_or(1.0);
                         scenes.push(Scene::Clip {
                             source: source_key,
-                            crop: sc.and_then(|v| v.get("crop")).cloned()
-                                .map(serde_json::from_value).transpose().context("Invalid clip crop")?,
-                            camera: sc.and_then(|v| v.get("camera")).cloned()
-                                .map(serde_json::from_value).transpose().context("Invalid clip camera")?
+                            crop: sc
+                                .and_then(|v| v.get("crop"))
+                                .cloned()
+                                .map(serde_json::from_value)
+                                .transpose()
+                                .context("Invalid clip crop")?,
+                            camera: sc
+                                .and_then(|v| v.get("camera"))
+                                .cloned()
+                                .map(serde_json::from_value)
+                                .transpose()
+                                .context("Invalid clip camera")?
                                 .unwrap_or_default(),
                             start_ms,
                             end_ms,
@@ -1658,15 +1717,16 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
 
     // Prefer edited V1 bindings. Restore comparison-only media from metadata.
     if let Some(paths) = sc_root.and_then(|v| v.get("compare_sources")) {
-        let paths: BTreeMap<String, String> = serde_json::from_value(paths.clone())
-            .context("Invalid StageCut comparison sources")?;
+        let paths: BTreeMap<String, String> =
+            serde_json::from_value(paths.clone()).context("Invalid StageCut comparison sources")?;
         for scene in &scenes {
             if let Scene::Compare { before, after, .. } = scene {
                 for side in [before, after] {
                     if let CompareSide::Source { source, .. } = side {
                         if let Some(path) = paths.get(source) {
                             sources.entry(source.clone()).or_insert_with(|| Recording {
-                                path: path.clone(), ..Recording::default()
+                                path: path.clone(),
+                                ..Recording::default()
                             });
                         }
                     }
@@ -1766,6 +1826,7 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
             captions,
             chapters,
             highlights: overlays.highlights,
+            guidekit: overlays.guidekit,
             spotlights: overlays.spotlights,
             magnifiers: overlays.magnifiers,
             redactions: overlays.redactions,
@@ -1798,7 +1859,11 @@ pub fn create_empty_project_timeline(
     let (w, h) = preset.map_or((1920, 1080), RenderPreset::dimensions);
     let mut tl = Timeline::new(name, f64::from(fps.max(1)), [w, h]);
     if let Some(p) = preset {
-        if let Some(sc) = tl.metadata.get_mut("stagecut").and_then(Value::as_object_mut) {
+        if let Some(sc) = tl
+            .metadata
+            .get_mut("stagecut")
+            .and_then(Value::as_object_mut)
+        {
             sc.insert(
                 "render".to_string(),
                 serde_json::to_value(Render {
@@ -1998,7 +2063,10 @@ mod tests {
         let exported = otio_to_screenplay(&otio_from_screenplay(&sp, None)).unwrap();
         assert_eq!(exported.edit.clip_transitions.len(), 1);
         assert_eq!(exported.edit.clip_transitions[0].after_clip, 1);
-        assert_eq!(exported.edit.clip_transitions[0].audio_crossfade_ms, Some(250));
+        assert_eq!(
+            exported.edit.clip_transitions[0].audio_crossfade_ms,
+            Some(250)
+        );
     }
 
     #[test]

@@ -67,9 +67,9 @@ fn candidate(shot: &Shot, crop: Crop, edit: &Edit) -> Result<Spotlight, Spotligh
         rect,
         shape: SpotlightShape::RoundedRect,
         follow_cursor: false,
-        dim: 0.20,
+        dim: 0.18,
         blur: 0.0,
-        feather: 56.0,
+        feather: 64.0,
         vignette: 0.0,
     })
 }

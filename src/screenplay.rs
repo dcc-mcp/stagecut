@@ -442,6 +442,10 @@ pub struct Edit {
     pub chapters: Vec<Chapter>,
     #[serde(default)]
     pub highlights: Vec<Overlay>,
+    /// Timed GuideKit annotation layers (hand-drawn Beer-Lambert wet ink, 4x4 MSAA chisel highlighters,
+    /// animated two-pass marching-ants + 8-handle marquee selections, and frosted glass platters).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guidekit: Vec<crate::guidekit_layer::GuideKitCue>,
     /// Keep selected recording regions sharp while dimming or defocusing the surroundings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spotlights: Vec<Spotlight>,
@@ -520,7 +524,8 @@ impl Edit {
             )*};
         }
         shift!(
-            captions, chapters, cards, highlights, spotlights, magnifiers, insets, graphics, luts
+            captions, chapters, cards, highlights, guidekit, spotlights, magnifiers, insets,
+            graphics, luts
         );
     }
 
@@ -533,7 +538,9 @@ impl Edit {
                 intervals.extend(self.$field.iter().map(|cue| (cue.start_ms, cue.end_ms)));
             )*};
         }
-        include_cues!(captions, cards, highlights, spotlights, magnifiers, insets, graphics, luts);
+        include_cues!(
+            captions, cards, highlights, guidekit, spotlights, magnifiers, insets, graphics, luts
+        );
         intervals
     }
 }

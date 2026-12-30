@@ -597,11 +597,37 @@ enum Command {
     /// Print the AI-friendly self-describing EffectManifest & plugin protocol registry
     Registry,
 
+    /// Expose embedded GuideKit standard annotation protocol (`capabilities`, `schema`, `tools`, `mark`, `call`, `web-sdk`)
+    Guidekit {
+        #[command(subcommand)]
+        action: GuidekitAction,
+    },
+
     #[command(hide = true)]
     Motion {
         screenplay: PathBuf,
         #[arg(long, default_value_t = 20)]
         step_ms: i64,
+    },
+}
+
+#[derive(Subcommand)]
+enum GuidekitAction {
+    /// Print GuideKit `guidekit.agent-mark.v1` capabilities JSON
+    Capabilities,
+    /// Print GuideKit JSON Schema (draft 2020-12) for all 22 mark kinds
+    Schema,
+    /// Print GuideKit MCP-compatible tool definitions
+    Tools,
+    /// Evaluate a `guidekit.agent-mark.v1` request from stdin
+    Mark,
+    /// Execute a `guidekit.tool-call.v1` request from stdin
+    Call,
+    /// Export the embedded `@guidekit/sdk` Web SDK (`index.mjs`, `dom.mjs`, `canvas.mjs`, `index.d.ts`) and `web_annotate.mjs` recorder
+    WebSdk {
+        /// Optional output directory to extract `@guidekit/sdk` + `web_annotate.mjs` into (omit to print embedded manifest)
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -1574,6 +1600,93 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
         Command::Registry => {
             let reg = effect_manifest_registry();
             emit_json(&reg, compact)?;
+        }
+        Command::Guidekit { action } => {
+            use std::io::Read;
+            if let GuidekitAction::WebSdk { out } = action {
+                const EMBEDDED_WEB_FILES: &[(&str, &str)] = &[
+                    (
+                        "web_annotate.mjs",
+                        include_str!(
+                            "../plugins/stagecut/skills/stagecut/scripts/web_annotate.mjs"
+                        ),
+                    ),
+                    (
+                        "guidekit-sdk/index.mjs",
+                        include_str!(
+                            "../plugins/stagecut/skills/stagecut/scripts/guidekit-sdk/index.mjs"
+                        ),
+                    ),
+                    (
+                        "guidekit-sdk/dom.mjs",
+                        include_str!(
+                            "../plugins/stagecut/skills/stagecut/scripts/guidekit-sdk/dom.mjs"
+                        ),
+                    ),
+                    (
+                        "guidekit-sdk/canvas.mjs",
+                        include_str!(
+                            "../plugins/stagecut/skills/stagecut/scripts/guidekit-sdk/canvas.mjs"
+                        ),
+                    ),
+                    (
+                        "guidekit-sdk/index.d.ts",
+                        include_str!(
+                            "../plugins/stagecut/skills/stagecut/scripts/guidekit-sdk/index.d.ts"
+                        ),
+                    ),
+                    (
+                        "guidekit-sdk/package.json",
+                        include_str!(
+                            "../plugins/stagecut/skills/stagecut/scripts/guidekit-sdk/package.json"
+                        ),
+                    ),
+                ];
+                let mut written = Vec::new();
+                if let Some(dir) = out {
+                    std::fs::create_dir_all(&dir)
+                        .with_context(|| format!("Create {}", dir.display()))?;
+                    for (rel, body) in EMBEDDED_WEB_FILES {
+                        let dest = dir.join(rel);
+                        if let Some(parent) = dest.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        std::fs::write(&dest, body)
+                            .with_context(|| format!("Write {}", dest.display()))?;
+                        written.push(dest.display().to_string());
+                    }
+                }
+                let report = serde_json::json!({
+                    "sdk": "@guidekit/sdk",
+                    "protocol": "guidekit.agent-mark.v1",
+                    "mark_count": 22,
+                    "files": EMBEDDED_WEB_FILES.iter().map(|(k, v)| serde_json::json!({"path": k, "bytes": v.len()})).collect::<Vec<_>>(),
+                    "extracted": written,
+                });
+                emit_json(&report, compact)?;
+                return Ok(());
+            }
+            let raw = match action {
+                GuidekitAction::Capabilities => guidekit::agent_capabilities_json(),
+                GuidekitAction::Schema => guidekit::agent_mark_request_schema().to_string(),
+                GuidekitAction::Tools => guidekit::agent_tools_json(),
+                GuidekitAction::Mark | GuidekitAction::Call => {
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    let clean = buf.trim_start_matches('\u{feff}');
+                    match action {
+                        GuidekitAction::Mark => guidekit::render_agent_mark_json(clean)
+                            .map_err(|e| anyhow::anyhow!(e))?,
+                        GuidekitAction::Call => {
+                            guidekit::call_agent_tool_json(clean).map_err(|e| anyhow::anyhow!(e))?
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                GuidekitAction::WebSdk { .. } => unreachable!(),
+            };
+            let val: serde_json::Value = serde_json::from_str(&raw)?;
+            emit_json(&val, compact)?;
         }
         Command::Motion {
             screenplay,

@@ -48,6 +48,11 @@ on:
         required: false
         type: string
         default: Feature Showcase Video
+      marker_id:
+        description: HTML comment marker identifier for idempotent Release Notes embedding
+        required: false
+        type: string
+        default: stagecut-release-demo
       summary:
         description: Optional Markdown description rendered below the embedded video thumbnail
         required: false
@@ -128,6 +133,7 @@ jobs:
           COVER_FILE: ${{ steps.prepare.outputs.cover_file }}
           COVER_NAME: ${{ steps.prepare.outputs.cover_name }}
           SECTION_TITLE: ${{ inputs.section_title }}
+          MARKER_ID: ${{ inputs.marker_id }}
           SUMMARY: ${{ inputs.summary }}
         run: |
           set -euo pipefail
@@ -150,13 +156,14 @@ jobs:
           video_name = os.environ["VIDEO_NAME"]
           cover_name = os.environ.get("COVER_NAME", "")
           title = os.environ["SECTION_TITLE"].strip() or "Feature Showcase Video"
+          marker_id = os.environ.get("MARKER_ID", "").strip() or "stagecut-release-demo"
           summary = os.environ.get("SUMMARY", "").strip()
 
           video_url = f"https://github.com/{repo}/releases/download/{tag}/{video_name}"
           cover_url = f"https://github.com/{repo}/releases/download/{tag}/{cover_name}" if cover_name else ""
 
-          start_marker = "<!-- stagecut-release-demo:start -->"
-          end_marker = "<!-- stagecut-release-demo:end -->"
+          start_marker = f"<!-- {marker_id}:start -->"
+          end_marker = f"<!-- {marker_id}:end -->"
           block_lines = [start_marker, f"### {title}", ""]
           if cover_url:
               block_lines.append(f"[![{title}]({cover_url})]({video_url})")
