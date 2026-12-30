@@ -250,6 +250,12 @@ pub fn run_record_with_ready(
     follow_window_resize: bool,
     on_ready: impl FnOnce(serde_json::Value),
 ) -> Result<serde_json::Value> {
+    if req.list {
+        if req.status_file.is_some() {
+            bail!("--status-file cannot be used with --list");
+        }
+        return run_record_with_ready_inner(req, follow_window_resize, on_ready);
+    }
     let recording_id = format!(
         "stagecut-{}-{}",
         std::process::id(),
@@ -310,6 +316,13 @@ struct LifecycleStatus {
 
 impl LifecycleStatus {
     fn create(path: &Path, recording_id: &str) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("Create StageCut status directory {}", parent.display())
+                })?;
+            }
+        }
         let mut file = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -991,7 +1004,7 @@ mod timing_tests {
     #[test]
     fn lifecycle_status_is_append_only_and_has_a_ready_contract() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("status.jsonl");
+        let path = dir.path().join("nested").join("status.jsonl");
         let mut status = LifecycleStatus::create(&path, "recording-1")?;
         status.write("ready", serde_json::json!({
             "recording_id": "recording-1",
@@ -1009,6 +1022,26 @@ mod timing_tests {
         assert_eq!(rows[1]["timing_origin"], "first_verified_frame");
         assert_eq!(rows[2]["event"], "stopped");
         Ok(())
+    }
+
+    #[test]
+    fn list_mode_rejects_status_file() {
+        let req = RecordRequest {
+            list: true,
+            request_permission: false,
+            screen: None,
+            window: None,
+            system_audio: false,
+            show_keys: false,
+            show_pointer: false,
+            output: None,
+            fps: None,
+            duration_ms: None,
+            cursor: None,
+            status_file: Some(PathBuf::from("status.jsonl")),
+        };
+        let err = run_record_with_ready(&req, false, |_| {}).unwrap_err();
+        assert!(err.to_string().contains("--status-file cannot be used with --list"));
     }
 
     #[test]

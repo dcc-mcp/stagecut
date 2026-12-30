@@ -161,7 +161,7 @@ def resolve_binary(install_dir: Path | None = None) -> tuple[Path | None, Path |
     exe = _exe_name()
     env_bin = os.environ.get("STAGECUT_BIN", "").strip()
     if env_bin:
-        p = Path(env_bin)
+        p = Path(env_bin).resolve()
         if p.is_file():
             return p, _ffmpeg_dir_for_binary(p), "env:STAGECUT_BIN"
 

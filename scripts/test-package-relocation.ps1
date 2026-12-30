@@ -23,7 +23,7 @@ $wrapperPath = (Resolve-Path -LiteralPath $Wrapper).Path
 $root = Join-Path ([IO.Path]::GetTempPath()) ("stagecut-relocation-" + [guid]::NewGuid().ToString("N"))
 $binDir = Join-Path $root "bin"
 $runtime = Join-Path $root "runtime"
-$foreign = Join-Path $root "foreign"
+$foreign = Join-Path ([IO.Path]::GetTempPath()) ("stagecut-foreign-" + [guid]::NewGuid().ToString("N"))
 
 try {
     New-Item -ItemType Directory -Force -Path $binDir, $runtime, $foreign | Out-Null
@@ -56,5 +56,8 @@ try {
 } finally {
     if (Test-Path -LiteralPath $root) {
         Remove-Item -LiteralPath $root -Recurse -Force
+    }
+    if (Test-Path -LiteralPath $foreign) {
+        Remove-Item -LiteralPath $foreign -Recurse -Force
     }
 }
