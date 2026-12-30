@@ -17,6 +17,7 @@ mod macos;
 mod windows;
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -84,6 +85,7 @@ pub struct RecordRequest {
     pub fps: Option<u32>,
     pub duration_ms: Option<u64>,
     pub cursor: Option<CursorMode>,
+    pub status_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -244,6 +246,108 @@ pub fn run_resizable_window_record(req: &RecordRequest) -> Result<serde_json::Va
 /// Notify a controller once the first verified frame has reached the encoder.
 /// A listing, failed startup or already-ended take never signals readiness.
 pub fn run_record_with_ready(
+    req: &RecordRequest,
+    follow_window_resize: bool,
+    on_ready: impl FnOnce(serde_json::Value),
+) -> Result<serde_json::Value> {
+    let recording_id = format!(
+        "stagecut-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let mut status = req
+        .status_file
+        .as_deref()
+        .map(|path| LifecycleStatus::create(path, &recording_id))
+        .transpose()?;
+    if let Some(status) = status.as_mut() {
+        status.write("starting", serde_json::json!({
+            "recording_id": recording_id,
+            "pid": std::process::id(),
+            "follow_window_resize": follow_window_resize,
+        }))?;
+    }
+    let result = run_record_with_ready_inner(req, follow_window_resize, |ready| {
+        if let Some(status) = status.as_mut() {
+            let _ = status.write("ready", serde_json::json!({
+                "recording_id": recording_id,
+                "ready": true,
+                "timing_origin": "first_verified_frame",
+                "details": ready,
+            }));
+        }
+        on_ready(ready);
+    });
+    match result {
+        Ok(mut report) => {
+            report["capture"]["recording_id"] = recording_id.clone().into();
+            if let Some(status) = status.as_mut() {
+                status.write("stopped", serde_json::json!({
+                    "recording_id": recording_id,
+                    "report": report,
+                }))?;
+            }
+            Ok(report)
+        }
+        Err(error) => {
+            if let Some(status) = status.as_mut() {
+                let _ = status.write("failed", serde_json::json!({
+                    "recording_id": recording_id,
+                    "error": error.to_string(),
+                }));
+            }
+            Err(error)
+        }
+    }
+}
+
+struct LifecycleStatus {
+    file: fs::File,
+}
+
+impl LifecycleStatus {
+    fn create(path: &Path, recording_id: &str) -> Result<Self> {
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)
+            .with_context(|| format!("Create StageCut status file {}", path.display()))?;
+        writeln!(file, "{}", serde_json::json!({
+            "schema": "stagecut-recording-status-v1",
+            "event": "created",
+            "recording_id": recording_id,
+        }))?;
+        file.sync_data()?;
+        Ok(Self { file })
+    }
+
+    fn write(&mut self, event: &str, details: serde_json::Value) -> Result<()> {
+        let mut row = match details {
+            serde_json::Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        row.insert("schema".into(), "stagecut-recording-status-v1".into());
+        row.insert("event".into(), event.into());
+        row.insert(
+            "written_unix_ms".into(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX)
+                .into(),
+        );
+        writeln!(self.file, "{}", serde_json::Value::Object(row))?;
+        self.file.sync_data()?;
+        Ok(())
+    }
+}
+
+fn run_record_with_ready_inner(
     req: &RecordRequest,
     follow_window_resize: bool,
     on_ready: impl FnOnce(serde_json::Value),
@@ -883,6 +987,29 @@ fn crop_to_even(img: RgbaImage, ew: u32, eh: u32) -> RgbaImage {
 mod timing_tests {
     use super::*;
     use crate::media::available_video_formats;
+
+    #[test]
+    fn lifecycle_status_is_append_only_and_has_a_ready_contract() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("status.jsonl");
+        let mut status = LifecycleStatus::create(&path, "recording-1")?;
+        status.write("ready", serde_json::json!({
+            "recording_id": "recording-1",
+            "ready": true,
+            "timing_origin": "first_verified_frame",
+        }))?;
+        status.write("stopped", serde_json::json!({"recording_id":"recording-1"}))?;
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(path)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<std::result::Result<_, _>>()?;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["event"], "created");
+        assert_eq!(rows[1]["event"], "ready");
+        assert_eq!(rows[1]["timing_origin"], "first_verified_frame");
+        assert_eq!(rows[2]["event"], "stopped");
+        Ok(())
+    }
 
     #[test]
     fn window_destruction_requires_encoded_content_and_reports_early_stop() {
