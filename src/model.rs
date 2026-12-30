@@ -15,10 +15,9 @@ use crate::screenplay::{
     parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, CaptionPosition,
     CaptionStyle, CaptionTheme, CardSpec, Chapter, ChapterBarPosition, ClipTransition, ColorGrade,
     CompareMode, CompareSide, Cover, CursorStyle, DiagramSpec, Event, FitMode, Inset, KenBurnsSpec,
-    LayerBlendMode,
-    Magnifier, Overlay, Platform, Point, Rect, Redaction, RedactionStyle, RenderPreset,
-    Scene, Screenplay, ShortcutStyle, SoundConfig, SpeedRamp, Spotlight, TimedCard, TransitionSpec,
-    TypingDisplay, VibeMotion, Watermark, WatermarkPosition, MAX_ZOOM,
+    LayerBlendMode, Magnifier, Overlay, Platform, Point, Rect, Redaction, RedactionStyle,
+    RenderPreset, Scene, Screenplay, ShortcutStyle, SoundConfig, SpeedRamp, Spotlight, TimedCard,
+    TransitionSpec, TypingDisplay, VibeMotion, Watermark, WatermarkPosition, MAX_ZOOM,
 };
 use crate::terminal::TerminalRenderer;
 
@@ -301,11 +300,7 @@ impl AudioCrossfade {
                     break;
                 }
                 let l = pcm[f * ch] * gain;
-                let r = if ch >= 2 {
-                    pcm[f * ch + 1] * gain
-                } else {
-                    l
-                };
+                let r = if ch >= 2 { pcm[f * ch + 1] * gain } else { l };
                 stereo[dst * 2] = l;
                 stereo[dst * 2 + 1] = r;
             }
@@ -471,6 +466,7 @@ pub struct CompiledStory {
     pub captions: Vec<Caption>,
     pub chapters: Vec<Chapter>,
     pub highlights: Vec<Overlay>,
+    pub guidekit: Vec<crate::guidekit_layer::CompiledGuideKitCue>,
     pub redactions: Vec<Redaction>,
     pub spotlights: Vec<Spotlight>,
     pub magnifiers: Vec<Magnifier>,
@@ -1200,10 +1196,11 @@ impl CompiledStory {
                     // Clips are contiguous at speed 1.0 in the v1 audio path, so the
                     // story center maps directly into the selected source interval.
                     let src_delta = (actual_center - out_clip.story_start_ms).round() as i64;
-                    cf.outgoing_source_center_ms = (out_clip.source_start_ms + src_delta).min(source_end);
-                    cf.incoming_source_center_ms =
-                        (in_clip.source_start_ms + (actual_center - in_clip.story_start_ms).round() as i64)
-                            .min(source_end);
+                    cf.outgoing_source_center_ms =
+                        (out_clip.source_start_ms + src_delta).min(source_end);
+                    cf.incoming_source_center_ms = (in_clip.source_start_ms
+                        + (actual_center - in_clip.story_start_ms).round() as i64)
+                        .min(source_end);
                     cf.outgoing_trim_ms = (out_clip.source_start_ms.max(source_start), source_end);
                     cf.incoming_trim_ms = (in_clip.source_start_ms.max(source_start), source_end);
                     cf
@@ -1214,6 +1211,12 @@ impl CompiledStory {
 
         let compiled_color =
             compile_color_grade(screenplay.edit.color.as_ref(), &root).context("edit.color")?;
+        let guidekit = crate::guidekit_layer::compile_guidekit_cues(
+            &screenplay.edit.guidekit,
+            src_w,
+            src_h,
+            story_duration_ms,
+        )?;
 
         Ok(Self {
             luts: crate::effects::lut::LutTrack::compile(
@@ -1245,6 +1248,7 @@ impl CompiledStory {
             captions: screenplay.edit.captions.clone(),
             chapters: screenplay.edit.chapters.clone(),
             highlights: screenplay.edit.highlights.clone(),
+            guidekit,
             redactions: screenplay.edit.redactions.clone(),
             spotlights: screenplay.edit.spotlights.clone(),
             magnifiers: screenplay.edit.magnifiers.clone(),
@@ -1703,10 +1707,16 @@ impl CompiledStory {
                 if !(50..=3000).contains(&tr.duration_ms) {
                     bail!("edit.scenes[{i}].transition_in.duration_ms must be in 50..=3000");
                 }
-                if tr.softness.is_some_and(|s| !s.is_finite() || !(0.0..=0.25).contains(&s)) {
+                if tr
+                    .softness
+                    .is_some_and(|s| !s.is_finite() || !(0.0..=0.25).contains(&s))
+                {
                     bail!("edit.scenes[{i}].transition_in.softness must be in 0.0..=0.25");
                 }
-                if tr.motion_blur.is_some_and(|s| !s.is_finite() || !(0.0..=1.0).contains(&s)) {
+                if tr
+                    .motion_blur
+                    .is_some_and(|s| !s.is_finite() || !(0.0..=1.0).contains(&s))
+                {
                     bail!("edit.scenes[{i}].transition_in.motion_blur must be in 0.0..=1.0");
                 }
             }
@@ -1850,6 +1860,12 @@ impl CompiledStory {
 
         let compiled_color =
             compile_color_grade(screenplay.edit.color.as_ref(), &root).context("edit.color")?;
+        let guidekit_scenes = crate::guidekit_layer::compile_guidekit_cues(
+            &screenplay.edit.guidekit,
+            output_width,
+            output_height,
+            story_duration_ms,
+        )?;
 
         Ok(Self {
             luts: crate::effects::lut::LutTrack::compile(
@@ -1893,6 +1909,7 @@ impl CompiledStory {
             captions: screenplay.edit.captions.clone(),
             chapters: screenplay.edit.chapters.clone(),
             highlights: screenplay.edit.highlights.clone(),
+            guidekit: guidekit_scenes,
             redactions: screenplay.edit.redactions.clone(),
             spotlights: screenplay.edit.spotlights.clone(),
             magnifiers: screenplay.edit.magnifiers.clone(),
@@ -2244,10 +2261,8 @@ mod tests {
 
     #[test]
     fn validate_common_rejects_invalid_audio_polish_config() {
-        let mut sp: Screenplay = serde_json::from_value(
-            crate::screenplay::checked_example_screenplay(),
-        )
-        .unwrap();
+        let mut sp: Screenplay =
+            serde_json::from_value(crate::screenplay::checked_example_screenplay()).unwrap();
         sp.edit.audio_polish = Some(AudioPolishConfig {
             mode: AudioPolishMode::Gentle,
             true_peak_dbtp: 1.0,
@@ -2306,10 +2321,16 @@ fn validate_clip_transitions(screenplay: &Screenplay, boundary_count: usize) -> 
         if tr.duration_ms < 50 || tr.duration_ms > 3000 {
             bail!("edit.clip_transitions[{i}].duration_ms must be in 50..=3000");
         }
-        if tr.softness.is_some_and(|s| !s.is_finite() || !(0.0..=0.25).contains(&s)) {
+        if tr
+            .softness
+            .is_some_and(|s| !s.is_finite() || !(0.0..=0.25).contains(&s))
+        {
             bail!("edit.clip_transitions[{i}].softness must be in 0.0..=0.25");
         }
-        if tr.motion_blur.is_some_and(|s| !s.is_finite() || !(0.0..=1.0).contains(&s)) {
+        if tr
+            .motion_blur
+            .is_some_and(|s| !s.is_finite() || !(0.0..=1.0).contains(&s))
+        {
             bail!("edit.clip_transitions[{i}].motion_blur must be in 0.0..=1.0");
         }
         if tr.audio_crossfade_ms.is_some_and(|ms| ms > 3000) {
@@ -2389,10 +2410,14 @@ fn compile_color_grade(grade: Option<&ColorGrade>, root: &Path) -> Result<Option
     if !g.halation.is_finite() || !(0.0..=1.0).contains(&g.halation) {
         bail!("halation must be in 0.0..=1.0");
     }
-    if g.white_balance.is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v)) {
+    if g.white_balance
+        .is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v))
+    {
         bail!("white_balance must be in 0.0..=1.0");
     }
-    if g.highlight_rolloff.is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v)) {
+    if g.highlight_rolloff
+        .is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v))
+    {
         bail!("highlight_rolloff must be in 0.0..=1.0");
     }
     if let Some(cdl) = &g.cdl {
@@ -2411,7 +2436,9 @@ fn compile_color_grade(grade: Option<&ColorGrade>, root: &Path) -> Result<Option
             bail!("cdl saturation must be in 0.0..=3.0");
         }
     }
-    let declared_space = g.lut_input_space.unwrap_or(crate::effects::lut3d::LutInputSpace::Srgb);
+    let declared_space = g
+        .lut_input_space
+        .unwrap_or(crate::effects::lut3d::LutInputSpace::Srgb);
     if matches!(
         declared_space,
         crate::effects::lut3d::LutInputSpace::PqRec2020

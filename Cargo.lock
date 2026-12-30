@@ -529,6 +529,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "guidekit"
+version = "0.1.0"
+source = "git+https://github.com/dcc-mcp/guidekit.git?rev=b5935702983f4da879c26f36c9880ab1567b3a8e#b5935702983f4da879c26f36c9880ab1567b3a8e"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1118,6 +1127,7 @@ dependencies = [
  "fontdb",
  "fontdue",
  "gif",
+ "guidekit",
  "image",
  "libc",
  "libloading",

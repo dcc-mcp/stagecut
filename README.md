@@ -44,6 +44,21 @@ stagecut render trial.json -o trial.mp4
 - **Render** offline at UHD60 or opt into an external NVIDIA encoder with `--nvenc-ffmpeg /path/to/ffmpeg`. Use compatible hardware for UHD120/130 and verify playback on the target device. Requested output fps and real-time throughput are separate. StageCut outputs 8-bit SDR video.
 - **Hand off** rendered cuts to editors with the optional [OTIO, XML and EDL exporter](scripts/editor_handoff.py). See the project notes for baked effects and source conform limitations.
 
+## Real-Web DOM Annotation & Chinese Translation · 33 seconds (StageCut × GuideKit Web SDK)
+
+[![StageCut x GuideKit live 2K DOM annotation and Chinese translation on dcc-mcp GitHub homepage](assets/showcase/guidekit-web-github-annotation-thumb.png)](assets/showcase/guidekit-web-github-annotation.mp4)
+
+[Watch the 2K MP4 (2560×1440, 30 fps, 33 s)](assets/showcase/guidekit-web-github-annotation.mp4) · [GitHub Release 2K Asset](https://github.com/dcc-mcp/stagecut/releases/download/v0.14.0/stagecut-guidekit-web-annotation-2k.mp4) · [Web Annotation Walkthrough Guide](plugins/stagecut/skills/stagecut/references/web-annotation-walkthrough.md)
+
+Captured live on [`https://github.com/dcc-mcp`](https://github.com/dcc-mcp) with StageCut's bundled **`@guidekit/sdk`** + [`scripts/web_annotate.mjs`](plugins/stagecut/skills/stagecut/scripts/web_annotate.mjs): exact `Range.getClientRects()` hand-drawn underlines, non-darkening 30° chisel highlighter, outward-only DOM marquee & lasso selections (zero icon slicing), collision-free Chinese margin translation notes, and clickable `×` status pill dismissal — directed with `stagecut auto-camera --focus-track` and rendered 1:1 unscaled at 2K (`2560×1440`, `dusk` Studio Backdrop).
+
+~~~sh
+stagecut guidekit web-sdk --out ./guidekit-web --json
+node ./guidekit-web/web_annotate.mjs web-plan.json -o raw_2k.mp4 --focus-track focus.json --screenplay screenplay.json --json
+stagecut auto-camera screenplay.json --focus-track focus.json --spotlight -o directed.json --json
+stagecut render directed.json -o final_2k.mp4 --json
+~~~
+
 ## Browser tutorial · 18 seconds
 
 [![StageCut spotlights a DCC-MCP search result and marks the matching word](assets/showcase/browser-tutorial-thumb.png)](assets/showcase/browser-tutorial.mp4)

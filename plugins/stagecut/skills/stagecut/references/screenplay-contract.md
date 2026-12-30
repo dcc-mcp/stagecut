@@ -92,7 +92,7 @@ Set `blur` alongside `source` to soften the wallpaper. It defaults to 24 for vid
 Each entry in `edit.spotlights` needs a `rect` and a story interval from `start_ms` (inclusive) to `end_ms` (exclusive). Use `shape: "rounded_rect"` (default) for panels or `"ellipse"` for a subject. Set `follow_cursor: true` to center the rectangle on the rendered pointer. This requires a recorded pointer event in a retained clip.
 
 - Start without dimming. For a hard-to-find local result, try a short hold after the camera settles. Keep both sides of a comparison, navigation or handoff legible. Review [recording direction](recording-director.md).
-- `dim` removes a fraction of background brightness (0–1, default **0.32**). The automatic selector uses `0.20` with no blur or vignette.
+- `dim` removes a fraction of background brightness (0–1, default **0.32**). On bright light UIs (e.g. GitHub/docs webpages), StageCut automatically blends a refined cool-slate editorial veil with a subtle aperture rim instead of multiplying white into flat gray. The automatic selector (`auto-camera --spotlight`) uses `0.18` with `blur: 0`, `feather: 64`, and `vignette: 0.08`, and only activates on isolated details (`<= 35%` viewport area).
 - `blur` (0–64, default 0) and `feather` (0–256, default **48**) control background softness and the outer transition. Both scale with the shorter edge of the fitted recording relative to 720 px.
 - `vignette` (0–1, default 0) darkens the corners progressively while protecting the focus area. Set `marker: true` on a smaller `edit.highlights` rectangle to sweep translucent yellow over a word and underline it. [Generate these tracks from a storyboard](storyboards.md).
 - Overlapping intervals keep all visible focus areas clear and share the strongest active dim and blur. Cues fade in and out unless `edit.style.reduced_motion` is enabled. Graphics, captions, cursor cues and insets remain sharp.
@@ -157,6 +157,15 @@ clip boundaries. Keep original event times when changing clip speed.
 | `pixelate` | Replaces blocks with their average color | Approximate block width, default 16 |
 
 Blur and pixelation retain information. Use them only for cosmetic softening. Strength is an integer from 4 to 128 in source pixels. Opaque masks take priority over overlapping filters before zoom, insets and video backdrops sample the source.
+
+## GuideKit Annotations (`edit.guidekit`, `stagecut annotate`, `stagecut guidekit`)
+
+StageCut embeds the full 22-mark GuideKit annotation engine natively:
+
+- **Screenplay video cues (`edit.guidekit`)**: timed cues (`start_ms`, `end_ms`, `ink_style: "hand" | "clean"`, `theme: "light" | "dark"`, `animate_pen: true`, `marks: [...]`) track camera pan/zoom automatically. Supports all 22 marks: `circle` (with optional 3D `perspective_tilt`), `arrow` (solid notched dart, hand-drawn open-V, or 3D `elevation`), `underline` (colored tapered hand stroke), `note` (card or borderless `appearance: "margin"` with `badge_number` `①..⑳`), `marquee` (rect/lasso marching ants + 8 handles + `W×H` pill), `brush` (`felt_pen` Copic bristles, `chisel_highlighter` 30° non-darkening MSAA pass, `eraser`), `box3d` (3D perspective cage + RGB X/Y/Z triad), `status_pill` (`working` 3.6s shimmer / `pause_confirm` countdown / `notice`), `whiteboard`, `reply`, `callout`, `platter`, `spotlight`, `pointer`, `ripple`, `rect`, `line`, `arc`, `text` (`align`), `gesture`, `freehand`, `polyline`.
+- **Static annotated PNGs (`stagecut annotate`)**: pass `marks`, `ink_style`, and `theme` inside `annotations.json` to render any GuideKit mark directly onto screenshots.
+- **Discovery & Web SDK (`stagecut guidekit`)**: run `stagecut guidekit capabilities|schema|tools --json`, or `stagecut guidekit web-sdk --out <dir> --json` to extract the embedded `@guidekit/sdk` (`dom.mjs` + `canvas.mjs`) and `web_annotate.mjs` real-webpage recorder. See [Web annotation walkthrough](web-annotation-walkthrough.md).
+
 
 **Coordinate space:** single-source renders interpret redaction rectangles in full recording pixels (see Timing and output above). Multi-scene renders (`edit.scenes` / `edit.sources`) instead interpret redaction rectangles in **output-canvas pixels** because the mask is applied to the final composited frame. Express multi-scene `edit.redactions` in the same canvas as `render.width`/`render.height` (the `redaction_out_of_bounds` lint checks these bounds), and remember to scale a source-space rect by the clip's on-screen size. Opaque masks are restored after graphics, cards, and captions so a graphic's own sensitive text cannot reappear over the mask; verify the cover and outro frames too.
 

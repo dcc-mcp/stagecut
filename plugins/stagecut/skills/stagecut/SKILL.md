@@ -60,6 +60,7 @@ For product films, ask only for missing choices that change the cut. Start with 
 | Stylized graphic/painterly montage ("风格化/瓦罗兰特/漫改/特效混剪") | [Vlog montage](references/archetypes/vlog-montage.md) | `edit.stylize` (`valorant_graphic`/`arcane_painterly`) + `diagonal_slash` / `rgb_glitch` |
 | Douyin, TikTok, Shorts, Xiaohongshu cut ("抖音/小红书/TikTok/Shorts") | [Social short](references/archetypes/social-short.md) | 9:16 `1080×1920` (`douyin`/`xiaohongshu`/`tiktok`/`shorts`) + `BoldPop` captions |
 | Knowledge, science, or architecture explainer ("什么是太阳系/HTTP/TCP/DCC-MCP") | [Knowledge explainer](references/archetypes/knowledge-explainer.md) | **Audio-First**: AI art + Vibe Motion + `Scene::Diagram` + `stagecut narrate` + BGM |
+| Live webpage / GitHub / docs annotation & bilingual margin translation ("网页标注/GitHub重点标注/中文边注翻译") | [Web annotation walkthrough](references/web-annotation-walkthrough.md) | 2K `2560×1440` 1:1 MP4 (`scripts/web_annotate.mjs` + `@guidekit/sdk` + `auto-camera --focus-track`) |
 | Creative poster, AI-image Vibe Motion trailer, or HyperFrames/Remotion/`media-use` hybrid | [Vibe Motion](references/vibe-motion.md) · [Ecosystem interop](references/ecosystem-interop.md) | `vibe` effects (`float_3d`, `beat_pulse`, `kinetic_title`) + custom art |
 | DCC-MCP scene edit, viewport modeling, rigging, shader showcase | [DCC showcase workflow](references/dcc-showcase-workflow.md) | `dccmcp` + scoped DCC-CUA + `stagecut record --window <HWND>` |
 
@@ -172,12 +173,13 @@ For an embedded DCC panel, bind the owning application and its advertised UI rou
 Keep observation and input on that route. If the binding fails, stop and
 report the missing prerequisite.
 
-Outside those projects and any explicit dcc-cua request, `scripts/capture.mjs`
-is available when a CDP recording is specifically requested. For an existing
-capture manifest, encode the recorded frames and timestamps offline.
+Outside those projects and any explicit dcc-cua request, two bundled CDP helpers are available:
+- `scripts/capture.mjs` for Playwright pointer + frame capture (`stagecut encode-capture`).
+- `scripts/web_annotate.mjs` (backed by bundled `scripts/guidekit-sdk/` `@guidekit/sdk`, also exportable standalone via `stagecut guidekit web-sdk --out <dir>`) for real-webpage 2K DOM/text-range annotation, bilingual Chinese margin translations, human-paced scrolling, and automatic `stagecut auto-camera --focus-track` generation. See [Web annotation walkthrough](references/web-annotation-walkthrough.md).
 
 ```bash
 stagecut encode-capture /abs/path/capture-dir/manifest.json -o /abs/path/raw.mp4 --json
+node scripts/web_annotate.mjs web-plan.json -o raw_2k.mp4 --focus-track focus.json --screenplay screenplay.json --json
 ```
 
 See [Recorders & event timing](references/recorders-and-timing.md) for coordinate normalization and FPS rules.
@@ -252,6 +254,7 @@ Read the reference matching your task:
 - **Narration, subtitles, and graphics** (recorded voices, Edge TTS, System TTS, Piper, and transparent frame sequences): [Narration and graphics](references/narration-and-graphics.md)
 
 - **PR submission demo videos** (GitHub PR / GitLab MR preview comment, media branch, reusable CI workflow): [PR demo workflow](references/pr-demo-workflow.md)
+- **Real-web DOM annotation & bilingual translation walkthroughs** (`scripts/web_annotate.mjs`, bundled `@guidekit/sdk`, `stagecut guidekit web-sdk`, 1:1 2K sharpness, `auto-camera --focus-track`): [Web annotation walkthrough](references/web-annotation-walkthrough.md)
 - **DCC-MCP & DCC Buddy showcases** (Maya, Blender, Houdini, 3ds Max, Unreal, Photoshop viewport capture, multi-agent overlay sync, before/after validation): [DCC showcase workflow](references/dcc-showcase-workflow.md)
 - **Screenplay JSON reference** (clips, timeline, camera, cursor, overlays, audio, privacy): [Screenplay contract](references/screenplay-contract.md)
 - **Capture & timing details** (`record`, `encode-capture`, `capture.mjs` pointer events): [Recorders and timing](references/recorders-and-timing.md)

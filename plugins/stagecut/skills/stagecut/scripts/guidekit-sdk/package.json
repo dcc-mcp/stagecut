@@ -1,0 +1,25 @@
+{
+  "name": "@guidekit/sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency ESM + Canvas2D SDK for GuideKit inert annotations, Beer-Lambert wet ink, non-darkening chisel highlighters, and marching-ants marquees.",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    },
+    "./canvas": {
+      "import": "./canvas.mjs"
+    },
+    "./dom": {
+      "import": "./dom.mjs"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "license": "MIT",
+  "keywords": ["guidekit", "dcc-mcp", "auroraview", "overlay", "canvas", "annotations"]
+}

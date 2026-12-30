@@ -35,12 +35,7 @@ const FF_MARGIN: f32 = 22.0;
 const FF_PILL_H: f32 = 37.0;
 
 // Original 256x256 geometric dart cursor contour anchored near tip (32, 28).
-const CURSOR_DART: &[(f32, f32)] = &[
-    (32.0, 28.0),
-    (78.0, 174.0),
-    (104.0, 114.0),
-    (170.0, 92.0),
-];
+const CURSOR_DART: &[(f32, f32)] = &[(32.0, 28.0), (78.0, 174.0), (104.0, 114.0), (170.0, 92.0)];
 
 /// Reuse only the pre-annotation layer of a single held decoder frame.
 /// The video loop invalidates this entry before advancing to a new frame.
@@ -70,7 +65,10 @@ impl Compositor {
             cursor_sprite,
             caption_focus: caption_focus::plan(story, &cursor_track),
             cursor_track,
-            wallpaper: story.backdrop.as_ref().and_then(|bg| bg.prepare(story.output_region)),
+            wallpaper: story
+                .backdrop
+                .as_ref()
+                .and_then(|bg| bg.prepare(story.output_region)),
             fonts,
         }
     }
@@ -136,8 +134,14 @@ impl Compositor {
         graphics: &mut Graphics<'_>,
     ) -> Result<RgbaImage> {
         let view = View {
-            crop_x0: 0, crop_y0: 0, crop_x1: out.width(), crop_y1: out.height(),
-            left: 0.0, top: 0.0, step_x: 1.0, step_y: 1.0,
+            crop_x0: 0,
+            crop_y0: 0,
+            crop_x1: out.width(),
+            crop_y1: out.height(),
+            left: 0.0,
+            top: 0.0,
+            step_x: 1.0,
+            step_y: 1.0,
         };
         story.luts.apply(&mut out, story_ms);
         if let Some(bf) = &mut backdrop_frame {
@@ -172,17 +176,31 @@ impl Compositor {
                 .collect();
             restore_backdrop_outside_window(&mut out, pre, bf, bg, mask_region, &opaque_clipped);
         }
-        let inset = story.insets.iter()
+        let inset = story
+            .insets
+            .iter()
             .any(|i| is_interval_active(story_ms, i.start_ms, i.end_ms))
             .then(|| out.clone());
-        let focus = SpotlightPass::at(out.dimensions(), view, &story.spotlights, &self.cursor_track,
-            story_ms, story.reduced_motion);
+        let focus = SpotlightPass::at(
+            out.dimensions(),
+            view,
+            &story.spotlights,
+            &self.cursor_track,
+            story_ms,
+            story.reduced_motion,
+        );
         focus.apply(&mut out);
         if let Some(bf) = &mut backdrop_frame {
             focus.apply(&mut bf.pure_backdrop);
         }
-        if let Some(lens) = Lens::at(out.dimensions(), view, &story.magnifiers,
-            &self.cursor_track, story_ms, story.reduced_motion) {
+        if let Some(lens) = Lens::at(
+            out.dimensions(),
+            view,
+            &story.magnifiers,
+            &self.cursor_track,
+            story_ms,
+            story.reduced_motion,
+        ) {
             lens.apply(&mut out, story.accent_rgb);
         }
         graphics.draw(&mut out, story_ms, story.layer_blend)?;
@@ -209,13 +227,21 @@ impl Compositor {
         let region = story.output_region;
         let view = View::from_camera(story.crop, pose.state, region.width, region.height);
         let focus = SpotlightPass::at(
-            (region.width, region.height), view, &story.spotlights,
-            &self.cursor_track, story_ms, story.reduced_motion,
+            (region.width, region.height),
+            view,
+            &story.spotlights,
+            &self.cursor_track,
+            story_ms,
+            story.reduced_motion,
         );
         let mapped = view.positioned_in(region);
         let lens = Lens::at(
-            (region.width, region.height), view, &story.magnifiers,
-            &self.cursor_track, story_ms, story.reduced_motion,
+            (region.width, region.height),
+            view,
+            &story.magnifiers,
+            &self.cursor_track,
+            story_ms,
+            story.reduced_motion,
         );
         let mut source = Cow::Borrowed(source_frame);
         let masks = active_masks(story, story_ms);
@@ -225,21 +251,23 @@ impl Compositor {
             .as_ref()
             .is_some_and(crate::effects::color::is_color_grade_active);
         // Never cache when masked, tilted, color-graded, or motion-blurred.
-        let cache = if masks.clone().next().is_some()
-            || has_tilt
-            || has_color
-            || story.motion_blur > 0.0
-        {
-            if masks.clone().next().is_some() {
-                apply_masks(source.to_mut(), masks);
-            }
-            None
-        } else {
-            cache
-        };
+        let cache =
+            if masks.clone().next().is_some() || has_tilt || has_color || story.motion_blur > 0.0 {
+                if masks.clone().next().is_some() {
+                    apply_masks(source.to_mut(), masks);
+                }
+                None
+            } else {
+                cache
+            };
         if let Some(hit) = cache.as_deref().and_then(Option::as_ref) {
             if hit.view == view && hit.focus == focus && hit.lens == lens {
-                return (hit.pixels.clone(), mapped, source, hit.backdrop_frame.clone());
+                return (
+                    hit.pixels.clone(),
+                    mapped,
+                    source,
+                    hit.backdrop_frame.clone(),
+                );
             }
         }
 
@@ -315,11 +343,7 @@ impl Compositor {
         } else {
             Rgba([13, 16, 22, 255])
         };
-        let mut canvas = RgbaImage::from_pixel(
-            story.output_width,
-            story.output_height,
-            bg_pixel,
-        );
+        let mut canvas = RgbaImage::from_pixel(story.output_width, story.output_height, bg_pixel);
         image::imageops::replace(&mut canvas, &content, region.x.into(), region.y.into());
         (canvas, None)
     }
@@ -349,7 +373,9 @@ impl Compositor {
                 let [rx, ry, rw, rh] =
                     view.map_rect(hl.rect.x, hl.rect.y, hl.rect.width, hl.rect.height);
                 if hl.marker {
-                    let sweep = if story.reduced_motion { 1.0 } else {
+                    let sweep = if story.reduced_motion {
+                        1.0
+                    } else {
                         smootherstep(((story_ms - hl.start_ms as f64) / 210.0).clamp(0.0, 1.0))
                     };
                     feedback::marker(&mut out, [rx, ry, rw, rh], content_bounds, sweep, opacity);
@@ -387,16 +413,43 @@ impl Compositor {
             }
         }
 
+        // 3b. Draw GuideKit native annotation cues (Beer-Lambert ink, 4x4 chisel highlighter, marching-ants marquee).
+        crate::guidekit_layer::render_guidekit_cues(
+            &mut out,
+            view,
+            story.output_region,
+            &story.guidekit,
+            story_ms,
+            story.reduced_motion,
+            &self.fonts,
+        );
+
         // 4. Draw drag trail, click ripples, and animated cursor (with optional velocity motion blur).
         let cursor_sample = self.cursor_track.sample_at(story_ms);
         if let Some(sample) = cursor_sample {
             if let Some(drag) = self.cursor_track.active_drag_at(story_ms, sample.position) {
-                draw_drag_segment(&mut out, view, drag, self.cursor_track.trail_at(story_ms), story.accent_rgb, scale_ui);
+                draw_drag_segment(
+                    &mut out,
+                    view,
+                    drag,
+                    self.cursor_track.trail_at(story_ms),
+                    story.accent_rgb,
+                    scale_ui,
+                );
             }
             if let Some(button) = self.cursor_track.held_button_at(story_ms) {
-                draw_click_ripple(&mut out, view, ClickRipple {
-                    position: sample.position, progress: 0.14, button, secondary: false,
-                }, story.accent_rgb, scale_ui);
+                draw_click_ripple(
+                    &mut out,
+                    view,
+                    ClickRipple {
+                        position: sample.position,
+                        progress: 0.14,
+                        button,
+                        secondary: false,
+                    },
+                    story.accent_rgb,
+                    scale_ui,
+                );
             }
         }
         for ripple in self.cursor_track.click_ripples_at(story_ms) {
@@ -406,15 +459,22 @@ impl Compositor {
         if let Some(sample) = cursor_sample.filter(|_| opacity > 0.0) {
             let [cx, cy] = view.map_point(sample.position[0], sample.position[1]);
             let bounce = self.cursor_track.click_scale_at(story_ms);
-            let hand = story.cursor_style == CursorStyle::Hand ||
-                (story.cursor_style == CursorStyle::Auto && self.cursor_track.near_click(story_ms));
-            let hand_sprite = hand.then(|| feedback::pointing_hand(((1.0 - bounce) / 0.22).clamp(0.0, 1.0) as f32));
+            let hand = story.cursor_style == CursorStyle::Hand
+                || (story.cursor_style == CursorStyle::Auto
+                    && self.cursor_track.near_click(story_ms));
+            let hand_sprite = hand
+                .then(|| feedback::pointing_hand(((1.0 - bounce) / 0.22).clamp(0.0, 1.0) as f32));
             let size = if hand { 0.87 + bounce * 0.13 } else { bounce };
-            let scale = (story.cursor_size * size * (story.output_width as f64 / 960.0).clamp(0.65, 2.0))
-                .clamp(0.25, 8.0);
+            let scale =
+                (story.cursor_size * size * (story.output_width as f64 / 960.0).clamp(0.65, 2.0))
+                    .clamp(0.25, 8.0);
             let hotspot = if hand { [91.0, 22.0] } else { [32.0, 28.0] };
             let sprite = hand_sprite.as_ref().unwrap_or(&self.cursor_sprite);
-            let rot = if hand { sample.rotation * 0.22 } else { sample.rotation };
+            let rot = if hand {
+                sample.rotation * 0.22
+            } else {
+                sample.rotation
+            };
 
             if story.motion_blur > 0.0 && !story.reduced_motion {
                 let vel = self.cursor_track.velocity_at(story_ms);
@@ -422,8 +482,10 @@ impl Compositor {
                 let speed = vx.hypot(vy);
                 if speed > 450.0 {
                     let frame_dt = 1.0 / story.fps.max(1) as f64;
-                    let trail_x = (vx * frame_dt * story.motion_blur as f64 * 0.65).clamp(-36.0, 36.0);
-                    let trail_y = (vy * frame_dt * story.motion_blur as f64 * 0.65).clamp(-36.0, 36.0);
+                    let trail_x =
+                        (vx * frame_dt * story.motion_blur as f64 * 0.65).clamp(-36.0, 36.0);
+                    let trail_y =
+                        (vy * frame_dt * story.motion_blur as f64 * 0.65).clamp(-36.0, 36.0);
                     for (step, alpha_mul) in [(0.75, 0.18), (0.45, 0.30), (0.20, 0.45)] {
                         draw_cursor_alpha(
                             &mut out,
@@ -471,8 +533,8 @@ impl Compositor {
         src_work: Option<&RgbaImage>,
     ) -> RgbaImage {
         let has_chapters = !story.chapters.is_empty();
-        let has_top_chapters =
-            has_chapters && story.chapter_bar_position == crate::screenplay::ChapterBarPosition::Top;
+        let has_top_chapters = has_chapters
+            && story.chapter_bar_position == crate::screenplay::ChapterBarPosition::Top;
         let has_bottom_chapters = has_chapters && !has_top_chapters;
 
         // 5a. Timed motion cards (LowerThird, VlogStamp, etc.)
@@ -494,8 +556,10 @@ impl Compositor {
         }
 
         // 5b. One placement for the entire caption, also when seeking.
-        let active_caption = story.captions.iter().rposition(|c|
-            is_interval_active(story_ms, c.start_ms, c.end_ms));
+        let active_caption = story
+            .captions
+            .iter()
+            .rposition(|c| is_interval_active(story_ms, c.start_ms, c.end_ms));
 
         let mut caption_active = false;
         let mut caption_at_top = false;
@@ -530,7 +594,8 @@ impl Compositor {
             } else {
                 (short_edge * 0.038).clamp(16.0, 48.0)
             };
-            if is_portrait && cap.position.unwrap_or(story.caption_position) != CaptionPosition::Top {
+            if is_portrait && cap.position.unwrap_or(story.caption_position) != CaptionPosition::Top
+            {
                 // Respect Douyin / TikTok / Shorts bottom ~22% UI dead zone!
                 bottom_margin = bottom_margin.max(h_f * 0.22);
             }
@@ -564,7 +629,8 @@ impl Compositor {
                 CaptionPosition::Bottom => bottom_cand,
                 CaptionPosition::Top => top_cand,
                 CaptionPosition::Auto => {
-                    if !is_portrait && self.caption_focus[index].prefer_top(&top_cand, &bottom_cand) {
+                    if !is_portrait && self.caption_focus[index].prefer_top(&top_cand, &bottom_cand)
+                    {
                         top_cand
                     } else {
                         bottom_cand
@@ -580,10 +646,14 @@ impl Compositor {
         // avoiding whichever edge owns the active caption.
         if let Some(src_img) = src_work {
             let caption_bottom_top = caption_layout.as_ref().filter(|l| !l.at_top).map(|l| l.y);
-            let caption_top_bottom = caption_layout.as_ref().filter(|l| l.at_top).map(|l| l.y + l.pill_h);
+            let caption_top_bottom = caption_layout
+                .as_ref()
+                .filter(|l| l.at_top)
+                .map(|l| l.y + l.pill_h);
             for inset in &story.insets {
                 if is_interval_active(story_ms, inset.start_ms, inset.end_ms) {
-                    let opacity = interval_fade(story_ms, inset.start_ms as f64, inset.end_ms as f64);
+                    let opacity =
+                        interval_fade(story_ms, inset.start_ms as f64, inset.end_ms as f64);
                     draw_inset(
                         &mut out,
                         src_img,
@@ -673,7 +743,9 @@ impl Compositor {
             if !ev.keys.is_empty() && story.shortcut_style == ShortcutStyle::Keycaps {
                 feedback::keycaps(&mut out, story, story_ms, y, scale_ui);
             } else {
-                draw_pill(&mut out, &ev.label, y, pill_h, font_sz, h_pad, false, opacity);
+                draw_pill(
+                    &mut out, &ev.label, y, pill_h, font_sz, h_pad, false, opacity,
+                );
             }
         }
 
@@ -853,7 +925,12 @@ pub(crate) fn seal_opaque_masks(
         let right = (x + w).min((region.x + region.width) as f64);
         let bottom = (y + h).min((region.y + region.height) as f64);
         if right > left && bottom > top {
-            let rect = Rect { x: left, y: top, width: right - left, height: bottom - top };
+            let rect = Rect {
+                x: left,
+                y: top,
+                width: right - left,
+                height: bottom - top,
+            };
             mapped.push(Mask { rect, ..mask });
         }
     }
@@ -864,13 +941,16 @@ pub(crate) fn seal_opaque_masks(
     crate::effects::apply_masks_inside(
         out,
         mapped.iter().copied(),
-        [region.x, region.y, region.x + region.width, region.y + region.height],
+        [
+            region.x,
+            region.y,
+            region.x + region.width,
+            region.y + region.height,
+        ],
     );
-    if let (Some(bf), Some(bg), Some(pre)) = (
-        backdrop_frame,
-        story.backdrop.as_ref(),
-        pre_seal.as_ref(),
-    ) {
+    if let (Some(bf), Some(bg), Some(pre)) =
+        (backdrop_frame, story.backdrop.as_ref(), pre_seal.as_ref())
+    {
         restore_backdrop_outside_window(out, pre, bf, bg, region, &mapped);
     }
 }
@@ -917,7 +997,9 @@ fn sample_region_mean_luma(img: &RgbaImage, layout: &CaptionLayout) -> f32 {
 }
 
 fn active_masks(story: &CompiledStory, now: f64) -> impl Iterator<Item = Mask> + Clone + '_ {
-    story.redactions.iter()
+    story
+        .redactions
+        .iter()
         .filter(move |red| is_interval_active(now, red.start_ms, red.end_ms))
         .map(|red| Mask::from_redaction(red, story.redaction_style))
 }
@@ -952,7 +1034,12 @@ pub fn fill_opaque_rect(img: &mut RgbaImage, rect: Rect) {
 }
 
 pub fn apply_redaction(img: &mut RgbaImage, rect: Rect, style: RedactionStyle) {
-    Mask { rect, style, strength: None }.apply(img);
+    Mask {
+        rect,
+        style,
+        strength: None,
+    }
+    .apply(img);
 }
 
 /// Opaque privacy core with a defocused neutral surround. Never sample the
@@ -1040,7 +1127,13 @@ fn draw_highlight(
     stroke.line_join = LineJoin::Round;
 
     paint_on_image(img, |pm| {
-        pm.fill_path(&path, &fill_paint, FillRule::Winding, Transform::identity(), None);
+        pm.fill_path(
+            &path,
+            &fill_paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
         pm.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
     });
 
@@ -1083,7 +1176,9 @@ fn draw_highlight_callout(
     } else {
         0.0
     };
-    let text_w = text.map(|t| fonts.measure_text_width(t, font_size)).unwrap_or(0.0);
+    let text_w = text
+        .map(|t| fonts.measure_text_width(t, font_size))
+        .unwrap_or(0.0);
     let avail_w = (c_right - c_left - 12.0).max(40.0);
     let badge_w = if let Some(_t) = text {
         if step.is_some() {
@@ -1094,7 +1189,11 @@ fn draw_highlight_callout(
     } else {
         (badge_h).max(26.0)
     };
-    let gap = if arrow.is_some() { 26.0 * scale_ui } else { 6.0 * scale_ui };
+    let gap = if arrow.is_some() {
+        26.0 * scale_ui
+    } else {
+        6.0 * scale_ui
+    };
 
     let min_x = c_left + 6.0;
     let max_x = (c_right - badge_w - 6.0).max(min_x);
@@ -1141,7 +1240,11 @@ fn draw_highlight_callout(
             } else {
                 (ry - badge_h - gap).clamp(min_y, max_y)
             };
-            (bx, by, [rx + rw * 0.25, if by > ry + rh { ry + rh } else { ry }])
+            (
+                bx,
+                by,
+                [rx + rw * 0.25, if by > ry + rh { ry + rh } else { ry }],
+            )
         }
         CalloutAnchor::BottomRight => {
             let bx = (rx + rw - badge_w).clamp(min_x, max_x);
@@ -1151,7 +1254,11 @@ fn draw_highlight_callout(
             } else {
                 (ry - badge_h - gap).clamp(min_y, max_y)
             };
-            (bx, by, [rx + rw * 0.75, if by > ry + rh { ry + rh } else { ry }])
+            (
+                bx,
+                by,
+                [rx + rw * 0.75, if by > ry + rh { ry + rh } else { ry }],
+            )
         }
     };
 
@@ -1171,7 +1278,12 @@ fn draw_highlight_callout(
         if let Some(curve) = pb.finish() {
             let mut ap = Paint::default();
             ap.anti_alias = true;
-            ap.set_color_rgba8(accent[0], accent[1], accent[2], (230.0 * opacity).round() as u8);
+            ap.set_color_rgba8(
+                accent[0],
+                accent[1],
+                accent[2],
+                (230.0 * opacity).round() as u8,
+            );
             let mut st = Stroke::default();
             st.width = (2.4 * scale_ui).max(1.5);
             st.line_cap = LineCap::Round;
@@ -1220,19 +1332,38 @@ fn draw_highlight_callout(
                 } else {
                     bx + badge_w * 0.5
                 };
-                if let Some(c) = PathBuilder::from_circle(cx, by + badge_h * 0.5, step_circle_d * 0.5) {
+                if let Some(c) =
+                    PathBuilder::from_circle(cx, by + badge_h * 0.5, step_circle_d * 0.5)
+                {
                     let mut cp = Paint::default();
                     cp.anti_alias = true;
-                    cp.set_color_rgba8(accent[0], accent[1], accent[2], (245.0 * opacity).round() as u8);
+                    cp.set_color_rgba8(
+                        accent[0],
+                        accent[1],
+                        accent[2],
+                        (245.0 * opacity).round() as u8,
+                    );
                     pm.fill_path(&c, &cp, FillRule::Winding, Transform::identity(), None);
                 }
             } else {
-                let dot = PathBuilder::from_circle(bx + pad_x * 0.75 + dot_r, by + badge_h * 0.5, dot_r);
+                let dot =
+                    PathBuilder::from_circle(bx + pad_x * 0.75 + dot_r, by + badge_h * 0.5, dot_r);
                 let mut dot_paint = Paint::default();
                 dot_paint.anti_alias = true;
-                dot_paint.set_color_rgba8(accent[0], accent[1], accent[2], (245.0 * opacity).round().clamp(0.0, 255.0) as u8);
+                dot_paint.set_color_rgba8(
+                    accent[0],
+                    accent[1],
+                    accent[2],
+                    (245.0 * opacity).round().clamp(0.0, 255.0) as u8,
+                );
                 if let Some(d) = &dot {
-                    pm.fill_path(d, &dot_paint, FillRule::Winding, Transform::identity(), None);
+                    pm.fill_path(
+                        d,
+                        &dot_paint,
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
                 }
             }
         });
@@ -1309,8 +1440,12 @@ fn draw_click_ripple(
     let ring = PathBuilder::from_circle(cx as f32, cy as f32, radius);
     let pulse = if t < 0.45 {
         let pf = 1.0 - (t / 0.45);
-        PathBuilder::from_circle(cx as f32, cy as f32, (9.5 * scale_ui * (0.5 + 0.5 * (t / 0.45) as f32)).max(1.0))
-            .map(|p| (p, (120.0 * pf).round().clamp(0.0, 255.0) as u8))
+        PathBuilder::from_circle(
+            cx as f32,
+            cy as f32,
+            (9.5 * scale_ui * (0.5 + 0.5 * (t / 0.45) as f32)).max(1.0),
+        )
+        .map(|p| (p, (120.0 * pf).round().clamp(0.0, 255.0) as u8))
     } else {
         None
     };
@@ -1323,17 +1458,26 @@ fn draw_click_ripple(
     stroke.width = ring_width;
 
     let extent = radius + ring_width;
-    paint_region(img, [cx as f32 - extent, cy as f32 - extent, 2.0 * extent, 2.0 * extent], |pm, offset| {
-        if let Some((dot_path, dot_a)) = &pulse {
-            let mut dot_paint = Paint::default();
-            dot_paint.anti_alias = true;
-            dot_paint.set_color_rgba8(color[0], color[1], color[2], *dot_a);
-            pm.fill_path(dot_path, &dot_paint, FillRule::Winding, offset, None);
-        }
-        if let Some(r_path) = &ring {
-            pm.stroke_path(r_path, &ring_paint, &stroke, offset, None);
-        }
-    });
+    paint_region(
+        img,
+        [
+            cx as f32 - extent,
+            cy as f32 - extent,
+            2.0 * extent,
+            2.0 * extent,
+        ],
+        |pm, offset| {
+            if let Some((dot_path, dot_a)) = &pulse {
+                let mut dot_paint = Paint::default();
+                dot_paint.anti_alias = true;
+                dot_paint.set_color_rgba8(color[0], color[1], color[2], *dot_a);
+                pm.fill_path(dot_path, &dot_paint, FillRule::Winding, offset, None);
+            }
+            if let Some(r_path) = &ring {
+                pm.stroke_path(r_path, &ring_paint, &stroke, offset, None);
+            }
+        },
+    );
 }
 
 fn draw_drag_segment(
@@ -1350,8 +1494,8 @@ fn draw_drag_segment(
 
     let mut pb = PathBuilder::new();
     pb.move_to(x0 as f32, y0 as f32);
-    for [x,y] in path {
-        let [x,y] = view.map_point(x,y);
+    for [x, y] in path {
+        let [x, y] = view.map_point(x, y);
         pb.line_to(x as f32, y as f32);
     }
     pb.line_to(x1 as f32, y1 as f32);
@@ -1375,7 +1519,13 @@ fn draw_drag_segment(
             pm.stroke_path(l, &line_paint, &stroke, Transform::identity(), None);
         }
         if let Some(o) = &origin {
-            pm.fill_path(o, &origin_fill, FillRule::Winding, Transform::identity(), None);
+            pm.fill_path(
+                o,
+                &origin_fill,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
             pm.stroke_path(o, &line_paint, &stroke, Transform::identity(), None);
         }
     });
@@ -1436,7 +1586,15 @@ fn draw_pill(
 
     let text_x = x + (pill_w - text_w) * 0.5;
     let center_y = y + height * 0.5;
-    draw_text_centered_y(img, text, text_x, center_y, font_size, [255, 255, 255], opacity);
+    draw_text_centered_y(
+        img,
+        text,
+        text_x,
+        center_y,
+        font_size,
+        [255, 255, 255],
+        opacity,
+    );
 }
 
 fn is_cjk_char(ch: char) -> bool {
@@ -1830,12 +1988,22 @@ fn draw_caption_karaoke(
             ((accent[1] as u16 + 255) / 2) as u8,
             ((accent[2] as u16 + 255) / 2) as u8,
         ];
-        ([14, 17, 23], [168, 178, 196], [255, 255, 255], bright_accent)
+        (
+            [14, 17, 23],
+            [168, 178, 196],
+            [255, 255, 255],
+            bright_accent,
+        )
     };
     if let Some(path) = rounded_rect_path(x, y, pill_w, pill_h, radius) {
         let mut fill_paint = Paint::default();
         fill_paint.anti_alias = true;
-        fill_paint.set_color_rgba8(fill_rgb[0], fill_rgb[1], fill_rgb[2], (216.0 * opacity).round() as u8);
+        fill_paint.set_color_rgba8(
+            fill_rgb[0],
+            fill_rgb[1],
+            fill_rgb[2],
+            (216.0 * opacity).round() as u8,
+        );
         let mut border_paint = Paint::default();
         border_paint.anti_alias = true;
         border_paint.set_color_rgba8(255, 255, 255, (48.0 * opacity).round() as u8);
@@ -1901,11 +2069,7 @@ fn draw_caption_bold_pop(
     let line_tokens: Vec<Vec<String>> = lines.iter().map(|l| tokenize_for_wrap(l)).collect();
     let total_tokens: usize = line_tokens.iter().map(|v| v.len()).sum::<usize>().max(1);
     let active_idx = ((total_tokens as f64 * progress).floor() as usize).min(total_tokens - 1);
-    let pop_rgb = [
-        accent[0].max(220),
-        accent[1].max(195),
-        85,
-    ];
+    let pop_rgb = [accent[0].max(220), accent[1].max(195), 85];
     let mut global_tok = 0_usize;
 
     for idx in 0..lines.len() {
@@ -1921,13 +2085,17 @@ fn draw_caption_bold_pop(
                 pen_x += fonts.measure_text_width(" ", font_size);
             }
             let is_active = global_tok == active_idx;
-            let fill_rgb = if is_active {
-                pop_rgb
+            let fill_rgb = if is_active { pop_rgb } else { [255, 255, 255] };
+            let tok_fs = if is_active {
+                font_size * 1.08
             } else {
-                [255, 255, 255]
+                font_size
             };
-            let tok_fs = if is_active { font_size * 1.08 } else { font_size };
-            let tok_y = if is_active { cy - font_size * 0.025 } else { cy };
+            let tok_y = if is_active {
+                cy - font_size * 0.025
+            } else {
+                cy
+            };
             fonts.draw_text_outlined_centered_y(
                 img,
                 tok,
@@ -2008,7 +2176,9 @@ fn draw_inset(
     let rx = (inset.source_rect.x.floor() as u32).min(sw.saturating_sub(1));
     let ry = (inset.source_rect.y.floor() as u32).min(sh.saturating_sub(1));
     let rw = (inset.source_rect.width.round() as u32).max(2).min(sw - rx);
-    let rh = (inset.source_rect.height.round() as u32).max(2).min(sh - ry);
+    let rh = (inset.source_rect.height.round() as u32)
+        .max(2)
+        .min(sh - ry);
     if rw < 2 || rh < 2 {
         return;
     }
@@ -2019,10 +2189,19 @@ fn draw_inset(
         inset_target_size(img.width(), img.height(), rw, rh, inset.width_ratio);
 
     let cropped = image::imageops::crop_imm(src_work, rx, ry, rw, rh).to_image();
-    let resized = image::imageops::resize(&cropped, target_w, target_h, image::imageops::FilterType::Lanczos3);
+    let resized = image::imageops::resize(
+        &cropped,
+        target_w,
+        target_h,
+        image::imageops::FilterType::Lanczos3,
+    );
 
     let margin = 18.0 * scale_ui;
-    let extra_top = if has_top_chapters { 40.0 * scale_ui } else { 0.0 };
+    let extra_top = if has_top_chapters {
+        40.0 * scale_ui
+    } else {
+        0.0
+    };
     let extra_wm_top = 42.0 * scale_ui;
     let min_top = match caption_top_bottom {
         Some(bot) => (margin + extra_top).max(bot + 10.0 * scale_ui),
@@ -2032,14 +2211,23 @@ fn draw_inset(
     let bottom_limit = match caption_bottom_top {
         // Real caption top plus a small gap, so multi-line subtitles never sit under the PiP.
         Some(top) => (top - 10.0 * scale_ui).max(min_top),
-        None => ih - if has_bottom_chapters { 104.0 * scale_ui } else { 78.0 * scale_ui },
+        None => {
+            ih - if has_bottom_chapters {
+                104.0 * scale_ui
+            } else {
+                78.0 * scale_ui
+            }
+        }
     };
 
     let bw = target_w as f32;
     let bh = target_h as f32;
     let (bx, by) = match inset.position {
         WatermarkPosition::TopLeft => (margin, min_top),
-        WatermarkPosition::TopRight => ((iw - margin - bw).max(4.0), min_top.max(margin + extra_top + extra_wm_top)),
+        WatermarkPosition::TopRight => (
+            (iw - margin - bw).max(4.0),
+            min_top.max(margin + extra_top + extra_wm_top),
+        ),
         WatermarkPosition::BottomLeft => (margin, (bottom_limit - bh).max(min_top)),
         WatermarkPosition::BottomRight => (
             (iw - margin - bw).max(4.0),
@@ -2066,7 +2254,12 @@ fn draw_inset(
     if let Some(bp) = rounded_rect_path(fx, fy, fw, fh, radius) {
         let mut bg = Paint::default();
         bg.anti_alias = true;
-        bg.set_color_rgba8(14, 17, 23, (235.0 * opacity).round().clamp(0.0, 255.0) as u8);
+        bg.set_color_rgba8(
+            14,
+            17,
+            23,
+            (235.0 * opacity).round().clamp(0.0, 255.0) as u8,
+        );
         paint_on_image(img, |pm| {
             pm.fill_path(&bp, &bg, FillRule::Winding, Transform::identity(), None);
         });
@@ -2094,7 +2287,12 @@ fn draw_inset(
     if let Some(bp) = rounded_rect_path(fx, fy, fw, fh, radius) {
         let mut border = Paint::default();
         border.anti_alias = true;
-        border.set_color_rgba8(accent[0], accent[1], accent[2], (225.0 * opacity).round().clamp(0.0, 255.0) as u8);
+        border.set_color_rgba8(
+            accent[0],
+            accent[1],
+            accent[2],
+            (225.0 * opacity).round().clamp(0.0, 255.0) as u8,
+        );
         let mut st = Stroke::default();
         st.width = (2.0 * scale_ui).max(1.5);
         paint_on_image(img, |pm| {
@@ -2103,7 +2301,12 @@ fn draw_inset(
     }
 
     // Optional concise label badge in top-left of PiP frame
-    if let Some(label) = inset.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(label) = inset
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let font_sz = (12.5 * scale_ui).clamp(10.0, 20.0);
         let lp_x = 10.0 * scale_ui;
         let badge_h = (22.0 * scale_ui).clamp(18.0, 34.0);
@@ -2116,12 +2319,25 @@ fn draw_inset(
         if let Some(lp) = rounded_rect_path(lx, ly, badge_w, badge_h, badge_h * 0.45) {
             let mut bg = Paint::default();
             bg.anti_alias = true;
-            bg.set_color_rgba8(14, 17, 23, (218.0 * opacity).round().clamp(0.0, 255.0) as u8);
+            bg.set_color_rgba8(
+                14,
+                17,
+                23,
+                (218.0 * opacity).round().clamp(0.0, 255.0) as u8,
+            );
             paint_on_image(img, |pm| {
                 pm.fill_path(&lp, &bg, FillRule::Winding, Transform::identity(), None);
             });
         }
-        draw_text_centered_y(img, &fitted, lx + lp_x, ly + badge_h * 0.5, font_sz, [245, 248, 255], opacity);
+        draw_text_centered_y(
+            img,
+            &fitted,
+            lx + lp_x,
+            ly + badge_h * 0.5,
+            font_sz,
+            [245, 248, 255],
+            opacity,
+        );
     }
 }
 
@@ -2199,7 +2415,15 @@ fn draw_chapter_bar(img: &mut RgbaImage, story: &CompiledStory, story_ms: f64, s
         (by, ly)
     };
 
-    draw_text_centered_y(img, &time_str, time_x, label_cy, micro_font, [186, 196, 210], 0.68);
+    draw_text_centered_y(
+        img,
+        &time_str,
+        time_x,
+        label_cy,
+        micro_font,
+        [186, 196, 210],
+        0.68,
+    );
 
     let gap = (4.5 * scale_ui).min(bar_w / (chapters.len() as f32 * 4.0).max(1.0));
     let total_gaps = gap * (chapters.len().saturating_sub(1) as f32);
@@ -2335,10 +2559,18 @@ fn draw_watermark(
     let logo_dims = wm.image.as_ref().map(|logo| {
         let aspect = logo.width() as f32 / (logo.height().max(1) as f32);
         let gap = if has_text { inner_gap } else { 0.0 };
-        let text_need = if has_text { (text_w + pad_x * 0.5).min(box_w_limit) } else { 0.0 };
+        let text_need = if has_text {
+            (text_w + pad_x * 0.5).min(box_w_limit)
+        } else {
+            0.0
+        };
         let logo_budget = (box_w_limit - pad_x * 2.0 - gap - text_need).max(1.0);
         // Never let an extreme aspect ratio produce a zero/oversized logo.
-        let w = (target_h * aspect).round().max(1.0).min(logo_budget).max(1.0);
+        let w = (target_h * aspect)
+            .round()
+            .max(1.0)
+            .min(logo_budget)
+            .max(1.0);
         let h = (w / aspect).round().max(1.0).min(target_h.round().max(1.0));
         // Shrinking the width may shrink text width too; keep content within box.
         if has_text {
@@ -2362,8 +2594,16 @@ fn draw_watermark(
     let box_w = (content_w + pad_x * 2.0).min((iw - margin * 2.0).max(24.0));
     let box_h = content_h + pad_y * 2.0;
 
-    let extra_top = if has_top_chapters { 38.0 * scale_ui } else { 0.0 };
-    let extra_bottom = if has_bottom_chapters { 38.0 * scale_ui } else { 0.0 };
+    let extra_top = if has_top_chapters {
+        38.0 * scale_ui
+    } else {
+        0.0
+    };
+    let extra_bottom = if has_bottom_chapters {
+        38.0 * scale_ui
+    } else {
+        0.0
+    };
     // The top-right watermark's y is `margin + extra_top + extra_top_right`.
     // The fast-forward pill occupies y = FF_MARGIN + extra_top .. + FF_PILL_H,
     // so add just enough clearance to start below its bottom edge plus a gap.
@@ -2390,8 +2630,8 @@ fn draw_watermark(
                 // A bottom chapter strip occupies only its reserved band, so
                 // use that band (not the wider HUD pad) as the lower bound.
                 let max_y = if has_bottom_chapters {
-                    let band = crate::model::chapter_bar_band_height(img.height())
-                        .min(img.height()) as f32;
+                    let band = crate::model::chapter_bar_band_height(img.height()).min(img.height())
+                        as f32;
                     (ih - band - box_h - gap).max(min_y)
                 } else {
                     (ih - margin - box_h).max(min_y)
@@ -2480,7 +2720,15 @@ fn draw_watermark(
         let cy = by + box_h * 0.5;
         let max_tw = (bx + box_w - pad_x - cur_x).max(16.0);
         let fitted = fit_text_width(text, font_sz, max_tw);
-        draw_text_centered_y(img, &fitted, cur_x, cy, font_sz, [245, 248, 255], wm.opacity);
+        draw_text_centered_y(
+            img,
+            &fitted,
+            cur_x,
+            cy,
+            font_sz,
+            [245, 248, 255],
+            wm.opacity,
+        );
     }
 }
 
@@ -2496,7 +2744,9 @@ fn draw_fast_forward_pill(
     let show_elapsed = source_span_ms >= 10_000;
     let elapsed_label = if show_elapsed {
         let src_now = story.story_to_source_ms(story_ms);
-        let elapsed_s = ((src_now - ff.source_from_ms as f64) / 1000.0).floor().max(0.0) as i64;
+        let elapsed_s = ((src_now - ff.source_from_ms as f64) / 1000.0)
+            .floor()
+            .max(0.0) as i64;
         if elapsed_s >= 60 {
             format!("{}m {}s", elapsed_s / 60, elapsed_s % 60)
         } else {
@@ -2515,7 +2765,12 @@ fn draw_fast_forward_pill(
     };
     let margin = FF_MARGIN;
     let px = (img.width() as f32 - pill_w - margin).max(4.0);
-    let py = margin + if has_top_chapters { 38.0 * scale_ui } else { 0.0 };
+    let py = margin
+        + if has_top_chapters {
+            38.0 * scale_ui
+        } else {
+            0.0
+        };
 
     if let Some(path) = rounded_rect_path(px, py, pill_w, pill_h, 19.0) {
         let mut fill_paint = Paint::default();
@@ -2530,7 +2785,13 @@ fn draw_fast_forward_pill(
         stroke.width = 1.0;
 
         paint_on_image(img, |pm| {
-            pm.fill_path(&path, &fill_paint, FillRule::Winding, Transform::identity(), None);
+            pm.fill_path(
+                &path,
+                &fill_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
             pm.stroke_path(&path, &border_paint, &stroke, Transform::identity(), None);
         });
     }
@@ -2554,10 +2815,22 @@ fn draw_fast_forward_pill(
 
     paint_on_image(img, |pm| {
         if let Some(p) = &c1 {
-            pm.fill_path(p, &chev_paint, FillRule::Winding, Transform::identity(), None);
+            pm.fill_path(
+                p,
+                &chev_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
         if let Some(p) = &c2 {
-            pm.fill_path(p, &chev_paint, FillRule::Winding, Transform::identity(), None);
+            pm.fill_path(
+                p,
+                &chev_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     });
 
@@ -2585,9 +2858,27 @@ fn build_cursor_sprite() -> RgbaImage {
     body_paint.set_color_rgba8(18, 22, 28, 255);
 
     if let Some(dart) = polygon_path(CURSOR_DART) {
-        pm.stroke_path(&dart, &white_paint, &outer_stroke, Transform::identity(), None);
-        pm.fill_path(&dart, &white_paint, FillRule::Winding, Transform::identity(), None);
-        pm.fill_path(&dart, &body_paint, FillRule::Winding, Transform::identity(), None);
+        pm.stroke_path(
+            &dart,
+            &white_paint,
+            &outer_stroke,
+            Transform::identity(),
+            None,
+        );
+        pm.fill_path(
+            &dart,
+            &white_paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+        pm.fill_path(
+            &dart,
+            &body_paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
     }
 
     cursor_pixels(&pm)
@@ -2595,7 +2886,11 @@ fn build_cursor_sprite() -> RgbaImage {
 
 fn cursor_pixels(pm: &Pixmap) -> RgbaImage {
     let mut img = RgbaImage::new(256, 256);
-    for (dst, src) in img.as_mut().chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
+    for (dst, src) in img
+        .as_mut()
+        .chunks_exact_mut(4)
+        .zip(pm.data().chunks_exact(4))
+    {
         let a = src[3];
         if a == 0 {
             dst.copy_from_slice(&[0, 0, 0, 0]);
@@ -2648,7 +2943,9 @@ fn draw_cursor_alpha(
                 if d < glow_r {
                     let norm = d / glow_r;
                     let a = 0.48 * (-norm * norm * 3.2).exp() * (1.0 - norm) * alpha_mul;
-                    blend_pixel(img, px as u32, py as u32, accent[0], accent[1], accent[2], a);
+                    blend_pixel(
+                        img, px as u32, py as u32, accent[0], accent[1], accent[2], a,
+                    );
                 }
             }
         }
@@ -2736,9 +3033,15 @@ pub fn blend_pixel(img: &mut RgbaImage, x: u32, y: u32, r: u8, g: u8, b: u8, alp
     }
     let p = img.get_pixel_mut(x, y);
     let inv = 1.0 - a;
-    p.0[0] = (r as f64 * a + p.0[0] as f64 * inv).round().clamp(0.0, 255.0) as u8;
-    p.0[1] = (g as f64 * a + p.0[1] as f64 * inv).round().clamp(0.0, 255.0) as u8;
-    p.0[2] = (b as f64 * a + p.0[2] as f64 * inv).round().clamp(0.0, 255.0) as u8;
+    p.0[0] = (r as f64 * a + p.0[0] as f64 * inv)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    p.0[1] = (g as f64 * a + p.0[1] as f64 * inv)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    p.0[2] = (b as f64 * a + p.0[2] as f64 * inv)
+        .round()
+        .clamp(0.0, 255.0) as u8;
     p.0[3] = 255;
 }
 
@@ -2775,7 +3078,8 @@ pub fn draw_text_baseline(
     rgb: [u8; 3],
     opacity: f64,
 ) {
-    FontChain::default_ui().draw_text_baseline(img, text, start_x, baseline_y, font_size, rgb, opacity);
+    FontChain::default_ui()
+        .draw_text_baseline(img, text, start_x, baseline_y, font_size, rgb, opacity);
 }
 
 /// Apply screenshot spotlight highlights: dim pixels outside rounded highlight rects to 0.80.
@@ -2789,14 +3093,27 @@ pub fn apply_screenshot_highlights(img: &mut RgbaImage, highlights: &[Rect]) -> 
         bail!("Invalid screenshot dimensions");
     }
 
-    let mut mask_pm = Pixmap::new(w, h).ok_or_else(|| anyhow::anyhow!("Invalid screenshot dimensions"))?;
+    let mut mask_pm =
+        Pixmap::new(w, h).ok_or_else(|| anyhow::anyhow!("Invalid screenshot dimensions"))?;
     let mut white = Paint::default();
     white.anti_alias = true;
     white.set_color(Color::WHITE);
 
     for r in highlights {
-        if let Some(path) = rounded_rect_path(r.x as f32, r.y as f32, r.width as f32, r.height as f32, 12.0) {
-            mask_pm.fill_path(&path, &white, FillRule::Winding, Transform::identity(), None);
+        if let Some(path) = rounded_rect_path(
+            r.x as f32,
+            r.y as f32,
+            r.width as f32,
+            r.height as f32,
+            12.0,
+        ) {
+            mask_pm.fill_path(
+                &path,
+                &white,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     }
 
@@ -2887,8 +3204,13 @@ pub(crate) fn paint_region(
     if right <= left || bottom <= top {
         return;
     }
-    let Some(mut pm) = Pixmap::new(right - left, bottom - top) else { return };
-    draw(&mut pm, Transform::from_translate(-(left as f32), -(top as f32)));
+    let Some(mut pm) = Pixmap::new(right - left, bottom - top) else {
+        return;
+    };
+    draw(
+        &mut pm,
+        Transform::from_translate(-(left as f32), -(top as f32)),
+    );
     let stride = img.width() as usize * 4;
     let row_bytes = pm.width() as usize * 4;
     for (row, src) in pm.data().chunks_exact(row_bytes).enumerate() {
@@ -2928,11 +3250,18 @@ mod tests {
         let long = "Houdini 22 Procedural SOP Hard-Surface Model + KineFX Biharmonic Rig & High-Detail Vellum Cloth Cape Simulation";
         let max_w = 520.0;
         let (font_sz, lines) = layout_caption_lines(long, 24.0, max_w);
-        assert!(lines.len() >= 2 && lines.len() <= 3, "expected 2-3 lines, got {}", lines.len());
+        assert!(
+            lines.len() >= 2 && lines.len() <= 3,
+            "expected 2-3 lines, got {}",
+            lines.len()
+        );
         assert!(font_sz <= 24.0 && font_sz >= 12.0);
         for line in &lines {
             let w = measure_text_width(line, font_sz);
-            assert!(w <= max_w + 1.0, "line '{line}' width {w} exceeded max_w {max_w}");
+            assert!(
+                w <= max_w + 1.0,
+                "line '{line}' width {w} exceeded max_w {max_w}"
+            );
         }
     }
 
@@ -2973,20 +3302,46 @@ mod tests {
             width_ratio: 0.35,
             label: Some("3D Viewport · Live".to_string()),
         };
-        draw_inset(&mut out, &src, &inset, [74, 143, 255], 1.0, 1.0, false, false, None, None);
+        draw_inset(
+            &mut out,
+            &src,
+            &inset,
+            [74, 143, 255],
+            1.0,
+            1.0,
+            false,
+            false,
+            None,
+            None,
+        );
         // Verify bottom-left PiP region now contains cyan pixels from src
         let px = out.get_pixel(80, 220).0;
-        assert!(px[2] > 150 && px[1] > 120, "expected cyan PiP pixel, got {:?}", px);
+        assert!(
+            px[2] > 150 && px[1] > 120,
+            "expected cyan PiP pixel, got {:?}",
+            px
+        );
     }
 
     // Regression: small canvases (e.g. 160x90) used to panic because the fixed
     // minimums exceeded the canvas-derived caps in u32::clamp(min, max).
     #[test]
     fn inset_target_size_never_panics_on_small_canvases() {
-        for (canvas_w, canvas_h) in [(160u32, 90u32), (16u32, 16u32), (2u32, 2u32), (640u32, 120u32)] {
+        for (canvas_w, canvas_h) in [
+            (160u32, 90u32),
+            (16u32, 16u32),
+            (2u32, 2u32),
+            (640u32, 120u32),
+        ] {
             let (tw, th) = inset_target_size(canvas_w, canvas_h, 400, 800, 0.32);
-            assert!(tw >= 1 && tw <= (canvas_w / 2).max(1), "bad tw {tw} on {canvas_w}x{canvas_h}");
-            assert!(th >= 1 && th <= ((canvas_h * 45) / 100).max(1), "bad th {th} on {canvas_w}x{canvas_h}");
+            assert!(
+                tw >= 1 && tw <= (canvas_w / 2).max(1),
+                "bad tw {tw} on {canvas_w}x{canvas_h}"
+            );
+            assert!(
+                th >= 1 && th <= ((canvas_h * 45) / 100).max(1),
+                "bad th {th} on {canvas_w}x{canvas_h}"
+            );
         }
     }
 
@@ -3006,7 +3361,14 @@ mod tests {
     // Regression: the caption pill must respect the 84% safe width on tiny canvases.
     #[test]
     fn caption_pill_respects_safe_width_on_small_canvas() {
-        let layout = layout_caption_pill(160, "A caption that is far too long for a tiny canvas", 80.0, 23.5, 12.0, false);
+        let layout = layout_caption_pill(
+            160,
+            "A caption that is far too long for a tiny canvas",
+            80.0,
+            23.5,
+            12.0,
+            false,
+        );
         assert!(
             layout.pill_w <= 160.0 * 0.84 + 0.5,
             "pill width {} exceeded 84% of 160",
@@ -3030,14 +3392,30 @@ mod tests {
         let inset = crate::screenplay::Inset {
             start_ms: 0,
             end_ms: 2000,
-            source_rect: Rect { x: 0.0, y: 0.0, width: 320.0, height: 180.0 },
+            source_rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 320.0,
+                height: 180.0,
+            },
             position: crate::screenplay::WatermarkPosition::BottomLeft,
             width_ratio: 0.35,
             label: None,
         };
         let caption_top = 240.0_f32;
         let mut out = RgbaImage::from_pixel(640, 360, Rgba([15, 18, 24, 255]));
-        draw_inset(&mut out, &src, &inset, [74, 143, 255], 1.0, 1.0, false, false, Some(caption_top), None);
+        draw_inset(
+            &mut out,
+            &src,
+            &inset,
+            [74, 143, 255],
+            1.0,
+            1.0,
+            false,
+            false,
+            Some(caption_top),
+            None,
+        );
 
         // Cyan PiP pixels mark the inset; the accent frame is blue-dominant too. The
         // caption band (>= caption_top) must be free of inset pixels in the PiP column.

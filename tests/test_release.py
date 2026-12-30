@@ -58,14 +58,22 @@ class ReleaseTest(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt" and not (BASH and shutil.which("jq")), "Needs Git Bash and jq")
     def test_publish_gate(self):
-        linux, windows, sums, demo = [
+        linux, windows, sums, demo, gk_mp4, gk_cover = [
             dict(name=name, size=1, state="uploaded")
-            for name in ("linux.tar.gz", "windows.zip", "SHA256SUMS.txt", "demo.mp4")
+            for name in (
+                "linux.tar.gz",
+                "windows.zip",
+                "SHA256SUMS.txt",
+                "demo.mp4",
+                "stagecut-guidekit-web-annotation-2k.mp4",
+                "stagecut-guidekit-web-annotation-2k-cover.png",
+            )
         ]
         for case, assets, existing, publish in [
             ("new tag", [linux, windows, sums], False, True),
             ("existing draft", [linux, windows, sums], True, True),
             ("retry", [linux, windows, sums, demo], True, True),
+            ("retry with guidekit demo", [linux, windows, sums, demo, gk_mp4, gk_cover], True, True),
             ("empty", [], False, False),
             ("missing Windows", [linux, sums], True, False),
             ("missing checksums", [linux, windows], True, False),
