@@ -67,13 +67,14 @@ fn ticks_ceil(at: Duration, fps: u32) -> i64 {
 
 /// No output samples belong to [start, resumed). An open interval is
 /// provisional until a verified frame arrives or the take ends.
+#[derive(Clone)]
 struct WindowGap {
     start: Duration,
     cause: &'static str,
     resumed: Option<Duration>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct WindowGaps {
     intervals: Vec<WindowGap>,
     terminal: Option<Stop>,
@@ -143,7 +144,12 @@ impl WindowGaps {
     }
 
     pub fn video_stop(&self, mut stop: Stop) -> Stop {
-        if let Some(start) = self.active() {
+        if let Some(start) = self
+            .intervals
+            .iter()
+            .find(|g| g.start < stop.at && g.resumed.is_none_or(|end| end > stop.at))
+            .map(|g| g.start)
+        {
             stop.at = stop.at.min(start);
         }
         stop
@@ -624,6 +630,25 @@ mod tests {
         let gaps = queue.gaps.report(later, 10, &mut Vec::new());
         assert_eq!(gaps[0]["outcome"], "restored");
         assert_eq!(gaps[0]["included_in_video"], true);
+    }
+
+    #[test]
+    fn video_stop_clamps_to_gap_resumed_after_stop() {
+        let mut queue = FrameQueue::default();
+        queue.gaps.pause(ms(150), "minimized");
+        queue.push(ms(550), 10, image(30));
+
+        let stopped = Stop {
+            at: ms(400),
+            reason: "interrupted",
+        };
+        assert_eq!(queue.gaps.video_stop(stopped).at, ms(150));
+
+        let later = Stop {
+            at: ms(1100),
+            reason: "duration",
+        };
+        assert_eq!(queue.gaps.video_stop(later).at, ms(1100));
     }
 
     #[test]

@@ -904,7 +904,10 @@ fn run_record_observed_inner(
     let joined = worker.finish(deadline)?;
     let mut st = {
         let mut queue = shared.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *queue)
+        let snapshot = std::mem::take(&mut *queue);
+        // Keep gaps visible until input samplers finish their final pause_ms() check.
+        queue.gaps = snapshot.gaps.clone();
+        snapshot
     };
     if let Some(err) = st.error.take() {
         bail!("{err}");

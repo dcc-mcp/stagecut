@@ -180,16 +180,18 @@ mod platform {
     use super::*;
 
     pub(super) fn install() -> Result<bool> {
-        static HANDLER: OnceLock<Result<(), String>> = OnceLock::new();
+        static HANDLER: OnceLock<Result<bool, String>> = OnceLock::new();
         let result = HANDLER.get_or_init(|| {
-            ctrlc::set_handler(|| {
+            match ctrlc::set_handler(|| {
                 if let Some(signals) = active() {
                     signals.request("ctrl_c", Instant::now());
                 }
-            })
-            .map_err(|e| e.to_string())
+            }) {
+                Ok(()) => Ok(true),
+                Err(ctrlc::Error::MultipleHandlers) => Ok(false),
+                Err(e) => Err(e.to_string()),
+            }
         });
-        result.clone().map_err(anyhow::Error::msg)?;
-        Ok(true)
+        result.clone().map_err(anyhow::Error::msg)
     }
 }

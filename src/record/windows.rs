@@ -602,6 +602,19 @@ impl InputTarget {
             .suspend_input(&mut self.seen_gaps)
             .map(|at| at.as_millis() as u64)
     }
+
+    fn with_pause(&mut self, f: impl FnOnce(Option<u64>)) {
+        if let Some(activity) = self.activity.as_ref() {
+            let queue = activity.lock().unwrap_or_else(|e| e.into_inner());
+            let pause = queue
+                .gaps
+                .suspend_input(&mut self.seen_gaps)
+                .map(|at| at.as_millis() as u64);
+            f(pause);
+        } else {
+            f(None);
+        }
+    }
 }
 
 /// Poll the allowlist independently from the capture and encoder cadence.
@@ -776,16 +789,14 @@ impl PointerSampler {
                 if stopped.load(Ordering::SeqCst) {
                     break;
                 }
-                if let Some(at) = target.pause_ms() {
-                    tracker.observe(None, at);
-                } else {
-                    tracker.sample(
-                        target.owner,
-                        enc_w,
-                        enc_h,
-                        start.elapsed().as_millis() as u64,
-                    );
-                }
+                let owner = target.owner;
+                target.with_pause(|pause| {
+                    if let Some(at) = pause {
+                        tracker.observe(None, at);
+                    } else {
+                        tracker.sample(owner, enc_w, enc_h, start.elapsed().as_millis() as u64);
+                    }
+                });
                 match rx.recv_timeout(std::time::Duration::from_millis(12)) {
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     _ => break,
