@@ -625,7 +625,7 @@ impl KeySampler {
             };
             loop {
                 if stopped.load(Ordering::SeqCst) {
-                    return Ok(keys);
+                    break;
                 }
                 if let Some(at) = target.pause_ms() {
                     keys.observe(None, at);
@@ -634,9 +634,13 @@ impl KeySampler {
                 }
                 match rx.recv_timeout(std::time::Duration::from_millis(8)) {
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    _ => return Ok(keys),
+                    _ => break,
                 }
             }
+            if let Some(at) = target.pause_ms() {
+                keys.observe(None, at);
+            }
+            Ok(keys)
         });
         Self { stop, worker }
     }
@@ -770,7 +774,7 @@ impl PointerSampler {
             };
             loop {
                 if stopped.load(Ordering::SeqCst) {
-                    return Ok(tracker);
+                    break;
                 }
                 if let Some(at) = target.pause_ms() {
                     tracker.observe(None, at);
@@ -784,9 +788,13 @@ impl PointerSampler {
                 }
                 match rx.recv_timeout(std::time::Duration::from_millis(12)) {
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    _ => return Ok(tracker),
+                    _ => break,
                 }
             }
+            if let Some(at) = target.pause_ms() {
+                tracker.observe(None, at);
+            }
+            Ok(tracker)
         });
         Self { stop, worker }
     }

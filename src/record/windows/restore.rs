@@ -16,8 +16,9 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassLongW, IsIconic, IsWindow, IsWindowVisible, PeekMessageW,
-    EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_SYSTEM_MINIMIZESTART,
-    GA_ROOT, GCW_ATOM, MSG, OBJID_WINDOW, PM_NOREMOVE, WINEVENT_OUTOFCONTEXT,
+    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GCW_ATOM, MSG, OBJID_WINDOW,
+    PM_NOREMOVE, WINEVENT_OUTOFCONTEXT,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +66,9 @@ unsafe extern "system" fn lifecycle(
             EVENT_OBJECT_CREATE | EVENT_OBJECT_DESTROY => state.replaced = true,
             EVENT_SYSTEM_MINIMIZESTART => state.interrupted = Some(Paused("minimized")),
             EVENT_OBJECT_HIDE => state.interrupted = Some(Paused("hidden")),
+            EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED => {
+                state.interrupted = Some(Paused("cloaked"))
+            }
             _ => return,
         }
         WATCH.set(state);
@@ -83,6 +87,7 @@ impl Lifetime {
         for (start, end) in [
             (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ] {
             let hook = unsafe {
                 SetWinEventHook(
@@ -557,15 +562,22 @@ mod tests {
     #[test]
     fn a_show_between_probes_cannot_erase_a_brief_interruption() {
         use windows::Win32::UI::WindowsAndMessaging::EVENT_OBJECT_SHOW;
-        for (event, cause) in [
-            (EVENT_OBJECT_HIDE, "hidden"),
-            (EVENT_SYSTEM_MINIMIZESTART, "minimized"),
+        for (events, cause) in [
+            (&[EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW][..], "hidden"),
+            (
+                &[EVENT_SYSTEM_MINIMIZESTART, EVENT_OBJECT_SHOW][..],
+                "minimized",
+            ),
+            (
+                &[EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED][..],
+                "cloaked",
+            ),
         ] {
             WATCH.set(WindowEvents {
                 handle: 10,
                 ..Default::default()
             });
-            for kind in [event, EVENT_OBJECT_SHOW] {
+            for &kind in events {
                 unsafe {
                     lifecycle(
                         HWINEVENTHOOK::default(),

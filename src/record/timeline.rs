@@ -136,6 +136,12 @@ impl WindowGaps {
         Some(tick)
     }
 
+    fn resumed_at_tick(&self, tick: i64, fps: u32) -> bool {
+        self.intervals
+            .iter()
+            .any(|g| g.resumed.is_some_and(|end| ticks_ceil(end, fps) == tick))
+    }
+
     pub fn video_stop(&self, mut stop: Stop) -> Stop {
         if let Some(start) = self.active() {
             stop.at = stop.at.min(start);
@@ -155,11 +161,8 @@ impl WindowGaps {
             .filter(|g| g.start < stop.at)
             .map(|g| {
                 let end = g.resumed.unwrap_or(stop.at).min(stop.at);
-                let outcome = if g.resumed.is_some() {
-                    "restored"
-                } else {
-                    stop.reason
-                };
+                let restored = g.resumed.is_some_and(|at| at <= stop.at);
+                let outcome = if restored { "restored" } else { stop.reason };
                 warnings.push(format!(
                     "No verified window frames from {:.3} to {:.3} ms ({}). Outcome: {outcome}.",
                     ms(g.start),
@@ -173,7 +176,7 @@ impl WindowGaps {
                     "reason": g.cause,
                     "outcome": outcome,
                     "missing_ticks": ticks_ceil(end, fps) - ticks_ceil(g.start, fps),
-                    "included_in_video": g.resumed.is_some(),
+                    "included_in_video": restored,
                 })
             })
             .collect()
@@ -313,7 +316,7 @@ impl FrameQueue {
 
     pub fn next_tick(&self, requested: i64, fps: u32) -> Option<i64> {
         let tick = self.gaps.next_tick(requested, fps)?;
-        if tick == requested {
+        if tick == requested && !self.gaps.resumed_at_tick(tick, fps) {
             return Some(tick);
         }
         // If encoder startup overflowed the bounded queue, the first restored
@@ -427,8 +430,8 @@ impl VideoFrames {
                 queue
                     .gaps
                     .intervals
-                    .last()
-                    .filter(|gap| ticks_ceil(gap.start, fps) > tick)
+                    .iter()
+                    .find(|gap| ticks_ceil(gap.start, fps) > tick)
                     .map_or(stop.at, |gap| stop.at.min(gap.start))
             });
             self.write_at(tick, queue.take(tick, terminal), &mut encode)?;
@@ -596,6 +599,70 @@ mod tests {
             })
         );
         assert_eq!(gaps[1]["missing_ticks"], 2);
+    }
+
+    #[test]
+    fn resume_stamped_after_stop_is_not_reported_as_restored() {
+        let mut queue = FrameQueue::default();
+        queue.gaps.pause(ms(150), "minimized");
+        queue.push(ms(550), 10, image(30));
+
+        let stopped = Stop {
+            at: ms(400),
+            reason: "interrupted",
+        };
+        let gaps = queue.gaps.report(stopped, 10, &mut Vec::new());
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0]["outcome"], "interrupted");
+        assert_eq!(gaps[0]["included_in_video"], false);
+        assert_eq!(gaps[0]["end_ms"], 400.0);
+
+        let later = Stop {
+            at: ms(1100),
+            reason: "duration",
+        };
+        let gaps = queue.gaps.report(later, 10, &mut Vec::new());
+        assert_eq!(gaps[0]["outcome"], "restored");
+        assert_eq!(gaps[0]["included_in_video"], true);
+    }
+
+    #[test]
+    fn same_tick_resume_still_checks_retained_post_gap_observations() {
+        let mut queue = FrameQueue::default();
+        queue.gaps.pause(ms(10), "minimized");
+        queue.push(ms(20), 10, image(20));
+        // Evict the resumed tick-1 image from a 3-slot queue (as in 4K capture).
+        let big = |v: u8| {
+            let mut frame = RgbaImage::from_pixel(3840, 2160, Rgba([0, 0, 0, 255]));
+            frame.put_pixel(0, 0, Rgba([v, 0, 0, 255]));
+            frame
+        };
+        queue.push(ms(200), 10, big(30));
+        queue.push(ms(300), 10, big(40));
+        queue.push(ms(400), 10, big(50));
+        assert_eq!(queue.next_tick(1, 10), Some(2));
+    }
+
+    #[test]
+    fn terminal_slot_clamps_to_earliest_gap_after_tick() {
+        let mut queue = FrameQueue::default();
+        let mut video = VideoFrames::first(image(10), true);
+        queue.gaps.pause(ms(100), "hidden");
+        queue.push(ms(501), 10, image(20));
+        let tick = queue.gaps.next_tick(video.next_tick(), 10).unwrap();
+        video
+            .write_at(tick, queue.take(tick, None), |_, _| Ok(()))
+            .unwrap();
+        queue.gaps.pause(ms(810), "minimized");
+        queue.push(ms(835), 10, image(30));
+        queue.gaps.pause(ms(845), "hidden");
+        let stop = Stop {
+            at: ms(845),
+            reason: "duration",
+        };
+        video.drain(&mut queue, stop, 10, |_, _| Ok(())).unwrap();
+        assert_eq!(video.points, [0, 6, 7, 8]);
+        assert_eq!(video.last, image(20));
     }
 
     #[test]
