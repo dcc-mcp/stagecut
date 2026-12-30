@@ -640,11 +640,14 @@ impl KeySampler {
                 if stopped.load(Ordering::SeqCst) {
                     break;
                 }
-                if let Some(at) = target.pause_ms() {
-                    keys.observe(None, at);
-                } else {
-                    keys.sample(target.owner, start.elapsed().as_millis() as u64);
-                }
+                let owner = target.owner;
+                target.with_pause(|pause| {
+                    if let Some(at) = pause {
+                        keys.observe(None, at);
+                    } else {
+                        keys.sample(owner, start.elapsed().as_millis() as u64);
+                    }
+                });
                 match rx.recv_timeout(std::time::Duration::from_millis(8)) {
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     _ => break,
