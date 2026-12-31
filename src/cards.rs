@@ -359,6 +359,236 @@ pub(crate) fn draw_card_overlay(
                 true,
             );
         }
+        CardSpec::AnimatedLabel {
+            text,
+            eyebrow,
+            position,
+        } => {
+            draw_animated_label(
+                img,
+                fonts,
+                text,
+                eyebrow.as_deref(),
+                *position,
+                local_ms,
+                accent,
+                opacity,
+                scale,
+            );
+        }
+        CardSpec::ShapeReveal {
+            title,
+            subtitle,
+            position,
+        } => {
+            draw_shape_reveal(
+                img,
+                fonts,
+                title,
+                subtitle.as_deref(),
+                *position,
+                local_ms,
+                accent,
+                opacity,
+                scale,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_animated_label(
+    img: &mut RgbaImage,
+    fonts: &FontChain,
+    text: &str,
+    eyebrow: Option<&str>,
+    position: WatermarkPosition,
+    local_ms: f64,
+    accent: [u8; 3],
+    opacity: f64,
+    scale: f32,
+) {
+    let (w, h) = img.dimensions();
+    let w_f = w as f32;
+    let h_f = h as f32;
+    let ease = ease_out_expo((local_ms / 340.0).clamp(0.0, 1.0)) as f32;
+    let margin = 24.0 * scale;
+    let text_fs = (15.5 * scale).clamp(11.0, 26.0);
+    let eb_fs = (11.5 * scale).clamp(9.0, 18.0);
+    let has_eb = eyebrow.is_some_and(|s| !s.trim().is_empty());
+    let tw = fonts.measure_text_width(text, text_fs);
+    let ebw = eyebrow
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| fonts.measure_text_width(s, eb_fs))
+        .unwrap_or(0.0);
+    let dot_w = 18.0 * scale;
+    let pad_x = 16.0 * scale;
+    let max_w = (w_f - margin * 2.0).max(80.0);
+    let pill_w = (tw.max(ebw) + dot_w + pad_x * 2.0).min(max_w);
+    let pill_h = if has_eb { 48.0 * scale } else { 34.0 * scale };
+    let is_portrait = h > w;
+    let bottom_safe = if is_portrait {
+        (h_f * 0.24).max(margin)
+    } else {
+        margin + 54.0 * scale
+    };
+    let (base_x, y) = match position {
+        WatermarkPosition::TopLeft => (margin, margin),
+        WatermarkPosition::TopRight => (w_f - margin - pill_w, margin),
+        WatermarkPosition::BottomLeft => (margin, (h_f - bottom_safe - pill_h).max(margin)),
+        WatermarkPosition::BottomRight => (
+            w_f - margin - pill_w,
+            (h_f - bottom_safe - pill_h).max(margin),
+        ),
+    };
+    let slide_dir = match position {
+        WatermarkPosition::TopLeft | WatermarkPosition::BottomLeft => -1.0,
+        WatermarkPosition::TopRight | WatermarkPosition::BottomRight => 1.0,
+    };
+    let x = (base_x + (1.0 - ease) * 28.0 * scale * slide_dir).clamp(8.0, (w_f - pill_w - 8.0).max(8.0));
+
+    draw_glass_pill(img, x, y, pill_w, pill_h, [15, 20, 30], 0.86 * opacity, accent, opacity);
+
+    // Accent indicator dot
+    let dot_r = (4.0 * scale).clamp(2.5, 7.0);
+    let dot_cx = x + pad_x + dot_r * 0.5;
+    let dot_cy = y + pill_h * 0.5;
+    if let Some(mut pm) = Pixmap::new(w, h) {
+        if let Some(circle) = PathBuilder::from_circle(dot_cx, dot_cy, dot_r) {
+            let mut p = Paint::default();
+            p.anti_alias = true;
+            p.set_color_rgba8(accent[0], accent[1], accent[2], (245.0 * opacity).round() as u8);
+            pm.fill_path(&circle, &p, FillRule::Winding, Transform::identity(), None);
+        }
+        composite_pm(img, &pm);
+    }
+
+    let tx = x + pad_x + dot_w;
+    let text_budget = (pill_w - pad_x * 2.0 - dot_w).max(24.0);
+    if let Some(eb) = eyebrow.filter(|s| !s.trim().is_empty()) {
+        let fitted_eb = fonts.fit_text_width(eb, eb_fs, text_budget);
+        fonts.draw_text_centered_y(
+            img,
+            &fitted_eb,
+            tx,
+            y + pill_h * 0.31,
+            eb_fs,
+            [
+                ((accent[0] as u16 + 255) / 2) as u8,
+                ((accent[1] as u16 + 255) / 2) as u8,
+                ((accent[2] as u16 + 255) / 2) as u8,
+            ],
+            opacity * 0.92,
+        );
+        let fitted_text = fonts.fit_text_width(text, text_fs, text_budget);
+        fonts.draw_text_centered_y(
+            img,
+            &fitted_text,
+            tx,
+            y + pill_h * 0.68,
+            text_fs,
+            [248, 250, 255],
+            opacity,
+        );
+    } else {
+        let fitted_text = fonts.fit_text_width(text, text_fs, text_budget);
+        fonts.draw_text_centered_y(
+            img,
+            &fitted_text,
+            tx,
+            y + pill_h * 0.5,
+            text_fs,
+            [248, 250, 255],
+            opacity,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_shape_reveal(
+    img: &mut RgbaImage,
+    fonts: &FontChain,
+    title: &str,
+    subtitle: Option<&str>,
+    position: WatermarkPosition,
+    local_ms: f64,
+    accent: [u8; 3],
+    opacity: f64,
+    scale: f32,
+) {
+    let (w, h) = img.dimensions();
+    let w_f = w as f32;
+    let h_f = h as f32;
+    let ease = ease_out_expo((local_ms / 420.0).clamp(0.0, 1.0)) as f32;
+    let margin = 26.0 * scale;
+    let t_fs = (21.0 * scale).clamp(14.0, 34.0);
+    let s_fs = (14.0 * scale).clamp(10.5, 22.0);
+    let has_sub = subtitle.is_some_and(|s| !s.trim().is_empty());
+    let tw = fonts.measure_text_width(title, t_fs);
+    let sw = subtitle
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| fonts.measure_text_width(s, s_fs))
+        .unwrap_or(0.0);
+    let pad_x = 20.0 * scale;
+    let bar_w = 6.0 * scale;
+    let max_w = (w_f - margin * 2.0).max(120.0);
+    let full_w = (tw.max(sw) + pad_x * 2.0 + bar_w + 10.0 * scale).min(max_w);
+    let cur_w = (full_w * ease.max(0.05)).max(bar_w + 4.0);
+    let box_h = if has_sub { 68.0 * scale } else { 46.0 * scale };
+    let is_portrait = h > w;
+    let bottom_safe = if is_portrait {
+        (h_f * 0.24).max(margin)
+    } else {
+        margin + 54.0 * scale
+    };
+    let (bx, by) = match position {
+        WatermarkPosition::TopLeft => (margin, margin),
+        WatermarkPosition::TopRight => (w_f - margin - cur_w, margin),
+        WatermarkPosition::BottomLeft => (margin, (h_f - bottom_safe - box_h).max(margin)),
+        WatermarkPosition::BottomRight => (
+            w_f - margin - cur_w,
+            (h_f - bottom_safe - box_h).max(margin),
+        ),
+    };
+    draw_card_box(img, bx, by, cur_w, box_h, accent, opacity, scale);
+
+    let text_alpha = ((ease - 0.35) / 0.65).clamp(0.0, 1.0) as f64 * opacity;
+    if text_alpha > 0.02 {
+        let tx = bx + bar_w + pad_x;
+        let budget = (cur_w - bar_w - pad_x * 2.0).max(16.0);
+        if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
+            let ft = fonts.fit_text_width(title, t_fs, budget);
+            let fs = fonts.fit_text_width(sub, s_fs, budget);
+            fonts.draw_text_centered_y(
+                img,
+                &ft,
+                tx,
+                by + box_h * 0.35,
+                t_fs,
+                [252, 253, 255],
+                text_alpha,
+            );
+            fonts.draw_text_centered_y(
+                img,
+                &fs,
+                tx,
+                by + box_h * 0.70,
+                s_fs,
+                [198, 210, 228],
+                text_alpha * 0.90,
+            );
+        } else {
+            let ft = fonts.fit_text_width(title, t_fs, budget);
+            fonts.draw_text_centered_y(
+                img,
+                &ft,
+                tx,
+                by + box_h * 0.5,
+                t_fs,
+                [252, 253, 255],
+                text_alpha,
+            );
+        }
     }
 }
 
@@ -620,6 +850,37 @@ fn composite_pm(img: &mut RgbaImage, pm: &Pixmap) {
                 d[1] = (s[1] as u32 + (d[1] as u32 * inv + 127) / 255).min(255) as u8;
                 d[2] = (s[2] as u32 + (d[2] as u32 * inv + 127) / 255).min(255) as u8;
                 d[3] = 255;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod template_tests {
+    use super::*;
+
+    #[test]
+    fn animated_label_and_shape_reveal_render_on_landscape_and_portrait() {
+        let fonts = FontChain::default_ui();
+        let label = CardSpec::AnimatedLabel {
+            text: "Word-timed captions".to_string(),
+            eyebrow: Some("NEW".to_string()),
+            position: WatermarkPosition::TopRight,
+        };
+        let reveal = CardSpec::ShapeReveal {
+            title: "Studio Themes".to_string(),
+            subtitle: Some("8 curated palettes · 4 font pairings".to_string()),
+            position: WatermarkPosition::BottomLeft,
+        };
+        for card in [&label, &reveal] {
+            let json = serde_json::to_string(card).unwrap();
+            let decoded: CardSpec = serde_json::from_str(&json).unwrap();
+            assert_eq!(&decoded, card);
+            for (w, h) in [(640u32, 360u32), (360u32, 640u32)] {
+                let mut base = RgbaImage::from_pixel(w, h, image::Rgba([22, 26, 36, 255]));
+                let expected = base.clone();
+                draw_card_overlay(&mut base, card, 450.0, 2000.0, [56, 189, 248], Path::new("."), fonts, false);
+                assert_ne!(base.as_raw(), expected.as_raw());
             }
         }
     }

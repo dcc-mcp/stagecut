@@ -59,7 +59,7 @@ impl Compositor {
     pub fn new(story: &CompiledStory) -> Self {
         let cursor_sprite = build_cursor_sprite();
         let cursor_track = CursorTrack::build(story);
-        let fonts = FontChain::with_custom_font(story.font_path.as_deref())
+        let fonts = FontChain::for_pairing(story.font_pairing, story.font_path.as_deref())
             .unwrap_or_else(|_| FontChain::default_ui().clone());
         Self {
             cursor_sprite,
@@ -677,6 +677,20 @@ impl Compositor {
             let progress = ((story_ms - cap.start_ms as f64)
                 / (cap.end_ms - cap.start_ms).max(1) as f64)
                 .clamp(0.0, 1.0);
+            let anim = if story.reduced_motion {
+                crate::screenplay::CaptionAnimation::Fade
+            } else {
+                cap.animation.unwrap_or(story.caption_animation)
+            };
+            let animated_layout = apply_caption_animation(
+                layout,
+                anim,
+                story_ms,
+                cap.start_ms as f64,
+                cap.end_ms as f64,
+                out.height() as f32,
+            );
+            let layout = &animated_layout;
             let light_glass = match story.caption_theme {
                 CaptionTheme::Dark => false,
                 CaptionTheme::Light => true,
@@ -684,13 +698,14 @@ impl Compositor {
             };
             match story.caption_style {
                 CaptionStyle::Pill => {
-                    draw_caption_pill_themed(
+                    draw_caption_pill_themed_with_cue(
                         &mut out,
                         layout,
                         opacity,
                         light_glass,
                         story.accent_rgb,
                         &self.fonts,
+                        cap,
                     );
                 }
                 CaptionStyle::Karaoke => {
@@ -702,6 +717,8 @@ impl Compositor {
                         progress,
                         story.accent_rgb,
                         &self.fonts,
+                        cap,
+                        story_ms,
                     );
                 }
                 CaptionStyle::BoldPop => {
@@ -712,6 +729,8 @@ impl Compositor {
                         progress,
                         story.accent_rgb,
                         &self.fonts,
+                        cap,
+                        story_ms,
                     );
                 }
             }
@@ -1779,6 +1798,91 @@ fn rect_overlap_area(a: [f32; 4], b: [f32; 4]) -> f32 {
 
 /// Geometry of a top- or bottom-anchored, multi-line broadcast caption pill.
 /// Computed before overlays are drawn so other elements (e.g. PiP insets) can avoid it.
+fn apply_caption_animation(
+    base: &CaptionLayout,
+    anim: crate::screenplay::CaptionAnimation,
+    story_ms: f64,
+    start_ms: f64,
+    end_ms: f64,
+    canvas_h: f32,
+) -> CaptionLayout {
+    use crate::screenplay::CaptionAnimation;
+    let mut out = base.clone();
+    if anim == CaptionAnimation::Fade {
+        return out;
+    }
+    let dur = (end_ms - start_ms).max(1.0);
+    let enter_ms = 220.0_f64.min(dur * 0.35);
+    let exit_ms = 180.0_f64.min(dur * 0.3);
+    let enter = smootherstep(((story_ms - start_ms) / enter_ms.max(1.0)).clamp(0.0, 1.0)) as f32;
+    let exit = smootherstep(((end_ms - story_ms) / exit_ms.max(1.0)).clamp(0.0, 1.0)) as f32;
+    let lift_amp = match anim {
+        CaptionAnimation::SlideUp => (base.font_size * 0.55).clamp(6.0, 22.0),
+        CaptionAnimation::Pop => (base.font_size * 0.35).clamp(4.0, 16.0),
+        CaptionAnimation::Fade => 0.0,
+    };
+    let dir = if base.at_top { -1.0 } else { 1.0 };
+    let dy = ((1.0 - enter) + (1.0 - exit) * 0.45) * lift_amp * dir;
+    out.y = (base.y + dy).clamp(8.0, (canvas_h - base.pill_h - 8.0).max(8.0));
+    out
+}
+
+fn normalize_token_for_match(tok: &str) -> String {
+    tok.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_token_emphasized(
+    tok: &str,
+    global_idx: usize,
+    cap: &crate::screenplay::Caption,
+) -> bool {
+    let norm = normalize_token_for_match(tok);
+    if !norm.is_empty()
+        && cap
+            .emphasis
+            .iter()
+            .any(|kw| normalize_token_for_match(kw) == norm)
+    {
+        return true;
+    }
+    if let Some(word) = cap.words.get(global_idx) {
+        if word.emphasize {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve the active token index using explicit `cap.words` timestamps when present,
+/// falling back seamlessly to proportional progress for plain captions.
+fn resolve_active_token_idx(
+    total_tokens: usize,
+    progress: f64,
+    cap: &crate::screenplay::Caption,
+    story_ms: f64,
+) -> usize {
+    if total_tokens == 0 {
+        return 0;
+    }
+    if !cap.words.is_empty() {
+        let mut active = 0usize;
+        for (idx, word) in cap.words.iter().enumerate() {
+            if story_ms >= word.start_ms as f64 {
+                active = idx;
+            }
+            if story_ms >= word.start_ms as f64 && story_ms < word.end_ms as f64 {
+                return idx.min(total_tokens - 1);
+            }
+        }
+        return active.min(total_tokens - 1);
+    }
+    ((total_tokens as f64 * progress).floor() as usize).min(total_tokens - 1)
+}
+
+#[derive(Clone)]
 struct CaptionLayout {
     font_size: f32,
     lines: Vec<String>,
@@ -1836,6 +1940,107 @@ fn layout_caption_pill_with_fonts(
         y,
         at_top: anchor_top,
     }
+}
+
+fn draw_caption_pill_themed_with_cue(
+    img: &mut RgbaImage,
+    layout: &CaptionLayout,
+    opacity: f64,
+    light_glass: bool,
+    accent: [u8; 3],
+    fonts: &FontChain,
+    cap: &crate::screenplay::Caption,
+) -> f32 {
+    if cap.emphasis.is_empty() && cap.words.iter().all(|w| !w.emphasize) {
+        return draw_caption_pill_themed(img, layout, opacity, light_glass, accent, fonts);
+    }
+    let font_size = layout.font_size;
+    let lines = &layout.lines;
+    let pill_w = layout.pill_w;
+    let pill_h = layout.pill_h;
+    let x = layout.x;
+    let y = layout.y;
+    let radius = (pill_h * 0.38).min(20.0);
+
+    let (fill_rgb, fill_base_a, border_rgb, border_base_a, text_rgb, emph_rgb) = if light_glass {
+        let deep_accent = [
+            (accent[0] / 3).min(45),
+            ((accent[1] as u16 * 5) / 8).min(115) as u8,
+            ((accent[2] as u16 * 5) / 6).clamp(140, 225) as u8,
+        ];
+        (
+            [244, 247, 255],
+            230.0,
+            accent,
+            128.0,
+            [16, 22, 34],
+            deep_accent,
+        )
+    } else {
+        let bright_accent = [
+            ((accent[0] as u16 + 255) / 2) as u8,
+            ((accent[1] as u16 + 255) / 2) as u8,
+            ((accent[2] as u16 + 255) / 2) as u8,
+        ];
+        (
+            [15, 19, 28],
+            222.0,
+            [255, 255, 255],
+            58.0,
+            [252, 253, 255],
+            bright_accent,
+        )
+    };
+
+    if let Some(path) = rounded_rect_path(x, y, pill_w, pill_h, radius) {
+        let mut fill_paint = Paint::default();
+        fill_paint.anti_alias = true;
+        fill_paint.set_color_rgba8(
+            fill_rgb[0],
+            fill_rgb[1],
+            fill_rgb[2],
+            (fill_base_a * opacity).round().clamp(0.0, 255.0) as u8,
+        );
+        let mut border_paint = Paint::default();
+        border_paint.anti_alias = true;
+        border_paint.set_color_rgba8(
+            border_rgb[0],
+            border_rgb[1],
+            border_rgb[2],
+            (border_base_a * opacity).round().clamp(0.0, 255.0) as u8,
+        );
+        let mut stroke = Stroke::default();
+        stroke.width = 1.2;
+        paint_region(img, [x, y, pill_w + 2.0, pill_h + 5.0], |pm, offset| {
+            pm.fill_path(&path, &fill_paint, FillRule::Winding, offset, None);
+            pm.stroke_path(&path, &border_paint, &stroke, offset, None);
+        });
+    }
+
+    let line_h = font_size * 1.32;
+    let text_block_h = lines.len() as f32 * line_h;
+    let top_text_y = y + (pill_h - text_block_h) * 0.5;
+    let mut global_tok = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let toks = tokenize_for_wrap(line);
+        let lw = measure_token_line_width(fonts, &toks, font_size);
+        let mut pen_x = x + (pill_w - lw) * 0.5;
+        let cy = top_text_y + (idx as f32 + 0.5) * line_h;
+        let mut prev_cjk = false;
+        for (ti, tok) in toks.iter().enumerate() {
+            let cur_cjk = tok.chars().next().map(is_cjk_char).unwrap_or(false);
+            if ti > 0 && !(prev_cjk && cur_cjk) {
+                pen_x += fonts.measure_text_width(" ", font_size);
+            }
+            let emphasized = is_token_emphasized(tok, global_tok, cap);
+            let rgb = if emphasized { emph_rgb } else { text_rgb };
+            fonts.draw_text_centered_y(img, tok, pen_x, cy, font_size, rgb, opacity);
+            pen_x += fonts.measure_text_width(tok, font_size);
+            prev_cjk = tok.chars().last().map(is_cjk_char).unwrap_or(false);
+            global_tok += 1;
+        }
+    }
+    pill_h
 }
 
 /// Draw a bottom/top-anchored multi-line broadcast caption pill (dark obsidian or light frosted glass).
@@ -1957,6 +2162,7 @@ fn measure_token_line_width(fonts: &FontChain, toks: &[String], font_size: f32) 
 }
 
 /// Progressive word-by-word accent karaoke caption pill.
+#[allow(clippy::too_many_arguments)]
 fn draw_caption_karaoke(
     img: &mut RgbaImage,
     layout: &CaptionLayout,
@@ -1965,6 +2171,8 @@ fn draw_caption_karaoke(
     progress: f64,
     accent: [u8; 3],
     fonts: &FontChain,
+    cap: &crate::screenplay::Caption,
+    story_ms: f64,
 ) {
     let font_size = layout.font_size;
     let lines = &layout.lines;
@@ -2017,7 +2225,7 @@ fn draw_caption_karaoke(
 
     let line_tokens: Vec<Vec<String>> = lines.iter().map(|l| tokenize_for_wrap(l)).collect();
     let total_tokens: usize = line_tokens.iter().map(|v| v.len()).sum::<usize>().max(1);
-    let active_idx = ((total_tokens as f64 * progress).floor() as usize).min(total_tokens - 1);
+    let active_idx = resolve_active_token_idx(total_tokens, progress, cap, story_ms);
 
     let line_h = font_size * 1.34;
     let text_block_h = lines.len() as f32 * line_h;
@@ -2035,7 +2243,8 @@ fn draw_caption_karaoke(
             if ti > 0 && !(prev_cjk && cur_cjk) {
                 pen_x += fonts.measure_text_width(" ", font_size);
             }
-            let rgb = if global_tok == active_idx {
+            let emphasized = is_token_emphasized(tok, global_tok, cap);
+            let rgb = if global_tok == active_idx || emphasized {
                 active_rgb
             } else if global_tok < active_idx {
                 text_done_rgb
@@ -2051,6 +2260,7 @@ fn draw_caption_karaoke(
 }
 
 /// High-contrast centered bold outlined captions tuned for Douyin / TikTok / YouTube Shorts.
+#[allow(clippy::too_many_arguments)]
 fn draw_caption_bold_pop(
     img: &mut RgbaImage,
     layout: &CaptionLayout,
@@ -2058,6 +2268,8 @@ fn draw_caption_bold_pop(
     progress: f64,
     accent: [u8; 3],
     fonts: &FontChain,
+    cap: &crate::screenplay::Caption,
+    story_ms: f64,
 ) {
     let font_size = layout.font_size;
     let lines = &layout.lines;
@@ -2068,7 +2280,7 @@ fn draw_caption_bold_pop(
 
     let line_tokens: Vec<Vec<String>> = lines.iter().map(|l| tokenize_for_wrap(l)).collect();
     let total_tokens: usize = line_tokens.iter().map(|v| v.len()).sum::<usize>().max(1);
-    let active_idx = ((total_tokens as f64 * progress).floor() as usize).min(total_tokens - 1);
+    let active_idx = resolve_active_token_idx(total_tokens, progress, cap, story_ms);
     let pop_rgb = [accent[0].max(220), accent[1].max(195), 85];
     let mut global_tok = 0_usize;
 
@@ -2084,10 +2296,13 @@ fn draw_caption_bold_pop(
             if ti > 0 && !(prev_cjk && cur_cjk) {
                 pen_x += fonts.measure_text_width(" ", font_size);
             }
+            let emphasized = is_token_emphasized(tok, global_tok, cap);
             let is_active = global_tok == active_idx;
-            let fill_rgb = if is_active { pop_rgb } else { [255, 255, 255] };
+            let fill_rgb = if is_active || emphasized { pop_rgb } else { [255, 255, 255] };
             let tok_fs = if is_active {
                 font_size * 1.08
+            } else if emphasized {
+                font_size * 1.03
             } else {
                 font_size
             };
@@ -3431,5 +3646,113 @@ mod tests {
             (inset_bottom as f32) < caption_top,
             "inset bottom pixel {inset_bottom} overlaps caption top {caption_top}"
         );
+    }
+
+    #[test]
+    fn word_timed_captions_emphasis_and_animation_bounds() {
+        use crate::screenplay::{Caption, CaptionAnimation, CaptionWord};
+        let cap = Caption {
+            start_ms: 0,
+            end_ms: 3000,
+            text: "Build fast demos 构建高质量演示".to_string(),
+            position: None,
+            words: vec![
+                CaptionWord {
+                    text: "Build".to_string(),
+                    start_ms: 0,
+                    end_ms: 800,
+                    emphasize: false,
+                },
+                CaptionWord {
+                    text: "fast".to_string(),
+                    start_ms: 800,
+                    end_ms: 1700,
+                    emphasize: true,
+                },
+                CaptionWord {
+                    text: "demos".to_string(),
+                    start_ms: 1700,
+                    end_ms: 3000,
+                    emphasize: false,
+                },
+            ],
+            emphasis: vec!["Build".to_string()],
+            animation: Some(CaptionAnimation::SlideUp),
+        };
+        assert_eq!(resolve_active_token_idx(5, 0.0, &cap, 100.0), 0);
+        assert_eq!(resolve_active_token_idx(5, 0.0, &cap, 900.0), 1);
+        assert_eq!(resolve_active_token_idx(5, 0.0, &cap, 2200.0), 2);
+        assert!(is_token_emphasized("build", 0, &cap));
+        assert!(is_token_emphasized("fast", 1, &cap));
+        assert!(!is_token_emphasized("demos", 2, &cap));
+
+        // Plain caption preserves proportional fallback
+        let plain = Caption {
+            start_ms: 0,
+            end_ms: 2000,
+            text: "One two three four".to_string(),
+            position: None,
+            words: Vec::new(),
+            emphasis: Vec::new(),
+            animation: None,
+        };
+        assert_eq!(resolve_active_token_idx(4, 0.6, &plain, 1200.0), 2);
+
+        // Verify horizontal (16:9) & vertical (9:16) bilingual wrapping + animation stay inside canvas
+        for (w, h) in [(1280u32, 720u32), (1080u32, 1920u32)] {
+            let base = layout_caption_pill_with_fonts(
+                w,
+                &cap.text,
+                (h as f32 * 0.78).max(40.0),
+                24.0,
+                32.0,
+                FontChain::default_ui(),
+                false,
+            );
+            assert!(base.x >= 0.0 && base.x + base.pill_w <= w as f32 + 0.5);
+            let fade = apply_caption_animation(&base, CaptionAnimation::Fade, 50.0, 0.0, 3000.0, h as f32);
+            assert!((fade.y - base.y).abs() < 1e-4);
+            let slide = apply_caption_animation(&base, CaptionAnimation::SlideUp, 20.0, 0.0, 3000.0, h as f32);
+            assert!(slide.y >= 8.0 && slide.y + slide.pill_h <= h as f32 - 7.5);
+            let pop = apply_caption_animation(&base, CaptionAnimation::Pop, 20.0, 0.0, 3000.0, h as f32);
+            assert!(pop.y >= 8.0 && pop.y + pop.pill_h <= h as f32 - 7.5);
+        }
+
+        // Emphasis pill renders without panic and differs from plain pill
+        let mut plain_img = RgbaImage::from_pixel(640, 360, Rgba([20, 24, 34, 255]));
+        let mut emph_img = plain_img.clone();
+        let layout = layout_caption_pill(640, "Build fast demos", 320.0, 22.0, 28.0, false);
+        draw_caption_pill_themed_with_cue(
+            &mut plain_img,
+            &layout,
+            1.0,
+            false,
+            [74, 143, 255],
+            FontChain::default_ui(),
+            &plain,
+        );
+        draw_caption_pill_themed_with_cue(
+            &mut emph_img,
+            &layout,
+            1.0,
+            false,
+            [74, 143, 255],
+            FontChain::default_ui(),
+            &cap,
+        );
+        assert_ne!(plain_img.as_raw(), emph_img.as_raw());
+    }
+
+    #[test]
+    fn caption_plain_json_backwards_compatible() {
+        let json = r#"{"start_ms":0,"end_ms":1000,"text":"Hello world"}"#;
+        let cap: crate::screenplay::Caption = serde_json::from_str(json).unwrap();
+        assert!(cap.words.is_empty());
+        assert!(cap.emphasis.is_empty());
+        assert!(cap.animation.is_none());
+        let roundtrip = serde_json::to_string(&cap).unwrap();
+        assert!(!roundtrip.contains("words"));
+        assert!(!roundtrip.contains("emphasis"));
+        assert!(!roundtrip.contains("animation"));
     }
 }

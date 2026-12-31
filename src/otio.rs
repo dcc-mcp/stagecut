@@ -1788,6 +1788,9 @@ pub fn otio_to_screenplay(timeline: &Timeline) -> Result<Screenplay> {
                                 end_ms: start_ms + dur_ms,
                                 text: text.to_string(),
                                 position,
+                                words: Vec::new(),
+                                emphasis: Vec::new(),
+                                animation: None,
                             });
                         }
                     }

@@ -12,8 +12,9 @@ use crate::graphics::GraphicLayer;
 use crate::media::{inspect_video, VideoInfo};
 use crate::scaling::{fitted_region, Crop};
 use crate::screenplay::{
-    parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, CaptionPosition,
-    CaptionStyle, CaptionTheme, CardSpec, Chapter, ChapterBarPosition, ClipTransition, ColorGrade,
+    parse_hex_color, resolve_render_dimensions, Button, Camera, Caption, CaptionAnimation,
+    CaptionPosition, CaptionStyle, CaptionTheme, CardSpec, Chapter, ChapterBarPosition,
+    ClipTransition, ColorGrade, FontPairing, ResolvedThemeReceipt,
     CompareMode, CompareSide, Cover, CursorStyle, DiagramSpec, Event, FitMode, Inset, KenBurnsSpec,
     LayerBlendMode, Magnifier, Overlay, Platform, Point, Rect, Redaction, RedactionStyle,
     RenderPreset, Scene, Screenplay, ShortcutStyle, SoundConfig, SpeedRamp, Spotlight, TimedCard,
@@ -487,6 +488,9 @@ pub struct CompiledStory {
     pub caption_theme: CaptionTheme,
     pub caption_scale: f32,
     pub caption_style: CaptionStyle,
+    pub caption_animation: CaptionAnimation,
+    pub font_pairing: FontPairing,
+    pub resolved_theme: Option<ResolvedThemeReceipt>,
     pub font_path: Option<PathBuf>,
     pub motion_blur: f32,
     pub fade_in_ms: Option<u32>,
@@ -525,6 +529,8 @@ pub struct ValidateReport {
     pub redactions: usize,
     pub matting: usize,
     pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_theme: Option<ResolvedThemeReceipt>,
 }
 
 /// Half-open story-frame intervals. MP4 and WebM prepend one cover frame.
@@ -673,7 +679,40 @@ impl CompiledStory {
         let fps = screenplay.render.fps;
 
         // Style validation
-        let accent_rgb = parse_hex_color(&screenplay.edit.style.accent)?;
+        let mut accent_rgb = parse_hex_color(&screenplay.edit.style.accent)?;
+        let fallback_preset = backdrop
+            .as_ref()
+            .and_then(|b| b.desktop_preset())
+            .unwrap_or_default();
+        let resolved_theme = screenplay
+            .edit
+            .style
+            .theme_policy
+            .as_ref()
+            .map(|p| p.resolve(fallback_preset));
+        let mut backdrop = backdrop;
+        if let Some(ref rt) = resolved_theme {
+            if let Some(ref spec) = screenplay.edit.backdrop {
+                if matches!(spec.source, crate::screenplay::BackdropSource::Desktop { .. }) {
+                    let mut overridden = spec.clone();
+                    overridden.source = crate::screenplay::BackdropSource::Desktop {
+                        preset: rt.backdrop_preset,
+                    };
+                    overridden.chrome_theme = rt.chrome_theme;
+                    backdrop = Some(
+                        CompiledBackdrop::compile(&overridden, &root, output_width, output_height)
+                            .context("edit.backdrop (theme_policy)")?,
+                    );
+                }
+            }
+            if screenplay.edit.style.accent == crate::screenplay::DEFAULT_ACCENT {
+                accent_rgb = parse_hex_color(&rt.accent)?;
+            }
+        }
+        let font_pairing = resolved_theme
+            .as_ref()
+            .map(|rt| rt.font_pairing)
+            .unwrap_or(screenplay.edit.style.font_pairing);
         let cursor_size = screenplay.edit.style.cursor_size;
         if !cursor_size.is_finite() || cursor_size <= 0.0 {
             bail!("style.cursor_size must be a finite positive number");
@@ -823,15 +862,7 @@ impl CompiledStory {
 
         // Captions
         for cap in &screenplay.edit.captions {
-            if cap.text.trim().is_empty() {
-                bail!("Caption text is empty");
-            }
-            if cap.start_ms < 0
-                || cap.end_ms <= cap.start_ms
-                || (cap.end_ms as f64) > story_duration_ms
-            {
-                bail!("Captions must stay within actual duration");
-            }
+            Self::validate_caption(cap, story_duration_ms)?;
         }
 
         // Chapters (ordered, non-overlapping story-time segments)
@@ -1269,6 +1300,9 @@ impl CompiledStory {
             caption_theme: screenplay.edit.style.caption_theme,
             caption_scale,
             caption_style: screenplay.edit.style.caption_style,
+            caption_animation: screenplay.edit.style.caption_animation,
+            font_pairing,
+            resolved_theme,
             font_path,
             motion_blur,
             fade_in_ms: screenplay.edit.fade_in_ms,
@@ -1769,7 +1803,40 @@ impl CompiledStory {
             bail!("Thumbnail must stay within actual duration");
         }
 
-        let accent_rgb = parse_hex_color(&screenplay.edit.style.accent)?;
+        let mut accent_rgb = parse_hex_color(&screenplay.edit.style.accent)?;
+        let fallback_preset = backdrop
+            .as_ref()
+            .and_then(|b| b.desktop_preset())
+            .unwrap_or_default();
+        let resolved_theme = screenplay
+            .edit
+            .style
+            .theme_policy
+            .as_ref()
+            .map(|p| p.resolve(fallback_preset));
+        let mut backdrop = backdrop;
+        if let Some(ref rt) = resolved_theme {
+            if let Some(ref spec) = screenplay.edit.backdrop {
+                if matches!(spec.source, crate::screenplay::BackdropSource::Desktop { .. }) {
+                    let mut overridden = spec.clone();
+                    overridden.source = crate::screenplay::BackdropSource::Desktop {
+                        preset: rt.backdrop_preset,
+                    };
+                    overridden.chrome_theme = rt.chrome_theme;
+                    backdrop = Some(
+                        CompiledBackdrop::compile(&overridden, &root, output_width, output_height)
+                            .context("edit.backdrop (theme_policy)")?,
+                    );
+                }
+            }
+            if screenplay.edit.style.accent == crate::screenplay::DEFAULT_ACCENT {
+                accent_rgb = parse_hex_color(&rt.accent)?;
+            }
+        }
+        let font_pairing = resolved_theme
+            .as_ref()
+            .map(|rt| rt.font_pairing)
+            .unwrap_or(screenplay.edit.style.font_pairing);
         let caption_scale = screenplay.edit.style.caption_scale;
         if !caption_scale.is_finite() || !(0.6..=1.8).contains(&caption_scale) {
             bail!("style.caption_scale must be in 0.6..=1.8");
@@ -1788,13 +1855,7 @@ impl CompiledStory {
             .map(|p| resolve_rel(&root, Path::new(p)));
 
         for cap in &screenplay.edit.captions {
-            if cap.text.trim().is_empty()
-                || cap.start_ms < 0
-                || cap.end_ms <= cap.start_ms
-                || (cap.end_ms as f64) > story_duration_ms + 1.0
-            {
-                bail!("Captions must be non-empty and stay within actual duration");
-            }
+            Self::validate_caption(cap, story_duration_ms + 1.0)?;
         }
         let mut prev_ch_end: Option<i64> = None;
         for ch in &screenplay.edit.chapters {
@@ -1930,6 +1991,9 @@ impl CompiledStory {
             caption_theme: screenplay.edit.style.caption_theme,
             caption_scale,
             caption_style: screenplay.edit.style.caption_style,
+            caption_animation: screenplay.edit.style.caption_animation,
+            font_pairing,
+            resolved_theme,
             font_path,
             motion_blur,
             fade_in_ms: screenplay.edit.fade_in_ms,
@@ -2032,10 +2096,57 @@ impl CompiledStory {
             redactions: self.redactions.len(),
             matting: usize::from(self.matting.is_some()),
             source: self.source_path.to_string_lossy().into_owned(),
+            resolved_theme: self.resolved_theme.clone(),
         }
     }
 
-    /// Map a story timestamp (in ms) back to the source video timestamp (in ms).
+    fn validate_caption(cap: &Caption, max_duration_ms: f64) -> Result<()> {
+    if cap.text.trim().is_empty() {
+        bail!("Caption text is empty");
+    }
+    if cap.start_ms < 0
+        || cap.end_ms <= cap.start_ms
+        || (cap.end_ms as f64) > max_duration_ms
+    {
+        bail!("Captions must stay within actual duration");
+    }
+    let mut prev_end = cap.start_ms;
+    for word in &cap.words {
+        if word.text.trim().is_empty() {
+            bail!("Caption word text is empty");
+        }
+        if word.start_ms < cap.start_ms
+            || word.end_ms <= word.start_ms
+            || word.end_ms > cap.end_ms
+        {
+            bail!(
+                "Caption word '{}' timing [{}..{}] must fit inside caption [{}..{}]",
+                word.text,
+                word.start_ms,
+                word.end_ms,
+                cap.start_ms,
+                cap.end_ms
+            );
+        }
+        if word.start_ms < prev_end {
+            bail!(
+                "Caption word '{}' overlaps previous word (start {} < prev end {})",
+                word.text,
+                word.start_ms,
+                prev_end
+            );
+        }
+        prev_end = word.end_ms;
+    }
+    for kw in &cap.emphasis {
+        if kw.trim().is_empty() {
+            bail!("Caption emphasis keyword is empty");
+        }
+    }
+    Ok(())
+}
+
+/// Map a story timestamp (in ms) back to the source video timestamp (in ms).
     pub fn story_to_source_ms(&self, story_ms: f64) -> f64 {
         let t = story_ms.clamp(0.0, self.story_duration_ms);
         for c in &self.clips {
@@ -2596,4 +2707,57 @@ fn compile_watermark(wm: &Watermark, root: &Path) -> Result<CompiledWatermark> {
         height: wm.height,
         margin: wm.margin,
     })
+}
+
+#[cfg(test)]
+mod caption_validation_tests {
+    use super::CompiledStory;
+    use crate::screenplay::{Caption, CaptionWord};
+
+    #[test]
+    fn validate_caption_accepts_valid_and_rejects_bad_word_timings() {
+        let valid = Caption {
+            start_ms: 100,
+            end_ms: 2000,
+            text: "Hello 世界".to_string(),
+            position: None,
+            words: vec![
+                CaptionWord {
+                    text: "Hello".to_string(),
+                    start_ms: 100,
+                    end_ms: 900,
+                    emphasize: true,
+                },
+                CaptionWord {
+                    text: "世界".to_string(),
+                    start_ms: 900,
+                    end_ms: 1800,
+                    emphasize: false,
+                },
+            ],
+            emphasis: vec!["Hello".to_string()],
+            animation: None,
+        };
+        assert!(CompiledStory::validate_caption(&valid, 5000.0).is_ok());
+
+        // Overlapping words rejected
+        let mut overlap = valid.clone();
+        overlap.words[1].start_ms = 800;
+        assert!(CompiledStory::validate_caption(&overlap, 5000.0).is_err());
+
+        // Word outside caption bounds rejected
+        let mut oob = valid.clone();
+        oob.words[1].end_ms = 2100;
+        assert!(CompiledStory::validate_caption(&oob, 5000.0).is_err());
+
+        // Empty word text rejected
+        let mut empty_word = valid.clone();
+        empty_word.words[0].text = "   ".to_string();
+        assert!(CompiledStory::validate_caption(&empty_word, 5000.0).is_err());
+
+        // Empty emphasis keyword rejected
+        let mut empty_kw = valid;
+        empty_kw.emphasis = vec!["".to_string()];
+        assert!(CompiledStory::validate_caption(&empty_kw, 5000.0).is_err());
+    }
 }

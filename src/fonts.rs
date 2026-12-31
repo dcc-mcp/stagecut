@@ -16,6 +16,8 @@ static DEJAVU_BYTES: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
 static EMBEDDED_FONT: OnceLock<Font> = OnceLock::new();
 static DEFAULT_CHAIN: OnceLock<FontChain> = OnceLock::new();
 static MONO_CHAIN: OnceLock<FontChain> = OnceLock::new();
+static EDITORIAL_CHAIN: OnceLock<FontChain> = OnceLock::new();
+static HUMANIST_CHAIN: OnceLock<FontChain> = OnceLock::new();
 
 pub fn embedded_font() -> &'static Font {
     EMBEDDED_FONT.get_or_init(|| {
@@ -45,6 +47,77 @@ impl FontChain {
 
     pub fn default_mono() -> &'static Self {
         MONO_CHAIN.get_or_init(Self::build_default_mono)
+    }
+
+    pub fn for_pairing(
+        pairing: crate::screenplay::FontPairing,
+        custom_path: Option<&Path>,
+    ) -> Result<Self> {
+        let base = match pairing {
+            crate::screenplay::FontPairing::DefaultUi => Self::default_ui(),
+            crate::screenplay::FontPairing::TechnicalMono => Self::default_mono(),
+            crate::screenplay::FontPairing::EditorialSans => {
+                EDITORIAL_CHAIN.get_or_init(Self::build_editorial_sans)
+            }
+            crate::screenplay::FontPairing::HumanistClean => {
+                HUMANIST_CHAIN.get_or_init(Self::build_humanist_clean)
+            }
+        };
+        let Some(p) = custom_path else {
+            return Ok(base.clone());
+        };
+        let bytes =
+            fs::read(p).with_context(|| format!("Failed to read custom font {}", p.display()))?;
+        let custom = Font::from_bytes(bytes, FontSettings::default())
+            .map_err(|e| anyhow::anyhow!("Failed to parse custom font {}: {e}", p.display()))?;
+        let mut fonts = Vec::with_capacity(base.fonts.len() + 1);
+        fonts.push(custom);
+        fonts.extend(base.fonts.iter().cloned());
+        Ok(Self {
+            fonts: Arc::new(fonts),
+        })
+    }
+
+    fn build_editorial_sans() -> Self {
+        let mut fonts = Vec::new();
+        let mut db = Database::new();
+        db.load_system_fonts();
+        let families = [
+            "Inter",
+            "Helvetica Neue",
+            "Segoe UI",
+            "SF Pro Display",
+            "Liberation Sans",
+            "Arial",
+        ];
+        load_families_into(&db, &families, &mut fonts);
+        fonts.extend(Self::default_ui().fonts.iter().cloned());
+        Self {
+            fonts: Arc::new(fonts),
+        }
+    }
+
+    fn build_humanist_clean() -> Self {
+        let mut fonts = Vec::new();
+        let mut db = Database::new();
+        db.load_system_fonts();
+        let families = [
+            "Calibri",
+            "Avenir Next",
+            "Noto Sans",
+            "Open Sans",
+            "Segoe UI Variable Text",
+            "Verdana",
+        ];
+        load_families_into(&db, &families, &mut fonts);
+        fonts.extend(Self::default_ui().fonts.iter().cloned());
+        Self {
+            fonts: Arc::new(fonts),
+        }
+    }
+
+    pub fn loaded_font_count(&self) -> usize {
+        self.fonts.len()
     }
 
     pub fn with_custom_font(path: Option<&Path>) -> Result<Self> {
