@@ -309,7 +309,7 @@ pub(crate) fn capture_degradation_warnings(
     let is_rdp = env.restrictions.iter().any(|r| r == "rdp_session");
     if duration_ms >= 2000.0 && fps >= 15 {
         if let Some(refresh_hz) = env.display_refresh_hz {
-            if (fps as f64) > refresh_hz + 1.0 {
+            if (fps as f64) > refresh_hz + 1.0 && effective_capture_fps <= refresh_hz + 1.0 {
                 warnings.push(format!(
                     "Target capture rate ({fps} fps) exceeds the compositor refresh rate \
                      ({refresh_hz:.1} Hz). Unique captured frames are capped by the display \
@@ -398,6 +398,17 @@ mod tests {
 
         let within = capture_degradation_warnings(&env, "wgc-hardware", 30, 29.0, 9000.0);
         assert!(within.is_empty());
+
+        let mut mixed_refresh = build_environment_report("windows", false, false, Vec::new());
+        mixed_refresh.display_refresh_hz = Some(60.0);
+        let measured_above =
+            capture_degradation_warnings(&mixed_refresh, "wgc-hardware", 120, 118.0, 9000.0);
+        assert!(
+            !measured_above
+                .iter()
+                .any(|w| w.contains("exceeds the compositor refresh rate")),
+            "should not emit cap warning when measured effective_capture_fps exceeds refresh_hz"
+        );
     }
 
     #[test]
