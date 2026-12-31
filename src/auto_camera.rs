@@ -1,10 +1,16 @@
 //! Plan editable recording shots in story time, before cover-frame insertion.
 mod emphasis;
 mod idle;
+mod reframe;
 mod track;
 mod visual;
 mod wheel;
 mod workflow;
+pub use reframe::{
+    AspectRatio, PlanMetrics, ReframeOptions, ReframeReport, DEFAULT_MIN_CONFIDENCE,
+    DEFAULT_SAFE_MARGIN,
+};
+pub use track::TargetRole;
 pub use wheel::{WheelDecision, WheelEffect};
 
 use crate::model::{CompiledCameraKeyframe, MappedPointerEvent};

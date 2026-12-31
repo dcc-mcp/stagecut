@@ -438,6 +438,15 @@ enum Command {
         /// Accelerate low-change gaps in the selected clips of a silent edit
         #[arg(long)]
         trim_idle: bool,
+        /// Target delivery aspect ratio (e.g. 16:9, 1:1, 9:16) with safe reframing metrics
+        #[arg(long)]
+        aspect: Option<String>,
+        /// Safe framing margin fraction around subjects and control areas, 0.0–0.25
+        #[arg(long, requires = "aspect")]
+        safe_margin: Option<f64>,
+        /// Minimum confidence for external focus-track observations, 0.0–1.0
+        #[arg(long, requires = "aspect")]
+        min_confidence: Option<f64>,
     },
 
     /// Record a CLI command execution into an asciinema v2 `.cast` file
@@ -1325,7 +1334,22 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
             replace_spotlights,
             max_spotlights,
             trim_idle,
+            aspect,
+            safe_margin,
+            min_confidence,
         } => {
+            let reframe = aspect
+                .as_deref()
+                .map(|raw| -> Result<stagecut::auto_camera::ReframeOptions> {
+                    Ok(stagecut::auto_camera::ReframeOptions {
+                        aspect: stagecut::auto_camera::AspectRatio::parse(raw)?,
+                        safe_margin: safe_margin
+                            .unwrap_or(stagecut::auto_camera::DEFAULT_SAFE_MARGIN),
+                        min_confidence: min_confidence
+                            .unwrap_or(stagecut::auto_camera::DEFAULT_MIN_CONFIDENCE),
+                    })
+                })
+                .transpose()?;
             let options = DirectorOptions {
                 zoom,
                 dwell_ms,
@@ -1341,6 +1365,7 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
                 replace_spotlights,
                 max_spotlights,
                 trim_idle,
+                reframe,
             };
             let report = direct_recording(&input, output.as_deref(), &options)?;
             emit_json(&report, compact)?;

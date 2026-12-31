@@ -94,6 +94,24 @@ pause mapping. A focus entry creates no pointer or click evidence.
 }
 ~~~
 
+For safe multi-aspect reframing (`--aspect 16:9`, `1:1`, `9:16`, or any `W:H`),
+an optional `version: 2` track may add `control_areas`, per-target `role`
+(`subject` or `control`), `confidence` (`0.0–1.0`), `valid` (motion validity
+mask), and `reset` (shot-cut/seek discontinuity). Version 1 tracks remain
+supported unchanged.
+
+~~~sh
+stagecut auto-camera raw.json --focus-track track_v2.json --aspect 9:16 --safe-margin 0.08 --min-confidence 0.35 -o portrait.json --json
+~~~
+
+When `--aspect` is set, the JSON report includes `reframe` metrics comparing
+baseline and reframed plans (`subject_coverage_ratio`,
+`control_coverage_ratio`, `out_of_frame_events`, `edge_margin_violations`,
+`dropped_events`, `cut_resets`, `full_view_fallbacks`,
+`max_pan_speed_norm_per_s`, and `avg_motion_lag_ms`). Output dimensions are
+written with `render.fit: true` whenever the target ratio differs from the
+source, preserving captions and opaque privacy masks without cropping content.
+
 Start with camera only. The CLI defaults to `--focus-mode hybrid`. It compares
 a pre-click sample with one up to 450 ms later, bounded by the next action
 and the current cut. `result_ms` is the sampled time in the edited story.
