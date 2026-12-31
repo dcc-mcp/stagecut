@@ -198,6 +198,9 @@ pub fn split_caption_chunks(
             end_ms: e_ms,
             text: chunk,
             position: None,
+            words: Vec::new(),
+            emphasis: Vec::new(),
+            animation: None,
         });
         cursor = next;
     }

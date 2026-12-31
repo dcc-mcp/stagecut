@@ -543,8 +543,16 @@ pub(crate) fn desktop_backdrop(preset: DesktopPreset, w: u32, h: u32) -> RgbaIma
     desktop(preset, w, h)
 }
 
-// Original layered waves using the pinned Studio palette.
+// Original layered waves using the pinned Studio palette plus curated editorial/technical themes.
 fn desktop(preset: DesktopPreset, w: u32, h: u32) -> RgbaImage {
+    match preset {
+        DesktopPreset::LightEditorial => return editorial_paper(w, h),
+        DesktopPreset::GraphiteTechnical => return technical_grid(w, h, [22, 26, 34], [38, 46, 62], [68, 92, 128], 0.16),
+        DesktopPreset::WarmFilm => return warm_film(w, h),
+        DesktopPreset::InkGrid => return technical_grid(w, h, [11, 14, 20], [20, 26, 38], [56, 189, 248], 0.14),
+        DesktopPreset::SoftMonochrome => return soft_monochrome(w, h),
+        _ => {}
+    }
     let colors = match preset {
         DesktopPreset::Ocean => [[16, 37, 68], [33, 90, 196], [22, 185, 230], [98, 198, 210]],
         DesktopPreset::Dusk => [[13, 23, 40], [70, 87, 133], [139, 92, 246], [241, 157, 144]],
@@ -554,6 +562,7 @@ fn desktop(preset: DesktopPreset, w: u32, h: u32) -> RgbaImage {
             [233, 173, 85],
             [255, 246, 229],
         ],
+        _ => unreachable!(),
     };
     RgbaImage::from_fn(w, h, |x, y| {
         let u = x as f32 / w.max(1) as f32;
@@ -575,4 +584,167 @@ fn desktop(preset: DesktopPreset, w: u32, h: u32) -> RgbaImage {
         }
         px
     })
+}
+
+/// Clean warm-white editorial paper backdrop with subtle architectural hairlines.
+fn editorial_paper(w: u32, h: u32) -> RgbaImage {
+    let step = (w.min(h) as f32 / 14.0).round().max(32.0) as u32;
+    RgbaImage::from_fn(w, h, |x, y| {
+        let u = x as f32 / w.max(1) as f32;
+        let v = y as f32 / h.max(1) as f32;
+        let base = interpolate([248, 246, 241], [233, 236, 242], (u * 0.55 + v * 0.45).clamp(0.0, 1.0));
+        let on_line = x % step == 0 || y % step == 0;
+        if on_line {
+            interpolate([base[0], base[1], base[2]], [203, 211, 224], 0.32)
+        } else {
+            base
+        }
+    })
+}
+
+/// Deep graphite / ink engineering backdrop with crisp, restrained drafting grid lines.
+fn technical_grid(
+    w: u32,
+    h: u32,
+    bg_a: [u8; 3],
+    bg_b: [u8; 3],
+    line_rgb: [u8; 3],
+    line_alpha: f32,
+) -> RgbaImage {
+    let step = (w.min(h) as f32 / 12.0).round().max(36.0) as u32;
+    let major = step * 4;
+    RgbaImage::from_fn(w, h, |x, y| {
+        let u = x as f32 / w.max(1) as f32;
+        let v = y as f32 / h.max(1) as f32;
+        let dx = u - 0.5;
+        let dy = v - 0.45;
+        let radial = (1.0 - (dx * dx + dy * dy).sqrt() * 1.35).clamp(0.0, 1.0);
+        let base = interpolate(bg_a, bg_b, radial * 0.72 + (1.0 - v) * 0.28);
+        let is_major = x % major == 0 || y % major == 0;
+        let is_minor = x % step == 0 || y % step == 0;
+        if is_major {
+            interpolate([base[0], base[1], base[2]], line_rgb, (line_alpha * 1.65).min(0.45))
+        } else if is_minor {
+            interpolate([base[0], base[1], base[2]], line_rgb, line_alpha)
+        } else {
+            base
+        }
+    })
+}
+
+/// Warm film slate backdrop with gentle amber-terracotta falloff.
+fn warm_film(w: u32, h: u32) -> RgbaImage {
+    RgbaImage::from_fn(w, h, |x, y| {
+        let u = x as f32 / w.max(1) as f32;
+        let v = y as f32 / h.max(1) as f32;
+        let glow = (1.0 - ((u - 0.78).powi(2) + (v - 0.22).powi(2)).sqrt() * 1.15).clamp(0.0, 1.0);
+        let base = interpolate([28, 25, 24], [64, 48, 39], (u * 0.4 + (1.0 - v) * 0.6).clamp(0.0, 1.0));
+        let warm = interpolate([base[0], base[1], base[2]], [217, 138, 72], glow * glow * 0.36);
+        let vig = ((u - 0.5).powi(2) + (v - 0.5).powi(2)).sqrt();
+        let shade = (1.0 - (vig - 0.28).max(0.0) * 0.55).clamp(0.68, 1.0);
+        Rgba([
+            (warm[0] as f32 * shade).round() as u8,
+            (warm[1] as f32 * shade).round() as u8,
+            (warm[2] as f32 * shade).round() as u8,
+            255,
+        ])
+    })
+}
+
+/// Soft neutral monochrome studio gradient that avoids distracting UI color judgments.
+fn soft_monochrome(w: u32, h: u32) -> RgbaImage {
+    RgbaImage::from_fn(w, h, |x, y| {
+        let u = x as f32 / w.max(1) as f32;
+        let v = y as f32 / h.max(1) as f32;
+        let t = (0.18 + u * 0.48 + v * 0.34).clamp(0.0, 1.0);
+        interpolate([236, 238, 242], [202, 207, 216], t)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screenplay::{FontPairing, StudioThemePolicy, ThemeSelectionMode};
+
+    #[test]
+    fn all_desktop_presets_render_distinct_palettes() {
+        let mut signatures = Vec::new();
+        for &preset in DesktopPreset::ALL {
+            assert_eq!(DesktopPreset::parse_name(preset.as_str()), Some(preset));
+            let img = desktop_backdrop(preset, 160, 90);
+            assert_eq!(img.dimensions(), (160, 90));
+            let (mut r, mut g, mut b) = (0u64, 0u64, 0u64);
+            for p in img.pixels() {
+                r += p[0] as u64;
+                g += p[1] as u64;
+                b += p[2] as u64;
+            }
+            let n = (160 * 90) as u64;
+            signatures.push((preset, r / n, g / n, b / n));
+        }
+        assert!(DesktopPreset::parse_name("light-editorial") == Some(DesktopPreset::LightEditorial));
+        assert!(DesktopPreset::parse_name("nonexistent").is_none());
+        // Check that curated presets produce visibly distinct average colors.
+        for i in 0..signatures.len() {
+            for j in (i + 1)..signatures.len() {
+                let a = signatures[i];
+                let b = signatures[j];
+                let dist = (a.1 as i64 - b.1 as i64).abs()
+                    + (a.2 as i64 - b.2 as i64).abs()
+                    + (a.3 as i64 - b.3 as i64).abs();
+                assert!(dist > 8, "presets {:?} and {:?} look too similar", a.0, b.0);
+            }
+        }
+    }
+
+    #[test]
+    fn studio_theme_policy_is_deterministic_excludes_recent_and_supports_pin() {
+        let policy = StudioThemePolicy {
+            mode: ThemeSelectionMode::SeededShuffle,
+            seed: Some("demo-project-alpha".to_string()),
+            pin: None,
+            exclude_recent: None,
+            font_pairing: None,
+        };
+        let first = policy.resolve(DesktopPreset::Dusk);
+        let second = policy.resolve(DesktopPreset::Dusk);
+        assert_eq!(first, second);
+        assert_eq!(first.seed.as_deref(), Some("demo-project-alpha"));
+
+        let excluded = StudioThemePolicy {
+            exclude_recent: Some(first.backdrop_preset),
+            ..policy.clone()
+        }
+        .resolve(DesktopPreset::Dusk);
+        assert_ne!(excluded.backdrop_preset, first.backdrop_preset);
+
+        let pinned = StudioThemePolicy {
+            pin: Some(DesktopPreset::LightEditorial),
+            font_pairing: Some(FontPairing::TechnicalMono),
+            ..policy
+        }
+        .resolve(DesktopPreset::Dusk);
+        assert_eq!(pinned.backdrop_preset, DesktopPreset::LightEditorial);
+        assert_eq!(pinned.font_pairing, FontPairing::TechnicalMono);
+    }
+
+    #[test]
+    fn font_pairings_load_and_cover_latin_and_cjk() {
+        for pairing in [
+            FontPairing::DefaultUi,
+            FontPairing::EditorialSans,
+            FontPairing::TechnicalMono,
+            FontPairing::HumanistClean,
+        ] {
+            let chain = FontChain::for_pairing(pairing, None).unwrap();
+            assert!(chain.loaded_font_count() >= 1);
+            assert!(chain.has_glyph('A'));
+            assert!(chain.has_glyph('0'));
+            #[cfg(windows)]
+            assert!(
+                chain.has_glyph('中') && chain.has_glyph('演'),
+                "pairing {pairing:?} missing CJK fallback on Windows"
+            );
+        }
+    }
 }

@@ -27,6 +27,8 @@ pub struct CreativeProfile {
     pub default_fps: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_preset: Option<RenderPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_backdrop: Option<DesktopPreset>,
 }
 
 fn default_accent() -> String {
@@ -57,6 +59,7 @@ impl Default for CreativeProfile {
             sfx_enabled: true,
             default_fps: 30,
             default_preset: None,
+            recent_backdrop: None,
         }
     }
 }

@@ -952,6 +952,9 @@ mod tests {
             end_ms: 2_000,
             text: "First".into(),
             position: None,
+            words: Vec::new(),
+            emphasis: Vec::new(),
+            animation: None,
         });
         let story = compiled(&sp);
         let (plan, evidence) = plan_story(&story, &sp, 20_000, &SmartCutOptions::default()).unwrap();
@@ -998,6 +1001,9 @@ mod tests {
             end_ms: 7_000,
             text: "After cut".into(),
             position: None,
+            words: Vec::new(),
+            emphasis: Vec::new(),
+            animation: None,
         });
         let edited = apply_plan(&sp, &compiled(&sp), &plan, 10_000).unwrap();
         assert_eq!(edited.edit.captions[0].start_ms, 4_600);
@@ -1016,6 +1022,9 @@ mod tests {
             end_ms: 4_000,
             text: "Spoken near a proposed cut".into(),
             position: None,
+            words: Vec::new(),
+            emphasis: Vec::new(),
+            animation: None,
         });
         let story = compiled(&sp);
         let (plan, _) = plan_story(&story, &sp, 20_000, &SmartCutOptions::default()).unwrap();
@@ -1040,6 +1049,9 @@ mod tests {
             end_ms: 2_000,
             text: "Spoken in the trimmed and sped-up window".into(),
             position: None,
+            words: Vec::new(),
+            emphasis: Vec::new(),
+            animation: None,
         });
         let story = compiled(&sp);
         assert!((story.story_duration_ms - 2_500.0).abs() < 1e-6);
@@ -1087,6 +1099,9 @@ mod tests {
             end_ms: 9_000,
             text: "After the cut".into(),
             position: None,
+            words: Vec::new(),
+            emphasis: Vec::new(),
+            animation: None,
         });
         let story = compiled(&sp);
         let plan = plan_with_cut(5_000, 6_400, 20_000);
@@ -1144,6 +1159,9 @@ mod tests {
             end_ms: 5_200,
             text: "A phrase crosses the proposed cut".into(),
             position: None,
+            words: Vec::new(),
+            emphasis: Vec::new(),
+            animation: None,
         });
         sp.edit.chapters.push(crate::screenplay::Chapter {
             start_ms: 3_900,

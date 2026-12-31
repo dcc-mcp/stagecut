@@ -527,6 +527,12 @@ impl Edit {
             captions, chapters, cards, highlights, guidekit, spotlights, magnifiers, insets,
             graphics, luts
         );
+        for cap in &mut self.captions {
+            for word in &mut cap.words {
+                word.start_ms = floor(word.start_ms).max(cap.start_ms);
+                word.end_ms = floor(word.end_ms).min(cap.end_ms);
+            }
+        }
     }
 
     /// Story-time intervals that need their original reading or movement time.
@@ -619,6 +625,183 @@ pub enum DesktopPreset {
     Ocean,
     Dusk,
     Dawn,
+    /// Clean warm-white editorial paper backdrop with subtle architectural hairlines.
+    LightEditorial,
+    /// Deep graphite engineering canvas with restrained blueprint micro-grid.
+    GraphiteTechnical,
+    /// Warm cinema slate with subtle golden-amber vignette and fine film tone.
+    WarmFilm,
+    /// High-contrast ink canvas with faint drafting grid for technical demos.
+    InkGrid,
+    /// Soft neutral monochrome studio gradient that preserves UI color accuracy.
+    SoftMonochrome,
+}
+
+impl DesktopPreset {
+    pub const ALL: &'static [Self] = &[
+        Self::Ocean,
+        Self::Dusk,
+        Self::Dawn,
+        Self::LightEditorial,
+        Self::GraphiteTechnical,
+        Self::WarmFilm,
+        Self::InkGrid,
+        Self::SoftMonochrome,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ocean => "ocean",
+            Self::Dusk => "dusk",
+            Self::Dawn => "dawn",
+            Self::LightEditorial => "light_editorial",
+            Self::GraphiteTechnical => "graphite_technical",
+            Self::WarmFilm => "warm_film",
+            Self::InkGrid => "ink_grid",
+            Self::SoftMonochrome => "soft_monochrome",
+        }
+    }
+
+    pub fn parse_name(name: &str) -> Option<Self> {
+        let key = name.trim().to_ascii_lowercase().replace('-', "_");
+        Self::ALL.iter().copied().find(|p| p.as_str() == key)
+    }
+
+    pub fn recommended_accent(self) -> &'static str {
+        match self {
+            Self::Ocean => "#4a8fff",
+            Self::Dusk => "#8b5cf6",
+            Self::Dawn => "#ea580c",
+            Self::LightEditorial => "#2563eb",
+            Self::GraphiteTechnical => "#38bdf8",
+            Self::WarmFilm => "#d97706",
+            Self::InkGrid => "#22d3ee",
+            Self::SoftMonochrome => "#475569",
+        }
+    }
+
+    pub fn recommended_chrome_theme(self) -> ChromeTheme {
+        match self {
+            Self::LightEditorial | Self::SoftMonochrome => ChromeTheme::Light,
+            _ => ChromeTheme::Dark,
+        }
+    }
+
+    pub fn recommended_font_pairing(self) -> FontPairing {
+        match self {
+            Self::LightEditorial => FontPairing::EditorialSans,
+            Self::GraphiteTechnical | Self::InkGrid => FontPairing::TechnicalMono,
+            Self::WarmFilm | Self::SoftMonochrome => FontPairing::HumanistClean,
+            Self::Ocean | Self::Dusk | Self::Dawn => FontPairing::DefaultUi,
+        }
+    }
+}
+
+/// Curated font pairing presets using locally installed licensed fonts with embedded DejaVu Sans
+/// and system CJK fallback. Never downloads fonts over the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FontPairing {
+    /// Existing default: embedded DejaVu Sans + system CJK fallback.
+    #[default]
+    DefaultUi,
+    /// Editorial sans pairing tuned for product walkthroughs and documentation demos.
+    EditorialSans,
+    /// Technical monospace-forward pairing for CLI, SDK, and code-centric demos.
+    TechnicalMono,
+    /// Balanced humanist pairing with reliable CJK/Latin fallback.
+    HumanistClean,
+}
+
+impl FontPairing {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DefaultUi => "default_ui",
+            Self::EditorialSans => "editorial_sans",
+            Self::TechnicalMono => "technical_mono",
+            Self::HumanistClean => "humanist_clean",
+        }
+    }
+}
+
+fn is_default_font_pairing(pairing: &FontPairing) -> bool {
+    *pairing == FontPairing::DefaultUi
+}
+
+/// Selection policy for deterministic studio theme variety in creative demos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeSelectionMode {
+    #[default]
+    Pinned,
+    SeededShuffle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StudioThemePolicy {
+    /// `pinned` preserves explicit backdrop settings; `seeded_shuffle` chooses deterministically.
+    #[serde(default)]
+    pub mode: ThemeSelectionMode,
+    /// Deterministic seed string (e.g. project slug). Required when `mode` is `seeded_shuffle`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<String>,
+    /// Explicitly pin a backdrop preset, overriding shuffle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<DesktopPreset>,
+    /// Exclude a recently used backdrop preset when more than one candidate exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_recent: Option<DesktopPreset>,
+    /// Optional explicit font pairing override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_pairing: Option<FontPairing>,
+}
+
+/// Deterministically resolve a studio backdrop preset and font pairing from a policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedThemeReceipt {
+    pub mode: ThemeSelectionMode,
+    pub seed: Option<String>,
+    pub backdrop_preset: DesktopPreset,
+    pub font_pairing: FontPairing,
+    pub accent: String,
+    pub chrome_theme: ChromeTheme,
+    pub excluded_recent: Option<DesktopPreset>,
+}
+
+impl StudioThemePolicy {
+    pub fn resolve(&self, fallback_preset: DesktopPreset) -> ResolvedThemeReceipt {
+        let mut chosen = self.pin.unwrap_or(fallback_preset);
+        if self.pin.is_none() && self.mode == ThemeSelectionMode::SeededShuffle {
+            let candidates: Vec<DesktopPreset> = DesktopPreset::ALL
+                .iter()
+                .copied()
+                .filter(|p| Some(*p) != self.exclude_recent)
+                .collect();
+            let pool = if candidates.is_empty() {
+                DesktopPreset::ALL
+            } else {
+                &candidates
+            };
+            let seed_bytes = self.seed.as_deref().unwrap_or("stagecut").as_bytes();
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(seed_bytes);
+            let idx = u64::from_le_bytes(digest[..8].try_into().unwrap_or([0; 8])) as usize;
+            chosen = pool[idx % pool.len()];
+        }
+        let font_pairing = self
+            .font_pairing
+            .unwrap_or_else(|| chosen.recommended_font_pairing());
+        ResolvedThemeReceipt {
+            mode: self.mode,
+            seed: self.seed.clone(),
+            backdrop_preset: chosen,
+            font_pairing,
+            accent: chosen.recommended_accent().to_string(),
+            chrome_theme: chosen.recommended_chrome_theme(),
+            excluded_recent: self.exclude_recent,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -875,6 +1058,38 @@ fn is_default_caption_scale(scale: &f32) -> bool {
     (*scale - 1.0).abs() < 1e-6
 }
 
+/// Optional explicit word-level timing inside a caption cue (story milliseconds).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CaptionWord {
+    #[schemars(length(min = 1))]
+    pub text: String,
+    #[schemars(range(min = 0))]
+    pub start_ms: i64,
+    #[schemars(range(min = 1))]
+    pub end_ms: i64,
+    /// Emphasize this specific word token with accent contrast and subtle lift.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub emphasize: bool,
+}
+
+/// Optional restrained entrance/exit animation for captions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptionAnimation {
+    /// Default fade-only behavior (unchanged for existing plain captions).
+    #[default]
+    Fade,
+    /// Subtle vertical lift on enter and drop on exit.
+    SlideUp,
+    /// Restrained spring-like lift/scale entrance.
+    Pop,
+}
+
+fn is_default_caption_animation(anim: &CaptionAnimation) -> bool {
+    *anim == CaptionAnimation::Fade
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Caption {
@@ -889,6 +1104,15 @@ pub struct Caption {
     /// Optional per-caption placement override (`auto`, `bottom`, or `top`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<CaptionPosition>,
+    /// Optional explicit word-level timestamps within `[start_ms, end_ms]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<CaptionWord>,
+    /// Optional keywords to emphasize in caption rendering (case-insensitive match).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emphasis: Vec<String>,
+    /// Optional per-caption entrance/exit animation override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animation: Option<CaptionAnimation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1158,6 +1382,15 @@ pub struct Style {
     pub caption_scale: f32,
     #[serde(default)]
     pub caption_style: CaptionStyle,
+    /// Default restrained entrance/exit animation for captions (`fade`, `slide_up`, or `pop`).
+    #[serde(default, skip_serializing_if = "is_default_caption_animation")]
+    pub caption_animation: CaptionAnimation,
+    /// Reusable font pairing preset with local licensed fonts + CJK/Latin fallback.
+    #[serde(default, skip_serializing_if = "is_default_font_pairing")]
+    pub font_pairing: FontPairing,
+    /// Optional seeded studio theme policy for creative demos (disabled by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_policy: Option<StudioThemePolicy>,
     /// Optional custom TTF/OTF font file path prepended to the text renderer fallback chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_path: Option<String>,
@@ -1184,6 +1417,9 @@ impl Default for Style {
             caption_theme: CaptionTheme::Auto,
             caption_scale: default_caption_scale(),
             caption_style: CaptionStyle::Pill,
+            caption_animation: CaptionAnimation::Fade,
+            font_pairing: FontPairing::DefaultUi,
+            theme_policy: None,
             font_path: None,
             motion_blur: 0.0,
         }
@@ -1720,6 +1956,24 @@ pub enum CardSpec {
         diff: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reveal_ms: Option<u32>,
+    },
+    /// Reusable animated label badge with restrained slide/fade reveal and accent indicator.
+    AnimatedLabel {
+        #[schemars(length(min = 1))]
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        eyebrow: Option<String>,
+        #[serde(default)]
+        position: WatermarkPosition,
+    },
+    /// Reusable geometric shape-reveal banner for key feature callouts or section transitions.
+    ShapeReveal {
+        #[schemars(length(min = 1))]
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle: Option<String>,
+        #[serde(default)]
+        position: WatermarkPosition,
     },
 }
 

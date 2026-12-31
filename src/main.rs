@@ -1423,14 +1423,11 @@ fn run(cli: Cli, cached_update: Option<&update::Status>) -> Result<()> {
                     p.default_preset = Some(pr.into());
                 }
                 if let Some(b) = backdrop {
-                    p.default_backdrop = match b.to_ascii_lowercase().as_str() {
-                        "ocean" => DesktopPreset::Ocean,
-                        "dusk" => DesktopPreset::Dusk,
-                        "dawn" => DesktopPreset::Dawn,
-                        other => {
-                            bail!("Unknown backdrop preset '{other}' (use ocean, dusk, or dawn)")
-                        }
-                    };
+                    p.default_backdrop = DesktopPreset::parse_name(&b).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Unknown backdrop preset '{b}' (use ocean, dusk, dawn, light_editorial, graphite_technical, warm_film, ink_grid, or soft_monochrome)"
+                        )
+                    })?;
                 }
                 if let Some(cp) = caption_position {
                     p.caption_position = match cp.to_ascii_lowercase().as_str() {
