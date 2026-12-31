@@ -4,6 +4,31 @@
 
 StageCut turns marked screenshots and keywords into timed spotlights, camera moves and highlights. The walkthrough shows desktop framing, double-click feedback and shortcut keys using edited Chrome capture frames.
 
+## [0.15.0](https://github.com/dcc-mcp/stagecut/compare/v0.14.0...v0.15.0) (2026-12-31)
+
+
+### Features
+
+* **auto-camera:** add safe multi-aspect reframing and v2 focus tracks ([3fa773a](https://github.com/dcc-mcp/stagecut/commit/3fa773acdf54bb437b2c85205b250a192d625f9b))
+* **auto-camera:** add safe multi-aspect reframing and v2 focus tracks ([457b832](https://github.com/dcc-mcp/stagecut/commit/457b832d06311e1f947347a66aff64c7f1c97ff3))
+* **captions,themes:** add word-timed captions, studio palettes, font pairings, and motion-graphic cards ([432aa55](https://github.com/dcc-mcp/stagecut/commit/432aa55223d5d983d5506078b3f4614cf39fa599))
+* **captions,themes:** add word-timed captions, studio palettes, font pairings, and motion-graphic cards ([37d15bd](https://github.com/dcc-mcp/stagecut/commit/37d15bd1853c7e4c232eeeddc7c45e8d429d5fe3))
+* integrate GuideKit 22-mark engine, light-UI spotlight & bundled Web DOM SDK ([#85](https://github.com/dcc-mcp/stagecut/issues/85)) ([2d31fc1](https://github.com/dcc-mcp/stagecut/commit/2d31fc1072f5a8f24c683580ac42ddd1954cff61))
+* preserve window recordings across brief visibility changes ([843c972](https://github.com/dcc-mcp/stagecut/commit/843c972fb8b4a026ef1ed1bd8588287c76409f44))
+* preserve Windows recordings across brief minimize and restore ([04db6a0](https://github.com/dcc-mcp/stagecut/commit/04db6a08f86ece08087a5fc3f200f633e5e64b3e))
+
+
+### Bug Fixes
+
+* bound Windows capture shutdown and verify saved recordings ([e9e5949](https://github.com/dcc-mcp/stagecut/commit/e9e5949bfad42294f36e85d3012022a5ee743d03))
+* fix stagecut.cmd relocation lookup and harden status-file handling ([d21f9d4](https://github.com/dcc-mcp/stagecut/commit/d21f9d4434d36c35649ef85181cc2f6343fdb114))
+* preserve capture readiness across packaging and timing ([d0fc78f](https://github.com/dcc-mcp/stagecut/commit/d0fc78f3b41216ffe1f96ef8c503d89d8d6d1a31))
+* preserve capture readiness across packaging and timing ([f42244e](https://github.com/dcc-mcp/stagecut/commit/f42244e4d3caada7529735cade2502aaee36c99b))
+* **record:** address window restore gap and lifecycle review findings ([c136ff1](https://github.com/dcc-mcp/stagecut/commit/c136ff1dd93b07b67093082b205e6bcce145f468))
+* **record:** detect Windows RDP sessions and DWM refresh rate ([#86](https://github.com/dcc-mcp/stagecut/issues/86)) ([a3bb9f0](https://github.com/dcc-mcp/stagecut/commit/a3bb9f0a4a1b8c3e27d4774775080aa5e4920089))
+* **record:** handle existing ctrlc handler and close gap-sampling races ([c733567](https://github.com/dcc-mcp/stagecut/commit/c733567654eac8b1a8757d003cf9e3b70a40d330))
+* **record:** run key sampling inside with_pause lock ([2828d51](https://github.com/dcc-mcp/stagecut/commit/2828d51c8159f253c44bcd7dc5757c23be35e3d6))
+
 ## [0.14.0](https://github.com/dcc-mcp/stagecut/compare/v0.13.0...v0.14.0) (2026-12-29)
 
 
