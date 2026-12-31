@@ -7,12 +7,14 @@
 
 use serde::Serialize;
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct CaptureEnvironment {
     pub platform: &'static str,
     pub sandboxed: bool,
     pub headless: bool,
     pub recommended_mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_refresh_hz: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restrictions: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -25,11 +27,17 @@ pub fn detect_capture_environment() -> CaptureEnvironment {
     let mut restrictions = Vec::new();
     let mut sandboxed = false;
     let mut headless = false;
+    let mut display_refresh_hz = None;
 
     detect_common_env(&mut sandboxed, &mut restrictions);
 
     #[cfg(windows)]
-    detect_windows_env(&mut sandboxed, &mut headless, &mut restrictions);
+    detect_windows_env(
+        &mut sandboxed,
+        &mut headless,
+        &mut display_refresh_hz,
+        &mut restrictions,
+    );
 
     #[cfg(target_os = "macos")]
     detect_macos_env(&mut sandboxed, &mut headless, &mut restrictions);
@@ -37,7 +45,10 @@ pub fn detect_capture_environment() -> CaptureEnvironment {
     #[cfg(target_os = "linux")]
     detect_linux_env(&mut sandboxed, &mut headless, &mut restrictions);
 
-    build_environment_report(current_platform(), sandboxed, headless, restrictions)
+    let mut report =
+        build_environment_report(current_platform(), sandboxed, headless, restrictions);
+    report.display_refresh_hz = display_refresh_hz;
+    report
 }
 
 fn current_platform() -> &'static str {
@@ -81,27 +92,76 @@ fn detect_common_env(sandboxed: &mut bool, restrictions: &mut Vec<String>) {
     }
 }
 
+fn push_restriction_once(restrictions: &mut Vec<String>, value: &str) {
+    if !restrictions.iter().any(|r| r == value) {
+        restrictions.push(value.to_string());
+    }
+}
+
+fn refresh_rate_from_ratio(numerator: u32, denominator: u32) -> Option<f64> {
+    if numerator == 0 || denominator == 0 {
+        return None;
+    }
+    let hz = f64::from(numerator) / f64::from(denominator);
+    if !hz.is_finite() || hz <= 0.0 || hz > 1000.0 {
+        return None;
+    }
+    Some((hz * 100.0).round() / 100.0)
+}
+
 #[cfg(windows)]
-fn detect_windows_env(sandboxed: &mut bool, headless: &mut bool, restrictions: &mut Vec<String>) {
+fn detect_windows_env(
+    sandboxed: &mut bool,
+    headless: &mut bool,
+    display_refresh_hz: &mut Option<f64>,
+    restrictions: &mut Vec<String>,
+) {
     use std::ffi::c_void;
     use windows::Graphics::Capture::GraphicsCaptureSession;
-    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Foundation::{HANDLE, HWND};
+    use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
     use windows::Win32::System::StationsAndDesktops::{
         GetProcessWindowStation, GetUserObjectInformationW, UOI_NAME,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
 
     if let Ok(session_name) = std::env::var("SESSIONNAME") {
         let upper = session_name.trim().to_ascii_uppercase();
         if upper.starts_with("RDP-") {
-            restrictions.push("rdp_session".to_string());
+            push_restriction_once(restrictions, "rdp_session");
         } else if upper == "SERVICES" {
             *headless = true;
             *sandboxed = true;
-            restrictions.push("non_interactive_service_session".to_string());
+            push_restriction_once(restrictions, "non_interactive_service_session");
         }
     }
 
     unsafe {
+        // SESSIONNAME may be empty or report "Console" inside shells spawned
+        // under an active RDP session; SM_REMOTESESSION reflects the live session.
+        if GetSystemMetrics(SM_REMOTESESSION) != 0 {
+            push_restriction_once(restrictions, "rdp_session");
+        }
+
+        // Win32_VideoController metadata can report 60 Hz while DWM composition
+        // is actually paced lower (for example 32 Hz under RDP).
+        let mut timing = DWM_TIMING_INFO {
+            cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
+            ..Default::default()
+        };
+        if DwmGetCompositionTimingInfo(HWND::default(), &mut timing).is_ok() {
+            *display_refresh_hz = refresh_rate_from_ratio(
+                timing.rateRefresh.uiNumerator,
+                timing.rateRefresh.uiDenominator,
+            )
+            .or_else(|| {
+                refresh_rate_from_ratio(
+                    timing.rateCompose.uiNumerator,
+                    timing.rateCompose.uiDenominator,
+                )
+            });
+        }
+
         if let Ok(winsta) = GetProcessWindowStation() {
             if !winsta.is_invalid() {
                 let mut buf = [0u16; 128];
@@ -218,6 +278,7 @@ pub(crate) fn build_environment_report(
         sandboxed,
         headless,
         recommended_mode,
+        display_refresh_hz: None,
         restrictions,
         guidance,
     }
@@ -245,13 +306,32 @@ pub(crate) fn capture_degradation_warnings(
              session with hardware GPU capture enabled."
         ));
     }
-    if duration_ms >= 2000.0 && fps >= 15 && effective_capture_fps < (fps as f64) * 0.4 {
-        warnings.push(format!(
-            "Observed source update rate was {effective_capture_fps:.1} fps (target {fps} fps); \
-             constant-framerate hold frames preserved smooth playback and exact duration. If the \
-             target was actively animating, record outside any sandbox/RDP session or ensure the \
-             target window stays visible on an unlocked display."
-        ));
+    let is_rdp = env.restrictions.iter().any(|r| r == "rdp_session");
+    if duration_ms >= 2000.0 && fps >= 15 {
+        if let Some(refresh_hz) = env.display_refresh_hz {
+            if (fps as f64) > refresh_hz + 1.0 {
+                warnings.push(format!(
+                    "Target capture rate ({fps} fps) exceeds the compositor refresh rate \
+                     ({refresh_hz:.1} Hz). Unique captured frames are capped by the display \
+                     compositor; record at or below {refresh_hz:.1} Hz or switch to a higher-\
+                     refresh local desktop session."
+                ));
+            }
+        }
+        if effective_capture_fps < (fps as f64) * 0.4 {
+            warnings.push(format!(
+                "Observed source update rate was {effective_capture_fps:.1} fps (target {fps} fps); \
+                 constant-framerate hold frames preserved smooth playback and exact duration. If the \
+                 target was actively animating, record outside any sandbox/RDP session or ensure the \
+                 target window stays visible on an unlocked display."
+            ));
+        } else if is_rdp && effective_capture_fps < (fps as f64) * 0.8 {
+            warnings.push(format!(
+                "Observed source update rate under RDP was {effective_capture_fps:.1} fps \
+                 (target {fps} fps). Remote sessions may pace or throttle desktop composition; \
+                 record on a local unlocked desktop for native capture cadence."
+            ));
+        }
     }
     warnings
 }
@@ -265,6 +345,7 @@ mod tests {
         let env = build_environment_report("windows", false, false, Vec::new());
         assert_eq!(env.recommended_mode, "native_desktop");
         assert!(env.guidance.is_none());
+        assert!(env.display_refresh_hz.is_none());
     }
 
     #[test]
@@ -286,5 +367,66 @@ mod tests {
         let warnings = capture_degradation_warnings(&env, "wgc-warp", 30, 29.0, 5000.0);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("wgc-warp"));
+    }
+
+    #[test]
+    fn refresh_rate_from_ratio_handles_valid_and_invalid_values() {
+        assert_eq!(refresh_rate_from_ratio(10_000_000, 312_500), Some(32.0));
+        assert_eq!(refresh_rate_from_ratio(60_000, 1_001), Some(59.94));
+        assert_eq!(refresh_rate_from_ratio(0, 1), None);
+        assert_eq!(refresh_rate_from_ratio(60, 0), None);
+        assert_eq!(refresh_rate_from_ratio(2000, 1), None);
+    }
+
+    #[test]
+    fn push_restriction_once_deduplicates() {
+        let mut restrictions = Vec::new();
+        push_restriction_once(&mut restrictions, "rdp_session");
+        push_restriction_once(&mut restrictions, "rdp_session");
+        assert_eq!(restrictions, vec!["rdp_session".to_string()]);
+    }
+
+    #[test]
+    fn target_fps_above_display_refresh_warns_with_boundary() {
+        let mut env = build_environment_report("windows", false, false, Vec::new());
+        env.display_refresh_hz = Some(32.0);
+
+        let over = capture_degradation_warnings(&env, "wgc-hardware", 60, 25.9, 9000.0);
+        assert!(over
+            .iter()
+            .any(|w| w.contains("exceeds the compositor refresh rate") && w.contains("32.0 Hz")));
+
+        let within = capture_degradation_warnings(&env, "wgc-hardware", 30, 29.0, 9000.0);
+        assert!(within.is_empty());
+    }
+
+    #[test]
+    fn rdp_moderate_cadence_drop_warns_while_non_rdp_keeps_threshold() {
+        let rdp =
+            build_environment_report("windows", false, false, vec!["rdp_session".to_string()]);
+        let rdp_warnings = capture_degradation_warnings(&rdp, "wgc-hardware", 60, 25.9, 9000.0);
+        assert_eq!(rdp_warnings.len(), 1);
+        assert!(rdp_warnings[0].contains("under RDP"));
+        assert!(rdp_warnings[0].contains("25.9 fps"));
+
+        let native = build_environment_report("windows", false, false, Vec::new());
+        let native_warnings =
+            capture_degradation_warnings(&native, "wgc-hardware", 60, 25.9, 9000.0);
+        assert!(native_warnings.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detect_windows_env_reports_live_session_and_refresh_consistency() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+        let env = detect_capture_environment();
+        let is_remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 };
+        if is_remote {
+            assert!(
+                env.restrictions.iter().any(|r| r == "rdp_session"),
+                "expected rdp_session when SM_REMOTESESSION != 0"
+            );
+            assert_eq!(env.recommended_mode, "degraded_sandbox");
+        }
     }
 }
