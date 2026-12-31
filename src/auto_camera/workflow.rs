@@ -6,8 +6,8 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    emphasis, frame_targets, idle, keyframes_to_screenplay_camera, targets, track, visual,
-    CameraPlan, FocusMode, FocusSource, Shot, SpotlightDecision,
+    emphasis, frame_targets, idle, keyframes_to_screenplay_camera, reframe, targets, track, visual,
+    CameraPlan, FocusMode, FocusSource, ReframeOptions, ReframeReport, Shot, SpotlightDecision,
 };
 use crate::media::{inspect_video, VideoInfo};
 use crate::model::CompiledStory;
@@ -29,6 +29,7 @@ pub struct DirectorOptions {
     pub replace_spotlights: bool,
     pub max_spotlights: Option<usize>,
     pub trim_idle: bool,
+    pub reframe: Option<ReframeOptions>,
 }
 
 #[derive(Debug, Serialize)]
@@ -45,6 +46,8 @@ pub struct DirectorReport {
     pub added_spotlights: usize,
     pub removed_spotlights: usize,
     pub added_magnifiers: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reframe: Option<ReframeReport>,
     pub warnings: Vec<&'static str>,
 }
 
@@ -143,7 +146,7 @@ fn choose_plan(
     options: &DirectorOptions,
     cfg: &crate::screenplay::AutoCameraConfig,
     warnings: &mut Vec<&'static str>,
-) -> Result<CameraPlan> {
+) -> Result<(CameraPlan, Option<ReframeReport>)> {
     let (mut selected, mut source) = if let Some(positions) = track {
         (positions.map(story), FocusSource::Track)
     } else {
@@ -171,14 +174,27 @@ fn choose_plan(
             warnings.push("Could not analyze responses. Kept pointer framing only.");
         }
     }
-    Ok(frame_targets(
-        selected,
+    let baseline = frame_targets(
+        selected.clone(),
         source,
         story.crop,
         story.story_duration_ms.floor() as i64,
         cfg,
         story.camera_response_ms,
-    ))
+    );
+    let Some(ref reframe_opts) = options.reframe else {
+        return Ok((baseline, None));
+    };
+    let prepared = if let Some(positions) = track {
+        let obs = positions.observations(story);
+        let controls = positions.mapped_controls(story);
+        reframe::prepare_from_track(&obs, &controls, story, reframe_opts.min_confidence)
+    } else {
+        reframe::prepare_from_targets(&selected, story)
+    };
+    let (reframed, report) =
+        reframe::plan_reframe(&prepared, &baseline, source, story, cfg, reframe_opts);
+    Ok((reframed, Some(report)))
 }
 
 /// Materialize a reusable track or inspect the exact same plan with no writes.
@@ -207,6 +223,9 @@ pub fn direct_recording(
         options.spotlight || (!options.replace_spotlights && options.max_spotlights.is_none()),
         "--replace-spotlights and --max-spotlights require --spotlight"
     );
+    if let Some(ref reframe_opts) = options.reframe {
+        reframe_opts.validate()?;
+    }
     let (mut sp, info) = read_input(input, &mut warnings)?;
     let mut cfg = sp.edit.camera_auto.unwrap_or_default();
     cfg.enabled = true;
@@ -246,7 +265,14 @@ pub fn direct_recording(
         options.focus_mode == FocusMode::Hybrid && track.is_none(),
         &mut warnings,
     );
-    let mut plan = choose_plan(&story, track.as_ref(), options, &cfg, &mut warnings)?;
+    let (mut plan, reframe_report) =
+        choose_plan(&story, track.as_ref(), options, &cfg, &mut warnings)?;
+    if let Some(ref report) = reframe_report {
+        sp.render.width = Some(report.output_dimensions[0]);
+        sp.render.height = Some(report.output_dimensions[1]);
+        sp.render.fit = report.render_fit;
+        sp.render.preset = None;
+    }
     if plan.source == FocusSource::VisualChange || plan.shots.iter().any(|s| s.result_ms.is_some())
     {
         warnings
@@ -334,6 +360,7 @@ pub fn direct_recording(
         added_spotlights,
         removed_spotlights,
         added_magnifiers: sp.edit.magnifiers.len() - previous_lenses,
+        reframe: reframe_report,
         warnings,
     })
 }
